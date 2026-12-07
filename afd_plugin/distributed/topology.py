@@ -90,6 +90,11 @@ def resolve_role_rank(vllm_config: VllmConfig, config: AFDConfig) -> int:
         tp_rank = 0
 
     role_rank = (dp_rank * pcp_size + pcp_rank) * tp_size + tp_rank
+    # Offsets belong to the CAM role, never to the native process group.
+    if config.dp_rank_offset is not None:
+        role_rank += config.dp_rank_offset * tp_size
+    elif config.ep_rank_offset is not None:
+        role_rank += config.ep_rank_offset
     if config.role == "attention":
         role_size = config.num_attention_ranks
     elif config.role == "ffn":

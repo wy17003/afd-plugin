@@ -53,6 +53,7 @@ def _install_fake_vllm_config(monkeypatch):
             self.post_init_backend = self.parallel_config.all2all_backend
 
     class EngineArgs:
+        data_parallel_rank: int
         enable_dbo: bool
         ubatch_size: int
         all2all_backend: str
@@ -72,6 +73,7 @@ def _install_fake_vllm_config(monkeypatch):
             cfg = VllmConfig()
             cfg.additional_config = self.additional_config
             cfg.parallel_config = SimpleNamespace(
+                data_parallel_rank=self.data_parallel_rank,
                 use_ubatching=self.enable_dbo or self.ubatch_size > 1,
                 all2all_backend=self.all2all_backend,
                 worker_cls=self.worker_cls,
@@ -128,6 +130,7 @@ def _engine_args(
     args.enable_dbo = enable_dbo
     args.ubatch_size = ubatch_size
     args.all2all_backend = "allgather_reducescatter"
+    args.data_parallel_rank = 0
     args.worker_cls = worker_cls
     args.enable_sp = False
     args.fail_update = fail_update
@@ -402,6 +405,18 @@ def test_config_validation_outcome(
         assert cfg.post_init_backend == post_init_backend
         assert cfg.parallel_config.all2all_backend == "allgather_reducescatter"
     assert args.all2all_backend == "allgather_reducescatter"
+
+
+def test_explicit_zero_offset_rejects_shifted_native_dp_start(monkeypatch):
+    _install_fake_vllm_config(monkeypatch)
+    _load_patch_module()
+    args = _engine_args(active=True, enable_dbo=False)
+    args.additional_config["afd"].update(
+        connector="CAMAsyncAFDConnector", dp_rank_offset=0
+    )
+    args.data_parallel_rank = 1
+    with pytest.raises(ValueError, match="starting at 0"):
+        args.create_engine_config()
 
 
 def _npu_case(case_id, *, worker, keeps_dbo, dbo=True, revalidate=False, **kwargs):

@@ -54,7 +54,7 @@ The V2 Async CAM contract is:
   and pass `--compilation-config '{"cudagraph_mode":"FULL"}'`, following the narrow
   W4A8/W8A8 runtime contract in the linked Async FFN guide;
 - PP=PCP=DCP=1, static expert placement, and each role's configured rank count
-  equal to its DP x TP size;
+  equal to its DP x TP size when offsets are omitted;
 - `attn_ranks_per_dp` equal to Attention TP, and Attention
   `--max-num-batched-tokens` divisible by that TP size;
 - `dynamicQuant=1` for DeepSeek-V4 Flash W4A8 or W8A8.
@@ -148,7 +148,7 @@ For `A = num_attention_ranks` and `F = num_ffn_ranks`:
 
 Attention ranks are `DP x TP`. `attn_ranks_per_dp` must equal the Attention TP
 width passed to CAM. Before connector initialization, the connector factory
-resolves the effective role rank as:
+resolves the effective role rank with omitted offsets as:
 
 ```text
 role_rank =
@@ -158,6 +158,14 @@ role_rank =
 The role rank is runtime state, not public configuration. vLLM's global DP
 rank already includes `data_parallel_start_rank`, and the connector factory
 uses one shared resolver before constructing any connector.
+
+With explicit service offsets, each frontend starts its own complete native DP
+group. FFN uses the global role rank for expert allocation, checkpoint filtering
+and slot selection in target and DSpark. Use a default vLLM model loader (for
+example `auto` or `safetensors`). Eager Attention waits for a dispatch/combine
+round trip on each local TP worker. FULL also waits for FFN graph capture and
+receiver readiness. See the [offset configuration](../configuration.md) and
+[four-service example](../../recipe/npu/CAMAsyncAFDConnector/deepseek_v4_flash/README.md#independently-numbered-services).
 
 For example, a DP3TP2 Attention + DP2TP1/EP2 FFN topology uses:
 

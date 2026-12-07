@@ -40,6 +40,9 @@ excluded. DSpark supports eager or native decode graphs on Attention and
 layered FFN FULL, without DBO; see
 [MRV2 deployment](npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md#modelrunnerv2-deployment).
 
+Independent Async CAM service numbering for DeepSeek-V4 is experimental.
+Four-service A3 hardware qualification is pending.
+
 Current `vLLM 0.34.0` validation records (see [installation](installation.md)
 for exact stack pins):
 

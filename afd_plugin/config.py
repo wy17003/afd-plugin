@@ -77,6 +77,14 @@ class AFDConfig:
         default_factory=dict, repr=False, hash=False
     )
 
+    # Service-local numbering is opt-in, including at offset zero.
+    dp_rank_offset: int | None = None
+    ep_rank_offset: int | None = None
+
+    @property
+    def role_rank_offset(self) -> int | None:
+        return self.dp_rank_offset if self.is_attention_server else self.ep_rank_offset
+
     @property
     def afd_connector(self) -> str:
         return self.connector
@@ -111,6 +119,8 @@ class AFDConfig:
             self.num_attention_ranks,
             self.num_ffn_ranks,
         ]
+        if self.role_rank_offset is not None:
+            factors.append(self.role_rank_offset)
         extra = (
             json.dumps(self.connector_extra_config, sort_keys=True)
             if self.connector_extra_config
@@ -165,6 +175,10 @@ def _normalize_mapping(
                 normalized[field_name],
                 field_name=field_name,
             )
+
+    for key in ("dp_rank_offset", "ep_rank_offset"):
+        if key in normalized and normalized[key] is None:
+            raise ValueError(f"{key} must be a nonnegative integer")
 
     if "afd_process_group_timeout_s" in normalized:
         normalized["afd_process_group_timeout_s"] = _coerce_positive_int(
@@ -344,6 +358,21 @@ def validate_afd_config(
         from afd_plugin.distributed import validate_p2p_topology
 
         validate_p2p_topology(config)
+    if config.dp_rank_offset is not None or config.ep_rank_offset is not None:
+        if config.connector != AFD_ASYNC_CONNECTOR:
+            raise ValueError("AFD rank offsets require CAMAsyncAFDConnector")
+        other_offset = (
+            config.ep_rank_offset
+            if config.is_attention_server
+            else config.dp_rank_offset
+        )
+        if other_offset is not None:
+            raise ValueError(
+                "only dp_rank_offset on Attention or ep_rank_offset on FFN is valid"
+            )
+        offset = config.role_rank_offset
+        if type(offset) is not int or offset < 0:
+            raise ValueError("AFD rank offset must be a nonnegative integer")
     if not config.host:
         raise ValueError("AFD host must be non-empty")
     if not 0 < config.port < 65536:
