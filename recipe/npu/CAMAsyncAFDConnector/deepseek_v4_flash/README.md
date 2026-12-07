@@ -168,6 +168,9 @@ ports. Add `dp_rank_offset` of 0 or 2 to the respective Attention service's
 `afd` object and `ep_rank_offset` of 0 or 2 to the respective FFN service's
 `afd` object.
 
+For the A3 launch commands and the comparison against native global DP
+numbering, see the [cold-start experiment](cold_start.md).
+
 ## Prefill/Decode deployment
 
 P uses the upstream worker, complete DSpark model and upstream KV transfer
