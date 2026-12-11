@@ -155,8 +155,7 @@ class AsyncCAMGraphStartup:
                 and len({entry["transport"] for entry in entries}) != 1
             ):
                 raise ValueError("Async CAM graph transport signatures differ")
-            if self.mode == "full":
-                self.warmup_layer_id = ffn_plan.layer_ids[0]
+            self.warmup_layer_id = ffn_plan.layer_ids[0]
         except Exception as exc:
             self.fail(exc)
             raise

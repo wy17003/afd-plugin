@@ -37,6 +37,8 @@ ModelRunnerV2; FFN is connector-driven. Send requests only to the Attention API.
 | `afd_process_group_timeout_s` | `120` | Positive rendezvous timeout in seconds; also bounds the NPU native DBO startup barrier, not device-kernel execution. |
 | `num_attention_ranks` | `1` | Positive total Attention worker count, including DP/TP ranks. |
 | `num_ffn_ranks` | `1` | Positive total FFN worker count, including DP/TP ranks. |
+| `dp_rank_offset` | omitted | Async CAM Attention only. Nonnegative integer, measured in DP replicas. |
+| `ep_rank_offset` | omitted | Async CAM FFN only. Nonnegative integer, measured in EP shards. |
 | `compute_gate_on_attention` | `false` | Gate placement; allowed values depend on the connector and model. |
 | `connector_extra_config` | `{}` | Connector-specific mapping; unknown keys fail in the selected connector parser. |
 
@@ -44,6 +46,17 @@ The example describes Attention in a 2A1F deployment. Set `role` to `ffn` on
 FFN; all ranks must agree on rendezvous and topology. Role rank is derived at
 runtime and is not a configuration field. Increase the rendezvous timeout when
 model loading or rank placement delays group initialization.
+
+For independent Async CAM services, an explicit offset (including zero) selects
+native DP ranks starting at zero, requires resolved local DP size to equal
+DP size, and rejects a nonzero `data_parallel_start_rank`. The launcher
+partitions each global role across services exactly once. The routed expert
+count must divide by `num_ffn_ranks`. For PCP=1, Attention uses
+`(dp_rank_offset + dp_rank) * tp_size + tp_rank` and FFN uses
+`ep_rank_offset + native_ep_rank`. Each service checks that its whole interval
+fits. Omitting offsets uses native global DP numbering and requires the role
+count to equal DP × TP. See the
+[four-service example](../recipe/npu/CAMAsyncAFDConnector/deepseek_v4_flash/README.md#independently-numbered-services).
 
 ## Compatibility aliases
 
