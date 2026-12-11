@@ -107,6 +107,16 @@ def validate_afd_world_size(vllm_config: VllmConfig, afd_config: AFDConfig) -> N
     if offset is not None:
         if parallel.data_parallel_size_local != parallel.data_parallel_size:
             raise RuntimeError("AFD rank offsets require a complete native DP group")
+        # vLLM 0.34's ParallelConfig has no data_parallel_start_rank: the global
+        # DP base is folded into data_parallel_rank and the frontend patch's
+        # ranks-starting-at-0 check rejects it. Guard the field only on vLLM
+        # versions where it exists, hence the defaulted access.
+        start_rank = getattr(parallel, "data_parallel_start_rank", 0)
+        if start_rank:
+            raise RuntimeError(
+                "AFD rank offsets require data_parallel_start_rank=0; number "
+                "services with the role offset, not a shifted global DP base"
+            )
         start = (
             offset * parallel.tensor_parallel_size
             if afd_config.is_attention_server

@@ -126,6 +126,8 @@ def construct_model(torch, monkeypatch):
                 role=role,
                 connector=connector,
                 compute_gate_on_attention=compute_gate_on_attention,
+                dp_rank_offset=None,
+                ep_rank_offset=None,
             ),
             model_config=SimpleNamespace(hf_config=config, dtype=torch.float16),
             scheduler_config=SimpleNamespace(max_num_batched_tokens=8),

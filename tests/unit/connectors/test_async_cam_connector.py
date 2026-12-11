@@ -162,6 +162,11 @@ def test_async_topology_uses_cam_attention_first_rank_layout():
     assert ffn.expert_per_rank == 4
 
 
+def test_async_topology_rejects_indivisible_routed_expert_count():
+    with pytest.raises(ValueError, match="must divide"):
+        build_async_topology(_afd_config(role="ffn"), 0, num_routed_experts=5)
+
+
 @pytest.mark.parametrize(
     ("role", "role_rank", "expected_world_rank"),
     [

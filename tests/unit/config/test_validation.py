@@ -57,6 +57,7 @@ def test_service_range_uses_offset_units_and_resolved_local_dp(
         parallel_config=SimpleNamespace(
             data_parallel_size=2,
             data_parallel_size_local=local,
+            data_parallel_start_rank=0,
             tensor_parallel_size=2,
         )
     )
@@ -65,6 +66,28 @@ def test_service_range_uses_offset_units_and_resolved_local_dp(
         if expected_error
         else nullcontext()
     ):
+        validate_afd_world_size(native, config)
+
+
+def test_service_offset_rejects_shifted_global_dp_base():
+    config = afd_config_from_mapping(
+        {
+            "role": "attention",
+            "connector": "CAMAsyncAFDConnector",
+            "num_attention_ranks": 6,
+            "num_ffn_ranks": 6,
+            "dp_rank_offset": 0,
+        }
+    )
+    native = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            data_parallel_size=2,
+            data_parallel_size_local=2,
+            data_parallel_start_rank=2,
+            tensor_parallel_size=2,
+        )
+    )
+    with pytest.raises(RuntimeError, match="data_parallel_start_rank"):
         validate_afd_world_size(native, config)
 
 

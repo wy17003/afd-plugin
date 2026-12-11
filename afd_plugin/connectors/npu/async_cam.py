@@ -695,6 +695,11 @@ def build_async_topology(
         world_rank = attn_size + role_rank
 
     expert_count = num_routed_experts if num_routed_experts is not None else ffn_size
+    if expert_count % ffn_size:
+        raise ValueError(
+            f"routed expert count {expert_count} must divide by the FFN rank "
+            f"count {ffn_size} for even CAM expert placement"
+        )
     expert_per_rank = expert_count // ffn_size
     return AFDAsyncTopology(
         role=afd_config.role,
