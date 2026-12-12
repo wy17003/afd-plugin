@@ -93,6 +93,37 @@ def test_reject_invalid_service_offset(fields):
         afd_config_from_mapping({"connector": "CAMAsyncAFDConnector", **fields})
 
 
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"control_timeout_s": 0},
+        {"control_timeout_s": False},
+        {"control_timeout_s": 1.5},
+        {"change_id": "not-a-uuid"},
+        {"change_id": 1},
+        {"peer_control_addrs": []},
+        {"addr": "a0"},
+        {"change_id": "4ff3de0f-c22f-495e-9470-432cf18bf696"},
+    ],
+)
+def test_reject_invalid_recovery_config(fields):
+    with pytest.raises((ValueError, TypeError)):
+        afd_config_from_mapping(fields)
+
+
+def test_recovery_metadata_does_not_change_model_graph():
+    raw = dict(connector="CAMAsyncAFDConnector", async_dp=True, dp_rank_offset=0)
+    original = afd_config_from_mapping(raw)
+    assert original.change_id is None and original.control_timeout_s == 30
+    raw.update(change_id="4ff3de0f-c22f-495e-9470-432cf18bf696", control_timeout_s="42")
+    replacement = afd_config_from_mapping(raw)
+    assert replacement.control_timeout_s == 42
+    assert replacement.compute_hash() == original.compute_hash()
+    raw["connector_extra_config"] = {"ffn_mega_moe": True}
+    with pytest.raises(ValueError, match="Push"):
+        afd_config_from_mapping(raw)
+
+
 def test_compute_gate_on_attention_is_common_config():
     config = parse_afd_config(
         {

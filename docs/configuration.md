@@ -39,6 +39,8 @@ ModelRunnerV2; FFN is connector-driven. Send requests only to the Attention API.
 | `num_ffn_ranks` | `1` | Positive total FFN worker count, including DP/TP ranks. |
 | `dp_rank_offset` | omitted | Async CAM Attention only. Nonnegative integer, measured in DP replicas. |
 | `ep_rank_offset` | omitted | Async CAM FFN only. Nonnegative integer, measured in EP shards. |
+| `change_id` | omitted | UUID string supplied at replacement startup only. Requires an independently numbered Async CAM Push service and the [recovery endpoint](#fixed-slot-recovery). |
+| `control_timeout_s` | `30` | Positive integer seconds for one local recovery round, including command delivery, preparation, rebuild and verification. Retries do not reset it. |
 | `compute_gate_on_attention` | `false` | Gate placement; allowed values depend on the connector and model. |
 | `connector_extra_config` | `{}` | Connector-specific mapping; unknown keys fail in the selected connector parser. |
 
@@ -57,6 +59,50 @@ indivisible counts at admission. For PCP=1, Attention uses
 fits. Omitting offsets uses native global DP numbering and requires the role
 count to equal DP × TP. See the
 [four-service example](../recipe/npu/CAMAsyncAFDConnector/deepseek_v4_flash/README.md#independently-numbered-services).
+
+## Fixed-slot recovery
+
+The control API is experimental. Enabling it requires an engine driver.
+Keep `change_id` unset for normal cold starts. Do not configure the retired
+`addr` or `peer_control_addrs` registration fields.
+
+vLLM loads the endpoints only when its plugin allowlist explicitly includes
+`afd_recovery` (for example, `VLLM_PLUGINS=ascend,afd,afd_recovery`). They use the
+existing service HTTP port. The intended deployment uses `--api-server-count 1`,
+two Attention and two FFN services with TP1, eager execution, local workers,
+and no DBO or ubatching. Use the existing AFD rank offsets and role totals.
+Motor supplies the ordered service slots with each topology request.
+
+Restrict access to `/afd/topology` and `/afd/changes/` to Motor at the
+network or proxy boundary. The plugin does not authenticate these routes
+and vLLM's inference API key does not protect them.
+
+Motor sends `POST /afd/topology` to each
+survivor. The following example targets the first Attention service.
+
+```json
+{
+  "change_id": "4ff3de0f-c22f-495e-9470-432cf18bf696",
+  "previous_change_id": null,
+  "attention": [{"instance_id": 10, "ranks": 2}, {"instance_id": 11, "ranks": 1}],
+  "ffn": [{"instance_id": 16, "ranks": 1}, {"instance_id": 17, "ranks": 2}],
+  "replacement": 17,
+  "store_endpoint": {"host": "a0", "port": 12502},
+  "afd": {"role": "attention", "dp_rank_offset": 0}
+}
+```
+
+Keep the ordered membership and rank counts fixed. Supply the receiver's
+role and offset, the ID of a different member being replaced, a fresh
+Store address and the last ready change ID (null for the first round).
+Launch the replacement with the same `change_id` and Store `host` and `port`
+in its own `afd` settings. It uses its original slot and skips cancellation.
+
+An accepted round returns HTTP 202. Retrying the same payload returns the
+current result. A conflict returns 409. Query `GET /afd/changes/{change_id}`
+for `pending`, `ready` or `failed`. Unknown IDs return 404. A service blocks
+new inference while pending or failed. Only restart routing after all four
+services report ready for the same change.
 
 ## Compatibility aliases
 

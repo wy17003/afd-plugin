@@ -166,7 +166,8 @@ counts to 4 in all four commands and use the same CAM Store address. Give
 each service its own devices and, on a shared host, distinct HTTP and DP RPC
 ports. Add `dp_rank_offset` of 0 or 2 to the respective Attention service's
 `afd` object and `ep_rank_offset` of 0 or 2 to the respective FFN service's
-`afd` object.
+`afd` object. This is a cold start. Omit the experimental
+[recovery fields](../../../../docs/configuration.md#fixed-slot-recovery).
 
 ## Prefill/Decode deployment
 
