@@ -3,6 +3,8 @@
 """A controlled engine boundary for frontend tests."""
 
 import asyncio
+import sys
+from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
@@ -56,6 +58,54 @@ def target(**fields):
         }
         | fields
     )
+
+
+@pytest.fixture(autouse=True)
+def ft_wire(monkeypatch):
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.v1.fault_tolerance.engine_core_sentinel",
+        SimpleNamespace(FT_UTILITY_METHOD="handle_fault_tolerance"),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.v1.fault_tolerance.utils",
+        SimpleNamespace(FaultToleranceRequest=SimpleNamespace),
+    )
+
+
+class UtilityClient:
+    engine_ranks_managed = [0, 1]
+
+    def __init__(self, fail_at=None):
+        self.fail_at = fail_at
+        self.messages = []
+
+    async def call_utility_all_async(self, method, *args):
+        if method == "handle_fault_tolerance":
+            (request,) = args
+            args = (request.instruction, request.request_id, request.params)
+        self.messages.append((method, *args))
+        return [0, 0] if self.fail_at == method else [0, 1]
+
+
+class PausedClient(UtilityClient):
+    """Hold a real driver's recovery RPC until the HTTP test releases it."""
+
+    def __init__(self, fail_at=None):
+        super().__init__(fail_at)
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.finished = asyncio.Event()
+
+    async def call_utility_all_async(self, method, *args):
+        if method in ("handle_fault_tolerance", "afd_verify_replacement"):
+            self.started.set()
+            await self.release.wait()
+        result = await super().call_utility_all_async(method, *args)
+        if method in ("afd_resume", "afd_verify_replacement"):
+            self.finished.set()
+        return result
 
 
 class Driver:

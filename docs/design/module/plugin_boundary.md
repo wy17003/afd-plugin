@@ -76,6 +76,8 @@ runtime extension surfaces stable.
 | Configuration schema and parsing | [`afd_plugin/config.py`](../../../afd_plugin/config.py), [`afd_plugin/config_utils.py`](../../../afd_plugin/config_utils.py) | [`test_config.py`](../../../tests/unit/config/test_config.py) |
 | Recovery HTTP routes | [`api_router.py`](../../../afd_plugin/entrypoints/serve/fault_tolerance/api_router.py) | [`test_api_router.py`](../../../tests/unit/entrypoints/serve/fault_tolerance/test_api_router.py) |
 | Fixed-slot recovery coordination | [`manager.py`](../../../afd_plugin/v1/fault_tolerance/manager.py), [`topology.py`](../../../afd_plugin/v1/fault_tolerance/topology.py) | [`test_manager.py`](../../../tests/unit/v1/fault_tolerance/test_manager.py) |
+| Engine recovery control | [Frontend driver](../../../afd_plugin/v1/fault_tolerance/core_client.py), [EngineCore sentinel](../../../afd_plugin/v1/fault_tolerance/engine_core_sentinel.py) | [Driver tests](../../../tests/unit/v1/fault_tolerance/test_core_client.py), [EngineCore tests](../../../tests/unit/v1/fault_tolerance/test_engine_core_sentinel.py) |
+| Worker cancellation and Attention output ordering | [Executor channel](../../../afd_plugin/v1/fault_tolerance/executor.py), [output gate](../../../afd_plugin/v1/fault_tolerance/output_gate.py) | [Channel tests](../../../tests/unit/v1/fault_tolerance/test_executor.py), [output tests](../../../tests/unit/v1/fault_tolerance/test_output_gate.py) |
 | Runtime wiring validation | [`afd_plugin/validation.py`](../../../afd_plugin/validation.py) | [`test_validation.py`](../../../tests/unit/config/test_validation.py), [`test_runtime_classpaths.py`](../../../tests/unit/v1/worker/test_runtime_classpaths.py) |
 | Environment switches | [`afd_plugin/envs.py`](../../../afd_plugin/envs.py) | [`test_envs.py`](../../../tests/unit/test_envs.py) |
 | Lazy runtime exports | [`afd_plugin/v1/worker/__init__.py`](../../../afd_plugin/v1/worker/__init__.py), [`afd_plugin/v1/worker/npu/__init__.py`](../../../afd_plugin/v1/worker/npu/__init__.py) | [`test_runtime_classpaths.py`](../../../tests/unit/v1/worker/test_runtime_classpaths.py) |
@@ -119,6 +121,38 @@ only verifies its startup. Each phase receives the same monotonic deadline.
 Expiration publishes failure even if an RPC cannot immediately be cancelled.
 An incomplete result or failure leaves admission closed. Motor handles
 cluster routing separately and waits for all services in the same round.
+
+### Engine recovery control
+
+The [EngineCore adapter](compatibility_and_patches.md#monkey-patch-inventory)
+binds the local uni or mp executor after model initialization and before
+the socket threads start. A failed Worker binding stops startup.
+vLLM constructs the endpoint with no arguments. In `init_state` the frontend
+awaits `AFDRecoveryDriver.connect(engine_client.engine_core)`.
+An ordinary utility probes all local engines within `control_timeout_s`
+before the manager can send the reserved fault tolerance method. Missing
+or mismatched replies stop startup. Native vLLM fault tolerance stays off.
+
+The frontend broadcasts a `recover_afd` instruction with the change ID,
+local generation and original deadline. The input thread closes Attention
+output under the same lock that orders inference batches. It appends native
+ABORT outputs for remaining requests so the existing frontend consumes
+earlier results first. The FFN daemon retains its ordinary queues.
+
+Each TP1 executor binds one duplex pipe during initialization. The local
+worker receives its endpoint directly. The multiprocessing executor sends
+a one-use `DupFd` capability through the setup RPC after spawning its worker.
+A dedicated thread calls `prepare_afd_recovery(command, accepted)`. The
+worker calls `accepted()` after fencing old submissions and returns only
+when quiescent. The generation also sequences commands because each worker
+can prepare at most once per generation. The receiver checks the PID and
+command, sends progress via vLLM's status channel, and completes the original
+utility once. Closing the executor endpoint releases the idle reader.
+
+An ordinary utility checks that each main loop has paused and drained old
+outputs. Only then does the manager initiate `rebuild_afd_group` through
+the normal executor RPC. The frontend waits for every rank before asking
+engines to resume. A failed round leaves HTTP admission closed.
 
 ## Registration lifecycle
 

@@ -4,8 +4,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from argparse import Namespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
@@ -14,11 +15,11 @@ from starlette.datastructures import State
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from afd_plugin.config import parse_optional_afd_config
+from afd_plugin.config import parse_optional_afd_config, validate_recovery_runtime
+from afd_plugin.v1.fault_tolerance.core_client import AFDRecoveryDriver
 from afd_plugin.v1.fault_tolerance.manager import (
     AFDConnectManager,
     Change,
-    RecoveryDriver,
     RecoveryUnavailableError,
     TopologyConflictError,
 )
@@ -27,6 +28,7 @@ from afd_plugin.v1.fault_tolerance.topology import TargetTopology
 if TYPE_CHECKING:
     from vllm.engine.protocol import EngineClient
     from vllm.tasks import SupportedTask
+    from vllm.v1.engine.async_llm import AsyncLLM
 
 
 class _Admission:
@@ -64,9 +66,6 @@ class RecoveryEndpoints:
 
     name = "afd_recovery"
     required_tasks: tuple[SupportedTask, ...] | None = None
-
-    def __init__(self, *, driver: RecoveryDriver | None = None) -> None:
-        self._driver = driver
 
     async def _manager(self, request: Request) -> AFDConnectManager:
         manager = request.app.state.afd_connect_manager
@@ -117,21 +116,14 @@ class RecoveryEndpoints:
         afd = parse_optional_afd_config(config)
         if afd is None or afd.role_rank_offset is None:
             return
-        parallel = config.parallel_config
-        if (
-            parallel._api_process_count != 1
-            or parallel.tensor_parallel_size != 1
-            or parallel.data_parallel_size_local != parallel.data_parallel_size
-            or parallel.enable_dbo
-            or parallel.use_ubatching
-            or not config.model_config.enforce_eager
-        ):
-            raise ValueError(
-                "AFD recovery requires a single frontend and local TP1 eager "
-                "without DBO or ubatching"
-            )
-        if self._driver is None and afd.change_id is None:
-            return
-        manager = AFDConnectManager(afd, parallel.data_parallel_size, self._driver)
-        state.afd_connect_manager = manager
+        validate_recovery_runtime(config)
+        # vLLM serve supplies AsyncLLM. Reuse its managed engine sockets.
+        client = cast("AsyncLLM", engine_client).engine_core
+        local_size = config.parallel_config.data_parallel_size
+        if len(client.engine_ranks_managed) != local_size:
+            raise ValueError("AFD recovery requires all local EngineCore ranks")
+        async with asyncio.timeout(afd.control_timeout_s):
+            driver = await AFDRecoveryDriver.connect(client)
+        manager = AFDConnectManager(afd, local_size, driver)
         manager.engine_started()
+        state.afd_connect_manager = manager

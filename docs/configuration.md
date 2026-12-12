@@ -62,14 +62,17 @@ count to equal DP × TP. See the
 
 ## Fixed-slot recovery
 
-The control API is experimental. Enabling it requires an engine driver.
+The control API is experimental and off by default. The API server binds
+its driver to every local EngineCore automatically. An unsupported Worker
+or failed startup probe stops the launch.
 Keep `change_id` unset for normal cold starts. Do not configure the retired
 `addr` or `peer_control_addrs` registration fields.
 
 vLLM loads the endpoints only when its plugin allowlist explicitly includes
 `afd_recovery` (for example, `VLLM_PLUGINS=ascend,afd,afd_recovery`). They use the
 existing service HTTP port. The intended deployment uses `--api-server-count 1`,
-two Attention and two FFN services with TP1, eager execution, local workers,
+two Attention and two FFN services with TP1, eager execution, local `uni`
+or `mp` executors, native vLLM fault tolerance disabled,
 and no DBO or ubatching. Use the existing AFD rank offsets and role totals.
 Motor supplies the ordered service slots with each topology request.
 

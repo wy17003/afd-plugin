@@ -404,6 +404,23 @@ def validate_afd_config(
         validate_recovery_config(config)
 
 
+def validate_recovery_runtime(config: VllmConfig) -> None:
+    """Shared startup restrictions for the frontend and EngineCore."""
+    parallel = config.parallel_config
+    if (
+        parallel._api_process_count != 1
+        or parallel.tensor_parallel_size != 1
+        or parallel.data_parallel_size_local != parallel.data_parallel_size
+        or parallel.enable_dbo
+        or parallel.use_ubatching
+        or not config.model_config.enforce_eager
+    ):
+        raise ValueError(
+            "AFD recovery requires a single frontend and local TP1 eager "
+            "without DBO or ubatching"
+        )
+
+
 def validate_recovery_config(config: AFDConfig) -> None:
     """Require an independently numbered Push service for control operations."""
     if (

@@ -48,8 +48,8 @@ byte-identical expert shard weights (every slot of every layer, full
 tensor digests) with the EP weight filter on and off, and negative launch
 checks. DSpark, Attention TP2 and FULL are not covered.
 These results cover cold starts. The experimental
-[recovery frontend](configuration.md#fixed-slot-recovery) has no production
-engine driver or hardware qualification.
+[fixed-slot recovery path](configuration.md#fixed-slot-recovery) supports
+opt-in frontend and engine binding. NPU fault injection remains unverified.
 
 Current `vLLM 0.34.0` validation records (see [installation](installation.md)
 for exact stack pins):

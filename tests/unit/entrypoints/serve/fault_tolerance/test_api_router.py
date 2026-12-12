@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+import asyncio
 from argparse import Namespace
 from types import SimpleNamespace
 
@@ -8,31 +9,42 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from afd_plugin.entrypoints.serve.fault_tolerance.api_router import RecoveryEndpoints
-from tests.unit.fakes.fault_tolerance import CHANGE, Driver, service_config, target
+from tests.unit.fakes.fault_tolerance import (
+    CHANGE,
+    PausedClient,
+    UtilityClient,
+    ft_wire,  # noqa: F401
+    service_config,
+    target,
+)
 from tests.unit.fakes.fault_tolerance import anyio_backend as anyio_backend
 
 pytestmark = pytest.mark.anyio
 
 
-async def client_for(config, *, driver=None):
+async def client_for(config, *, core=None):
     app = FastAPI()
 
     @app.post("/v1/completions")
     async def infer():
         return {"result": "generated"}
 
-    endpoints = RecoveryEndpoints(driver=driver)
+    endpoints = RecoveryEndpoints()
     endpoints.attach_router(app)
-    engine = SimpleNamespace(vllm_config=config) if config else None
+    engine = (
+        SimpleNamespace(vllm_config=config, engine_core=core or UtilityClient())
+        if config
+        else None
+    )
     await endpoints.init_state(engine, app.state, Namespace())
     return AsyncClient(transport=ASGITransport(app=app), base_url="http://a0")
 
 
 async def test_survivor_gates_inference_while_control_routes_remain_available():
-    driver = Driver()
+    core = PausedClient()
     path = f"/afd/changes/{CHANGE}"
     body = target().model_dump(mode="json")
-    async with await client_for(service_config(), driver=driver) as client:
+    async with await client_for(service_config(), core=core) as client:
         assert (await client.get(path)).status_code == 404
         assert (
             await client.post("/afd/topology", json=body | {"old": 1})
@@ -40,41 +52,63 @@ async def test_survivor_gates_inference_while_control_routes_remain_available():
         response = await client.post("/afd/topology", json=body)
         assert response.status_code == 202
         assert response.json()["status"] == "pending"
-        await driver.started.wait()
+        await asyncio.wait_for(core.started.wait(), 5)
         assert (await client.post("/v1/completions")).status_code == 503
         assert (await client.get(path)).json() == response.json()
         conflict = await client.post("/afd/topology", json=body | {"replacement": 11})
         assert conflict.status_code == 409
-        driver.release.set()
-        await driver.finished.wait()
+        core.release.set()
+        await asyncio.wait_for(core.finished.wait(), 5)
         ready = (await client.get(path)).json()
         assert ready["status"] == "ready"
         assert (await client.post("/afd/topology", json=body)).json() == ready
         assert (await client.post("/v1/completions")).status_code == 200
 
-
-async def test_no_driver_never_accepts_topology():
-    async with await client_for(service_config()) as client:
-        response = await client.post(
-            "/afd/topology", json=target().model_dump(mode="json")
-        )
-        assert response.status_code == 503
-        assert (
-            await client.get(f"/afd/changes/{CHANGE}")
-        ).status_code == response.status_code
-        assert (await client.post("/v1/completions")).status_code == 200
+    assert [msg[0] for msg in core.messages] == [
+        "afd_recovery_rank",
+        "handle_fault_tolerance",
+        "afd_barrier",
+        "afd_rebuild",
+        "afd_resume",
+    ]
 
 
-async def test_replacement_without_driver_fails_closed():
-    async with await client_for(service_config(replacement=True)) as client:
-        response = await client.get(f"/afd/changes/{CHANGE}")
-        assert response.json()["status"] == "failed"
+@pytest.mark.parametrize("failure", [None, "afd_verify_replacement"])
+async def test_replacement_needs_worker_verification_before_inference(failure):
+    core = PausedClient(fail_at=failure)
+    async with await client_for(service_config(replacement=True), core=core) as client:
+        await asyncio.wait_for(core.started.wait(), 5)
         assert (await client.post("/v1/completions")).status_code == 503
+        core.release.set()
+        await asyncio.wait_for(core.finished.wait(), 5)
+        response = await client.get(f"/afd/changes/{CHANGE}")
+        assert response.json()["status"] == ("failed" if failure else "ready")
+        assert (await client.post("/v1/completions")).status_code == (
+            503 if failure else 200
+        )
+    assert [msg[0] for msg in core.messages] == [
+        "afd_recovery_rank",
+        "afd_verify_replacement",
+    ]
+
+
+@pytest.mark.parametrize("replacement", [True, False])
+async def test_failed_control_probe_rejects_startup(replacement):
+    core = UtilityClient(fail_at="afd_recovery_rank")
+    with pytest.raises(RuntimeError, match="mismatched"):
+        await client_for(service_config(replacement=replacement), core=core)
+
+
+async def test_frontend_must_own_all_configured_engine_ranks():
+    core = UtilityClient()
+    core.engine_ranks_managed = [0]
+    with pytest.raises(ValueError, match="all local"):
+        await client_for(service_config(), core=core)
 
 
 @pytest.mark.parametrize("config", [None, SimpleNamespace(additional_config={})])
 async def test_unrelated_servers_do_not_activate_recovery(config):
-    async with await client_for(config, driver=Driver()) as client:
+    async with await client_for(config) as client:
         assert (await client.get(f"/afd/changes/{CHANGE}")).status_code == 503
         assert (await client.post("/v1/completions")).status_code == 200
 
@@ -87,4 +121,4 @@ async def test_unsupported_frontend_or_parallelism_rejected(key, value):
     config = service_config()
     setattr(config.parallel_config, key, value)
     with pytest.raises(ValueError, match="single frontend"):
-        await client_for(config, driver=Driver())
+        await client_for(config)
