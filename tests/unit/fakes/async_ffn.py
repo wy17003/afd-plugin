@@ -5,7 +5,7 @@
 import importlib.util
 import sys
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock
 
 
@@ -67,6 +67,22 @@ def load_async_modules(monkeypatch):
     return group, connector, runtime
 
 
+class HostAsyncOutput:
+    """Async output marker recognized by the host-only worker harness."""
+
+
+class _HostWorker:
+    """Model execution boundary of the upstream NPU worker."""
+
+    model_runner: SimpleNamespace
+
+    def execute_model(self, scheduler_output):
+        return self.model_runner.execute_model(scheduler_output)
+
+    def sample_tokens(self, grammar):
+        return self.model_runner.sample_tokens(grammar)
+
+
 def load_ffn_owners(monkeypatch, modules):
     _, _, async_runtime = modules
     for name in (
@@ -86,8 +102,14 @@ def load_ffn_owners(monkeypatch, modules):
         module = ModuleType(name)
         module.__dict__["__getattr__"] = lambda attr: MagicMock(name=attr)
         if name == "vllm_ascend.worker.worker":
-            module.__dict__["NPUWorker"] = object
+            module.__dict__["NPUWorker"] = _HostWorker
         monkeypatch.setitem(sys.modules, name, module)
+    outputs = ModuleType("vllm.v1.outputs")
+    outputs.__dict__.update(
+        AsyncModelRunnerOutput=HostAsyncOutput,
+        ModelRunnerOutput=SimpleNamespace,
+    )
+    monkeypatch.setitem(sys.modules, outputs.__name__, outputs)
     load_host_module(monkeypatch, "afd_plugin.model_executor.models.model_utils")
     load_host_module(monkeypatch, "afd_plugin.connectors.factory")
     sync_runtime = load_host_module(

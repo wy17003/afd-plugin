@@ -126,7 +126,10 @@ cluster routing separately and waits for all services in the same round.
 
 The [EngineCore adapter](compatibility_and_patches.md#monkey-patch-inventory)
 binds the local uni or mp executor after model initialization and before
-the socket threads start. A failed Worker binding stops startup.
+the socket threads start. An opted-in NPU worker binds its
+[recovery state](execution_platforms.md#npu-worker-recovery) during the setup
+RPC and rejects connectors lacking cancellation support. A failed Worker
+binding stops startup.
 vLLM constructs the endpoint with no arguments. In `init_state` the frontend
 awaits `AFDRecoveryDriver.connect(engine_client.engine_core)`.
 An ordinary utility probes all local engines within `control_timeout_s`

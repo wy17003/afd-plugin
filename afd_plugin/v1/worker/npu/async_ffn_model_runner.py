@@ -44,6 +44,8 @@ if TYPE_CHECKING:
     from vllm.tasks import SupportedTask
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 
+    from afd_plugin.v1.worker.npu.recovery import AFDRecoveryState
+
 
 logger = init_logger(__name__)
 
@@ -59,6 +61,7 @@ class AsyncNPUFFNModelRunner:
     """Run Async FFN after Worker or standalone harness deployment admission."""
 
     afd_expected_role = "ffn"
+    afd_recovery: AFDRecoveryState | None = None
 
     def __init__(
         self,
@@ -98,6 +101,17 @@ class AsyncNPUFFNModelRunner:
             raise ValueError("model parameter size must be nonnegative")
         self.model = model
         self.model_memory_usage = parameter_bytes
+
+    def rebind_afd_session(self) -> None:
+        """Re-arm the eager Push loop only after the old receiver has exited."""
+        if (
+            self.effective_mode != "eager"
+            or self._is_shutdown
+            or self._mega_executor is not None
+        ):
+            raise RuntimeError("AFD recovery requires a live eager Push runner")
+        self.session = self.connector.ffn_session()
+        self._first_step = True
 
     def mark_receiver_exited(self) -> None:
         """Allow release only after the owner joined a successful receive loop."""
@@ -426,6 +440,8 @@ class AsyncNPUFFNModelRunner:
             return self._mega_executor()
         assert self._layered_executor is not None
         payload = self.connector.recv_attn_output()
+        if self.afd_recovery is not None:
+            self.afd_recovery.check_running()
         if retained_tensors is not None:
             # A partial capture may already reference the received device buffers.
             self._graph_payload = payload
@@ -442,6 +458,8 @@ class AsyncNPUFFNModelRunner:
         )
         if retained_tensors is not None:
             self._graph_output = output
+        if self.afd_recovery is not None:
+            self.afd_recovery.check_running()
         self.connector.send_ffn_output(output, payload.context)
         return output
 

@@ -579,6 +579,14 @@ by [execution platforms](execution_platforms.md).
 
 ## Failure propagation and shutdown
 
+During [NPU worker recovery](execution_platforms.md#npu-worker-recovery)
+the eager Push receiver records its own stream. A cancelled receive exits
+before using the returned metadata or sending expert output. The control
+thread joins the receiver under the original deadline while keeping the old
+session open. Unrelated device and receiver errors still fail the round.
+After successful local group retirement the worker refreshes the runner's
+session and starts one new receiver before verifying traffic.
+
 `execute_model()` on either worker raises immediately if the native scheduler
 tries to drive FFN work. The runner also rejects a normal execution call that
 lacks its connector metadata/work item.

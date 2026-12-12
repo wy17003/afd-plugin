@@ -9,8 +9,11 @@
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Callable
+from functools import partial
+from typing import TYPE_CHECKING, Any
 
+from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 from vllm.v1.worker.workspace import init_workspace_manager
 from vllm_ascend.utils import register_ascend_fla_customop
 from vllm_ascend.worker.worker import NPUWorker
@@ -28,6 +31,8 @@ from afd_plugin.model_executor.models.model_utils import (
     configure_afd_dspark,
     get_afd_model_config,
 )
+from afd_plugin.v1.fault_tolerance.executor import RecoverCommand
+from afd_plugin.v1.worker.npu import recovery
 from afd_plugin.v1.worker.npu.attention_model_runner_v2 import (
     AFDNPUAttentionModelRunnerV2,
 )
@@ -36,6 +41,59 @@ from afd_plugin.validation import (
     assert_compatible_afd_stack,
     validate_npu_model_runner_v2_config,
 )
+
+if TYPE_CHECKING:
+    import torch
+    from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+    from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput
+
+
+def _cancelled_output(
+    state: recovery.AFDRecoveryState,
+    session: recovery.RecoverySession,
+    req_ids: list[str],
+    output: AsyncModelRunnerOutput | ModelRunnerOutput | None,
+) -> ModelRunnerOutput:
+    """Keep scheduler IDs and KV completions without reading sampled tokens."""
+    if isinstance(output, AsyncModelRunnerOutput):
+        # The D2H copy may still reference tensors owned by the native output.
+        # Keep them alive until the cancellation stream and device have synced.
+        with state.condition:
+            if state.session is session and state.discarded_outputs is not None:
+                state.discarded_outputs.append(output)
+        kv = output.get_kv_connector_output()
+    else:
+        kv = output.kv_connector_output if output is not None else None
+    return ModelRunnerOutput(req_ids=req_ids, kv_connector_output=kv)
+
+
+class _RecoveryOutput(AsyncModelRunnerOutput):
+    """Resolve the native future on vLLM's chosen output thread, or discard it."""
+
+    def __init__(
+        self,
+        output: AsyncModelRunnerOutput,
+        state: recovery.AFDRecoveryState,
+        stream: torch.npu.Stream,
+        req_ids: list[str],
+    ) -> None:
+        self.output = output
+        self.state = state
+        self.session = state.session
+        self.stream = stream
+        self.req_ids = req_ids
+
+    def get_kv_connector_output(self) -> KVConnectorOutput | None:
+        return self.output.get_kv_connector_output()
+
+    def get_output(self) -> ModelRunnerOutput:
+        try:
+            with self.state.operation(self.stream, output_session=self.session):
+                return self.output.get_output()
+        except recovery.StepCancelledError:
+            return _cancelled_output(
+                self.state, self.session, self.req_ids, self.output
+            )
 
 
 class AFDNPUAttentionWorker(NPUWorker):
@@ -46,6 +104,120 @@ class AFDNPUAttentionWorker(NPUWorker):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         apply_afd_ascend_patches_if_needed()
         super().__init__(*args, **kwargs)
+
+    afd_recovery: recovery.AFDRecoveryState | None = None
+
+    def bind_afd_recovery(self, rank: int) -> None:
+        self.afd_recovery = recovery.bind_afd_recovery(self, rank)
+        self._afd_req_ids: list[str] = []
+
+    @property
+    def afd_generation(self) -> int:
+        return recovery.state_for(self).generation
+
+    def prepare_afd_recovery(
+        self, command: RecoverCommand, accepted: Callable[[], None]
+    ) -> None:
+        recovery.prepare_afd_recovery(self, command, accepted)
+
+    def rebuild_afd_group(
+        self, change_id: str, generation: int, host: str, port: int, deadline: float
+    ) -> int:
+        return recovery.rebuild_afd_group(
+            self, change_id, generation, host, port, deadline
+        )
+
+    def verify_afd_replacement(
+        self, change_id: str, generation: int, deadline: float
+    ) -> int:
+        return recovery.verify_afd_replacement(self, change_id, generation, deadline)
+
+    def get_afd_recovery_streams(self) -> tuple[torch.npu.Stream, ...]:
+        return recovery.state_for(self).streams
+
+    def wait_afd_execution_exit(self, command: RecoverCommand) -> None:
+        recovery.state_for(self).wait_idle(command, outputs=True)
+
+    def resume_afd_execution(self, command: RecoverCommand) -> None:
+        # A cancellation between execute_model and sample_tokens leaves the
+        # previous step's model state and possibly unrecorded copy events.
+        command.remaining()
+        runner = self.model_runner
+        runner.execute_model_state = None
+        self._afd_req_ids = []
+        if runner.speculator is not None or runner.sync_spec_pp_cpu_counts:
+            import torch
+
+            runner.num_computed_tokens_event = torch.npu.Event()
+        if runner.speculator is not None:
+            from vllm.v1.worker.gpu.spec_decode.utils import DraftTokensHandler
+
+            runner.draft_tokens_handler = DraftTokensHandler(self.device)
+
+    def check_afd_execution(self) -> None:
+        recovery.state_for(self).check_running()
+
+    def _run_afd_step(
+        self,
+        state: recovery.AFDRecoveryState,
+        run: Callable[[], ModelRunnerOutput | AsyncModelRunnerOutput | None],
+    ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
+        runner = self.model_runner
+        streams: tuple[torch.npu.Stream, ...] = (runner.output_copy_stream,)
+        if runner.speculator is not None or runner.sync_spec_pp_cpu_counts:
+            streams += (runner.num_computed_tokens_stream,)
+        if runner.speculator is not None:
+            streams += (runner.draft_tokens_handler.copy_stream,)
+        output = None
+        session = state.session
+        try:
+            with state.operation(runner.main_stream, dependencies=streams):
+                output = run()
+                if isinstance(output, AsyncModelRunnerOutput):
+                    return _RecoveryOutput(
+                        output, state, runner.output_copy_stream, self._afd_req_ids
+                    )
+                return output
+        except recovery.StepCancelledError:
+            return _cancelled_output(state, session, self._afd_req_ids, output)
+
+    def execute_model(
+        self, scheduler_output: SchedulerOutput
+    ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
+        state = self.afd_recovery
+        if state is None:
+            return super().execute_model(scheduler_output)
+        # Async scheduling may issue the paired sample RPC even if this
+        # execution was already fenced. Both need this exact set of IDs.
+        self._afd_req_ids = list(scheduler_output.num_scheduled_tokens)
+        return self._run_afd_step(
+            state, partial(super().execute_model, scheduler_output)
+        )
+
+    def sample_tokens(
+        self, grammar_output: GrammarOutput | None
+    ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
+        state = self.afd_recovery
+        if state is None:
+            return super().sample_tokens(grammar_output)
+        output = self._run_afd_step(
+            state, partial(super().sample_tokens, grammar_output)
+        )
+        # vLLM also uses None to relay an earlier failed execute_model RPC.
+        return output
+
+    def take_draft_token_ids(self) -> DraftTokenIds | None:
+        state = self.afd_recovery
+        if state is None:
+            return super().take_draft_token_ids()
+        try:
+            with state.operation(
+                self.model_runner.draft_tokens_handler.copy_stream,
+                output_session=state.session,
+            ):
+                return super().take_draft_token_ids()
+        except recovery.StepCancelledError:
+            return None
 
     def init_device(self) -> None:
         afd_config = assert_compatible_afd_stack(
