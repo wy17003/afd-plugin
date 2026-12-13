@@ -10,6 +10,9 @@ from dataclasses import dataclass, field
 from threading import Condition, Event
 from typing import TYPE_CHECKING, Protocol, TypeAlias, runtime_checkable
 
+from afd_plugin.connectors.npu.async_cam_runtime.async_cam_session import (
+    CAMReceiverStoppedError,
+)
 from afd_plugin.v1.fault_tolerance.executor import RecoverCommand
 from afd_plugin.v1.worker.npu import recovery_streams
 
@@ -43,14 +46,6 @@ class RecoveryConnector(Protocol):
     def verify_session(self, change_id: str, deadline: float) -> bool:
         """Return True only after validating traffic on the new group."""
         ...
-
-
-class CAMReceiverStoppedError(RuntimeError):
-    """Cancellation reported by a Push receiver before consuming its metadata."""
-
-    def __init__(self, session: RecoverySession):
-        self.session = session
-        super().__init__("AFD receive cancelled")
 
 
 class StepCancelledError(Exception):

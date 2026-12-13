@@ -41,6 +41,9 @@ layered FFN FULL, without DBO; see
 [MRV2 deployment](npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md#modelrunnerv2-deployment).
 
 Independent Async CAM service numbering for DeepSeek-V4 is experimental.
+The [recovery probe](design/module/connector_contracts.md#push-session-recovery)
+checks HCCL communication only. Output accuracy after recovery remains unverified.
+
 Four-service A3 qualification on a CANN 9.3.0.P257 host with the W4A8 MTP
 checkpoint, TP1, eager execution, no speculative decoding: token-identical
 output versus native global DP numbering from both Attention entries,

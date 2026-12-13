@@ -77,6 +77,7 @@ native vLLM DBO retains scheduling and microbatch ownership.
 | Ascend CAMP2P | [`npu/camp2p/connector.py`](../../../afd_plugin/connectors/npu/camp2p/connector.py) | [`test_camp2p_connector.py`](../../../tests/unit/connectors/test_camp2p_connector.py), [`test_camp2p_token_ids.py`](../../../tests/unit/connectors/test_camp2p_token_ids.py), [`test_external_routing.py`](../../../tests/unit/connectors/test_external_routing.py), [DeepSeek-V2-Lite E2E](../../../tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py) |
 | Ascend CAM async | [`npu/async_cam.py`](../../../afd_plugin/connectors/npu/async_cam.py), [`Push/Pull sessions`](../../../afd_plugin/connectors/npu/async_cam_runtime/async_cam_session.py) | [Connector unit tests](../../../tests/unit/connectors/test_async_cam_connector.py), [CAM host contracts](../../../tests/unit/connectors/npu/test_async_cam.py), [fused routing device test](../../../tests/npu/test_async_cam_connector.py), [`test_async_cam_npu.py`](../../../tests/e2e/models/deepseek_v4_flash/test_async_cam_npu.py) |
 | Ascend Mega (A5) | [`npu/async_mega/`](../../../afd_plugin/connectors/npu/async_mega/) | [`test_connector.py`](../../../tests/unit/connectors/npu/async_mega/test_connector.py), [`test_dispatch.py`](../../../tests/unit/connectors/npu/async_mega/test_dispatch.py), [`test_mega_remote.py`](../../../tests/unit/connectors/npu/async_mega/test_mega_remote.py), [`test_mega_topology.py`](../../../tests/unit/connectors/npu/test_mega_topology.py) |
+| [Push session recovery](#push-session-recovery) | [Window inspection](../../../afd_plugin/connectors/npu/async_cam_runtime/async_cam_window.py), [phase synchronization](../../../afd_plugin/connectors/npu/async_cam_runtime/async_cam_startup.py) | [Window tests](../../../tests/unit/connectors/npu/async_cam_runtime/test_async_cam_window.py), [startup tests](../../../tests/unit/connectors/npu/test_async_cam_startup.py), [connector tests](../../../tests/unit/connectors/npu/test_async_cam.py) |
 | Process-group construction | [`afd_process_group.py`](../../../afd_plugin/distributed/afd_process_group.py) | Connector initialization tests plus platform E2E paths |
 
 ## Factory and construction
@@ -389,6 +390,43 @@ The input-ID cache still records shapes when graphs are enabled, including
 eager fallback shapes; it does not yet share the hidden-state retention policy.
 See [`test_p2p_connector.py`](../../../tests/unit/connectors/test_p2p_connector.py)
 for capture-address reuse and eager-cache regression coverage.
+
+## Push session recovery
+
+An explicit [recovery configuration](../../configuration.md#fixed-slot-recovery)
+selects the TP1 eager Push path. Ordinary Push, FULL and Pull use their
+existing startup and transfer protocols. Native receiver cancellation and
+hardware validation remain pending.
+
+The [worker](execution_platforms.md#npu-worker-recovery) stops admission before
+issuing a pinned host-to-device copy of one into the first 32-bit word of
+`comm_args` on a dedicated stream. The session retains the source, stream
+and destination through device synchronization. Every admitted native call
+leaves its submission scope before the worker can complete preparation.
+FFN waits for receive completion in that scope and rejects cancelled results
+before reading any metadata. Attention still records a refused dispatch in
+its stage FIFO and consumes the matching combine with a zero result of the
+expected shape. The worker discards this output.
+
+Survivors use the original deadline for a fresh Store, startup negotiation,
+process group and verification. The group name includes the change UUID.
+The HCCL backend supplies the communicator name for operators and for the
+[local window query](../../../afd_plugin/connectors/npu/async_cam_runtime/async_cam_window.py).
+Each survivor holds both groups until it has two valid disjoint ranges.
+It then destroys its own old group once and releases the old session after
+successful retirement. A replacement only joins the new group. A failed or
+late operation retains the outstanding resources and its local stage.
+Neither a duplicate command nor shutdown retries an uncertain destruction.
+
+Each FFN rank starts its receiver, announces service readiness on the new
+Store and enters `phase("probe", deadline)`. Once all receivers are ready,
+each Attention rank dispatches to every FFN rank and waits for the device
+event after combine receive. It then joins the same phase. All ranks wait
+for every `ready` marker under the new session nonce before serving traffic.
+A transfer error or an expired recovery deadline fails the probe.
+
+The probe checks HCCL round-trip completion. It does not validate model
+outputs, safe HCCL teardown or device reuse after a remote fault.
 
 ## Failure behavior
 

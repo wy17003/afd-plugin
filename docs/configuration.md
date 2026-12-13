@@ -80,6 +80,14 @@ Restrict access to `/afd/topology` and `/afd/changes/` to Motor at the
 network or proxy boundary. The plugin does not authenticate these routes
 and vLLM's inference API key does not protect them.
 
+On independently numbered Push services, opting in also selects the
+[connector recovery protocol](design/module/connector_contracts.md#push-session-recovery).
+FFN ranks synchronize receives to check for cancellation. All ranks need
+matching settings. Use direct NPU launch (`TASK_QUEUE_ENABLE=0`) for recovery.
+Each survivor needs memory for two independent HCCL windows. Before resuming
+traffic, each Attention rank must complete a Push round trip through every
+FFN rank within the recovery deadline.
+
 Motor sends `POST /afd/topology` to each
 survivor. The following example targets the first Attention service.
 

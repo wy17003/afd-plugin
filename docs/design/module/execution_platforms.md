@@ -83,7 +83,8 @@ The [executor control channel](plugin_boundary.md#engine-recovery-control)
 binds a separate [recovery state](../../../afd_plugin/v1/worker/npu/recovery.py)
 to each explicitly enabled Push worker before serving. Binding checks the
 local DP rank, session and connector capabilities, and direct device launch.
-The shipped connector and executor do not yet enable this path. The
+The [Push connector](connector_contracts.md#push-session-recovery) implements
+the host contract. The
 [stream adapter](../../../afd_plugin/v1/worker/npu/recovery_streams.py)
 requires `torch_npu.npu.get_task_queue_enable()` to return zero. An enabled
 host queue could post old operations after a stream abort. Recovery leaves

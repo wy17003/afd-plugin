@@ -312,6 +312,9 @@ For the experimental FlashComm1/SP cases, set
 `VLLM_ASCEND_ENABLE_FLASHCOMM1=1` only on Attention. Set it to `0` for plain TP
 Attention and on every FFN process.
 
+The [recovery probe](../design/module/connector_contracts.md#push-session-recovery)
+checks that dispatch and combine complete across the rebuilt HCCL group.
+
 At initialization, the runtime verifies all four
 `torch.ops.afd_ascend.afd_async_*` operators and logs the plugin version and
 actual vendor library path. Missing source operators fail startup.
@@ -319,7 +322,8 @@ actual vendor library path. Missing source operators fail startup.
 ## Current limitations
 
 - [Fixed-slot recovery](../configuration.md#fixed-slot-recovery) provides
-  an experimental HTTP contract. Live CAM group recovery remains unsupported.
+  experimental HTTP endpoints and an opt-in TP1 eager Push protocol.
+  Live CAM group recovery remains unsupported.
 - Attention is eager except for the DeepSeek-V4 native decode graph profile above.
   FFN FULL targets homogeneous W4A8 or W8A8 layers on A3/910C;
   see [supported configuration](../design/npu/async_ffn_runtime.md#selection-and-startup)

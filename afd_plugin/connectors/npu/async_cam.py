@@ -18,15 +18,22 @@ import os
 import time
 from collections.abc import Mapping
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
+from functools import partial
+from threading import Lock
 from typing import TYPE_CHECKING, Any, Final, cast
+from uuid import UUID
 
 import torch
 from torch import Tensor
 from vllm.logger import init_logger
 
-from afd_plugin.config import AFDConfig
+from afd_plugin.config import (
+    AFDConfig,
+    validate_recovery_config,
+    validate_recovery_runtime,
+)
 from afd_plugin.config_utils import (
     coerce_extra_bool,
     coerce_extra_int,
@@ -46,6 +53,7 @@ from afd_plugin.connectors.metadata import (
 )
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_session import (
     CAM_COMM_ID,
+    CAMReceiverStoppedError,
     PullCAMSession,
     PushCAMSession,
 )
@@ -53,6 +61,11 @@ from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
     GRAPH_STARTUP_TIMEOUT_SECONDS,
     POLL_SECONDS,
     AsyncCAMGraphStartup,
+    remaining_seconds,
+)
+from afd_plugin.connectors.npu.async_cam_runtime.async_cam_window import (
+    ensure_independent_windows,
+    query_hccl_window,
 )
 from afd_plugin.distributed import (
     create_hccl_process_group_options,
@@ -229,6 +242,29 @@ class AFDAsyncTransferState(AFDTransferState):
     send_completion: Tensor | None = None
 
 
+@dataclass
+class _PushRecovery:
+    """Retain both domains across partial failures. Only serving groups may close."""
+
+    change_id: str | None
+    stage: str = "starting"
+    candidate_pg: ProcessGroup | None = None
+    candidate_session: PushCAMSession | None = None
+    lock: Lock = field(default_factory=Lock)
+
+
+def _push_recovery(config: AFDConfig, vllm_config: VllmConfig) -> _PushRecovery | None:
+    if config.role_rank_offset is None:
+        return None
+    from vllm import envs
+
+    if "afd_recovery" not in (envs.VLLM_PLUGINS or ()):
+        return None
+    validate_recovery_config(config)
+    validate_recovery_runtime(vllm_config)
+    return _PushRecovery(str(UUID(config.change_id)) if config.change_id else None)
+
+
 class CAMAsyncAFDConnector(AFDConnectorBase):
     """CAM-backed asynchronous connector for Ascend NPU AFD.
 
@@ -242,6 +278,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
 
     control_plane = None
     extra_info: AFDAsyncExtraInfo
+    _recovery: _PushRecovery | None = None
 
     @classmethod
     def parse_extra_config(
@@ -290,8 +327,13 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         self.attn_size = self.topology.attn_size
         self.ffn_size = self.topology.ffn_size
         self.expert_per_rank = self.topology.expert_per_rank
+        if not extra_info.ffn_mega_moe:
+            self._recovery = _push_recovery(afd_config, vllm_config)
         self.graph_startup = AsyncCAMGraphStartup(
-            self.world_rank, self.attn_size, self.topology.world_size
+            self.world_rank,
+            self.attn_size,
+            self.topology.world_size,
+            recovery=self._recovery is not None,
         )
         self._session: PushCAMSession | PullCAMSession = (
             PullCAMSession(
@@ -304,7 +346,9 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 receive_capacity=cam_receive_capacity(),
             )
             if extra_info.ffn_mega_moe
-            else PushCAMSession(self.activation_dtype)
+            else PushCAMSession(
+                self.activation_dtype, recovery=self._recovery is not None
+            )
         )
 
     @property
@@ -330,38 +374,82 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
 
         All Attention and FFN ranks must call this method with identical
         rendezvous and topology settings. Missing/duplicate ranks or mismatched
-        world sizes fail or time out during the 30-minute rendezvous.
+        world sizes fail or time out. Replacements use the control timeout.
         """
         if self._initialized:
             return
 
-        self.cam_pg = init_afd_process_group(
-            backend="hccl",
-            init_method=f"tcp://{self.afd_config.host}:{self.afd_config.port}",
-            world_size=self.topology.world_size,
-            rank=self.world_rank,
-            group_name=AFD_ASYNC_CAM_GROUP_NAME,
-            timeout=timedelta(minutes=30),
-            pg_options=create_hccl_process_group_options(
-                self.hccl_buffer_size_mb,
-            ),
-            store_callback=self._initialize_graph_startup,
-        )
-        backend = self.cam_pg._get_backend(torch.device("npu"))
-        self.group_name = str(backend.get_hccl_comm_name(self.world_rank))
+        recovery = self._recovery
+        change_id = recovery.change_id if recovery else None
+        if recovery is not None:
+            with recovery.lock:
+                if recovery.stage != "starting":
+                    raise RuntimeError("CAM initialization already attempted")
+                recovery.stage = "joining"
+        if change_id is not None:
+            # Worker construction and model loading precede rendezvous.
+            self.graph_startup.deadline = (
+                time.monotonic() + self.afd_config.control_timeout_s
+            )
         try:
+            self.cam_pg = self._create_group(
+                self.graph_startup,
+                self.afd_config.host,
+                self.afd_config.port,
+                change_id,
+            )
+            self.group_name = self._comm_name(self.cam_pg)
             self._session.initialize(f"npu:{self.local_rank}", self.group_name)
+            if change_id is not None:
+                # Probe only after the worker has bound all new receivers.
+                assert recovery is not None and self.graph_startup.deadline is not None
+                query_hccl_window(self.group_name, self.world_rank)
+                remaining_seconds(self.graph_startup.deadline)
+                recovery.stage = "awaiting probe"
+            self._initialized = True
         except Exception as exc:
             self.graph_startup.fail(exc)
             raise
-        self._initialized = True
-        if self.world_rank < self.attn_size and (
-            self.graph_startup.mode == "full"
-            or self.afd_config.dp_rank_offset is not None
+        if (
+            change_id is None
+            and self.world_rank < self.attn_size
+            and (
+                self.graph_startup.mode == "full"
+                or self.afd_config.dp_rank_offset is not None
+            )
         ):
             self._run_attention_startup()
+        if recovery and change_id is None:
+            recovery.stage = "serving"
 
-    def _initialize_graph_startup(self, store: Store) -> None:
+    def _create_group(
+        self, startup: AsyncCAMGraphStartup, host: str, port: int, change_id: str | None
+    ) -> ProcessGroup:
+        name = AFD_ASYNC_CAM_GROUP_NAME
+        timeout = timedelta(minutes=30)
+        if change_id is not None:
+            name = f"{name}_{change_id}"
+            assert startup.deadline is not None
+            timeout = timedelta(seconds=remaining_seconds(startup.deadline))
+        return init_afd_process_group(
+            backend="hccl",
+            init_method=f"tcp://{host}:{port}",
+            world_size=self.topology.world_size,
+            rank=self.world_rank,
+            group_name=name,
+            timeout=timeout,
+            deadline=startup.deadline,
+            pg_options=create_hccl_process_group_options(self.hccl_buffer_size_mb),
+            store_callback=partial(self._initialize_graph_startup, startup),
+        )
+
+    def _comm_name(self, group: ProcessGroup) -> str:
+        backend = group._get_backend(torch.device("npu"))
+        return str(backend.get_hccl_comm_name(self.world_rank))
+
+    def _initialize_graph_startup(
+        self, startup: AsyncCAMGraphStartup, store: Store
+    ) -> None:
         signature = repr(
             (
                 self.attn_size,
@@ -376,25 +464,24 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             )
         )
         signature = self._session.signature_prefix + signature
-        self.graph_startup.initialize(store, signature)
-        if self.graph_startup.mode == "full":
-            try:
-                if self.max_num_batched_tokens // self.tp_size > CAM_MAX_SOURCE_ROWS:
-                    raise ValueError(
-                        "Async CAM graph source rows exceed the uint16 protocol bound"
-                    )
-                self.graph_startup.phase("validated")
-            except Exception as exc:
-                self.graph_startup.fail(exc)
-                raise
+        startup.initialize(store, signature)
+        if startup.mode == "full":
+            if self.max_num_batched_tokens // self.tp_size > CAM_MAX_SOURCE_ROWS:
+                raise ValueError(
+                    "Async CAM graph source rows exceed the uint16 protocol bound"
+                )
+            startup.phase("validated")
 
-    def wait_graph_device(self, event: torch.npu.Event) -> None:
-        deadline = time.monotonic() + GRAPH_STARTUP_TIMEOUT_SECONDS
+    def wait_graph_device(
+        self, event: torch.npu.Event, deadline: float | None = None
+    ) -> None:
+        if deadline is None:
+            deadline = time.monotonic() + GRAPH_STARTUP_TIMEOUT_SECONDS
         while not event.query():
             self.graph_startup.check_failure()
             if time.monotonic() >= deadline:
                 raise TimeoutError("Async graph warmup timed out; retain resources")
-            time.sleep(POLL_SECONDS)
+            time.sleep(min(POLL_SECONDS, remaining_seconds(deadline)))
 
     def graph_startup_chunks(self) -> int:
         """Every A TP rank sends one row to experts [0, topk)."""
@@ -411,31 +498,49 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         experts_per_chunk = cam_receive_capacity() // self.tp_size
         return max(1, (local_experts + experts_per_chunk - 1) // experts_per_chunk)
 
-    def _run_attention_startup(self) -> None:
-        assert self.graph_startup.warmup_layer_id is not None
+    def _run_attention_startup(self, deadline: float | None = None) -> None:
+        layer = self.graph_startup.warmup_layer_id
+        assert layer is not None
         device = torch.device(f"npu:{self.local_rank}")
-        hidden = torch.ones(
-            (1, self.hidden_size), dtype=self.activation_dtype, device=device
-        )
-        ids = torch.arange(self.topk, dtype=torch.int32, device=device).view(1, -1)
-        weights = torch.full((1, self.topk), 1 / self.topk, device=device)
         try:
-            # Every A/F rank participates in cold MC2 warmup before capture.
-            context = AFDTransferContext(
-                AFDTransferMetadata(self.graph_startup.warmup_layer_id, 0, [1])
+            rows = 1
+            if self._recovery is not None:
+                # Stripe top-k routes across all FFN ranks, even when there
+                # are more ranks than experts selected by a single token.
+                rows = (self.ffn_size + self.topk - 1) // self.topk
+                routes = [
+                    (i % self.ffn_size) * self.expert_per_rank
+                    + (i // self.ffn_size) % self.expert_per_rank
+                    for i in range(rows * self.topk)
+                ]
+                ids = torch.tensor(routes, dtype=torch.int32, device=device).view(
+                    rows, self.topk
+                )
+            else:
+                ids = torch.arange(self.topk, dtype=torch.int32, device=device).view(
+                    1, -1
+                )
+            hidden = torch.ones(
+                (rows, self.hidden_size), dtype=self.activation_dtype, device=device
             )
+            weights = torch.full((rows, self.topk), 1 / self.topk, device=device)
+            context = AFDTransferContext(AFDTransferMetadata(layer, 0, [rows]))
             self.send_attn_output(hidden, context, topk_ids=ids, topk_weights=weights)
             output = self.recv_ffn_output(hidden, context=context)
             done = torch.npu.Event()
             done.record()
-            self.wait_graph_device(done)
+            if deadline is None:
+                self.wait_graph_device(done)
+            else:
+                self.wait_graph_device(done, deadline)
             del output
             if self.graph_startup.mode == "full":
                 self.graph_startup.phase("warmup")
                 self.graph_startup.phase("captured")
                 self.graph_startup.wait_service_ready()
         except Exception as exc:
-            self.graph_startup.fail(exc)
+            if deadline is None:
+                self.graph_startup.fail(exc)
             raise
 
     def ffn_session(self) -> FFNExecutionSession:
@@ -446,14 +551,112 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
 
     def close(self) -> None:
         """Destroy the HCCL process group and clear pending transfer states."""
-        self._session.prepare_close(self._initialized)
+        recovery = self._recovery
+        if recovery is None:
+            self._session.prepare_close(self._initialized)
+        else:
+            with recovery.lock:
+                if recovery.stage == "closed":
+                    return
+                if recovery.stage not in {"serving", "starting"}:
+                    raise RuntimeError(f"Retain CAM resources during {recovery.stage}")
+                self._session.prepare_close(self._initialized)
+                recovery.stage = "closing"
         if self.cam_pg is not None:
-            import torch.distributed as dist
-
-            dist.destroy_process_group(self.cam_pg)
+            torch.distributed.destroy_process_group(self.cam_pg)
         self.cam_pg = None
         self._session.release()
         self._initialized = False
+        if recovery:
+            recovery.stage = "closed"
+
+    def rebuild_session(
+        self, change_id: str, host: str, port: int, deadline: float
+    ) -> bool:
+        """Swap a quiescent Push session after proving local window isolation."""
+        old_session = self._require_push_session()
+        recovery = self._recovery
+        if recovery is None or self.cam_pg is None:
+            raise RuntimeError("CAM recovery is disabled")
+        change_id = str(UUID(change_id))
+        remaining_seconds(deadline)
+        if not old_session.wait_submissions_stopped(deadline):
+            raise RuntimeError("CAM session has not drained")
+        with recovery.lock:
+            if recovery.stage != "serving" or recovery.change_id == change_id:
+                raise RuntimeError("stale or overlapping CAM rebuild")
+            recovery.change_id = change_id
+            recovery.stage = "joining"
+        startup = AsyncCAMGraphStartup(
+            self.world_rank,
+            self.attn_size,
+            self.topology.world_size,
+            recovery=True,
+            deadline=deadline,
+        )
+        startup.plan = self.graph_startup.plan
+        session = PushCAMSession(self.activation_dtype, recovery=True)
+        recovery.candidate_session = session
+        try:
+            old_window = query_hccl_window(self.group_name, self.world_rank)
+            group = self._create_group(startup, host, port, change_id)
+            recovery.candidate_pg = group
+            remaining_seconds(deadline)
+            name = self._comm_name(group)
+            remaining_seconds(deadline)
+            window = query_hccl_window(name, self.world_rank)
+            ensure_independent_windows(old_window, window)
+            remaining_seconds(deadline)
+            session.initialize(f"npu:{self.local_rank}", name)
+            remaining_seconds(deadline)
+            # No further queries or submissions to the old communicator.
+            # Never retry an ambiguous HCCL shutdown, including from close().
+            recovery.stage = "retiring old group"
+            torch.distributed.destroy_process_group(self.cam_pg)
+            self.cam_pg = None
+            self._initialized = False
+            recovery.stage = "old group retired"
+            remaining_seconds(deadline)
+            recovery.stage = "releasing old session"
+            old_session.release()
+            self.cam_pg, self.group_name = group, name
+            self.graph_startup, self._session = startup, session
+            recovery.candidate_pg = recovery.candidate_session = None
+            recovery.stage = "old session released"
+            remaining_seconds(deadline)
+            self._initialized = True
+            recovery.stage = "awaiting probe"
+            return True
+        except Exception as exc:
+            startup.fail(exc)
+            raise
+
+    def verify_session(self, change_id: str, deadline: float) -> bool:
+        """Wait for every Attention rank to complete a Push round trip."""
+        recovery = self._recovery
+        if recovery is None:
+            raise RuntimeError("CAM recovery is disabled")
+        with recovery.lock:
+            if recovery.stage != "awaiting probe" or recovery.change_id != str(
+                UUID(change_id)
+            ):
+                raise RuntimeError("unexpected CAM verification")
+            recovery.stage = "verifying"
+        try:
+            remaining_seconds(deadline)
+            if self.world_rank < self.attn_size:
+                self.graph_startup.wait_service_ready(deadline)
+                remaining_seconds(deadline)
+                self._run_attention_startup(deadline)
+            else:
+                # Worker enters verification only after starting the receiver.
+                self.graph_startup.service_ready()
+            self.graph_startup.phase("probe", deadline)
+            recovery.stage = "serving"
+            return True
+        except Exception as exc:
+            self.graph_startup.fail(exc)
+            raise
 
     def select_experts(self, **kwargs: Any) -> tuple[Tensor, Tensor]:
         """Run the target vLLM-Ascend router on Attention."""
@@ -587,8 +790,12 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             dynamic_quant=self.dynamic_quant,
         )
         _log_cam_op_values("async_dispatch_recv", "inputs", **args)
-        outputs = torch.ops.afd_ascend.afd_async_dispatch_recv(**args)
-        hidden_states, dynamic_scales, batch_info, expert_token_nums = outputs
+        with session.submission() as admitted:
+            if not admitted:
+                raise CAMReceiverStoppedError(session)
+            outputs = torch.ops.afd_ascend.afd_async_dispatch_recv(**args)
+            session.check_receiver()
+            hidden_states, dynamic_scales, batch_info, expert_token_nums = outputs
         _log_cam_op_values(
             "async_dispatch_recv",
             "outputs",
@@ -612,7 +819,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         **kwargs: Any,
     ) -> None:
         """Return a Push work item with its original dispatch metadata."""
-        self._require_push_session()
+        session = self._require_push_session()
         states = _require_async_transfer_state(context)
         token_nums_rankid_layeridx = states.token_nums_rankid_layeridx
         if token_nums_rankid_layeridx is None:
@@ -630,7 +837,10 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             tp_size=self.tp_size,
         )
         _log_cam_op_values("async_combine_send", "inputs", **args)
-        states.send_completion = torch.ops.afd_ascend.afd_async_combine_send(**args)
+        with session.submission() as admitted:
+            if not admitted:
+                raise CAMReceiverStoppedError(session)
+            states.send_completion = torch.ops.afd_ascend.afd_async_combine_send(**args)
 
     def _require_push_session(self) -> PushCAMSession:
         self._require_initialized()

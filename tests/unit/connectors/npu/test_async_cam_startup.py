@@ -7,6 +7,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -242,6 +243,22 @@ def test_phase_requires_all_ranks_and_failure_wins_over_ready(monkeypatch, stage
         owners[-1].phase(stage)
     with pytest.raises(RuntimeError, match="peer failed"):
         owners[-1].service_ready()
+
+
+def test_probe_phase_waits_only_until_recovery_deadline(monkeypatch):
+    owner = startup_world()[0]
+    elapsed = 0.0
+
+    def sleep(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    clock = SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep)
+    monkeypatch.setattr(startup_module, "time", clock)
+    deadline = startup_module.POLL_SECONDS / 2
+    with pytest.raises(TimeoutError, match="deadline expired"):
+        owner.phase("probe", deadline)
+    assert elapsed == deadline
 
 
 def test_attention_waits_for_every_ffn_service(monkeypatch):
