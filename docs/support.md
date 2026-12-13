@@ -53,6 +53,8 @@ checks. DSpark, Attention TP2 and FULL are not covered.
 These results cover cold starts. The experimental
 [fixed-slot recovery path](configuration.md#fixed-slot-recovery) supports
 opt-in frontend and engine binding. NPU fault injection remains unverified.
+The [unmatched receive test](../tests/npu/README.md#push-receive-cancellation)
+covers local polling only.
 
 Current `vLLM 0.34.0` validation records (see [installation](installation.md)
 for exact stack pins):

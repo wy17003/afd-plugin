@@ -395,8 +395,9 @@ for capture-address reuse and eager-cache regression coverage.
 
 An explicit [recovery configuration](../../configuration.md#fixed-slot-recovery)
 selects the TP1 eager Push path. Ordinary Push, FULL and Pull use their
-existing startup and transfer protocols. Native receiver cancellation and
-hardware validation remain pending.
+existing startup and transfer protocols. Recovery sessions select the
+[native cancellation protocol](../npu/cam_async_routed_ops.md#push-receive-cancellation)
+explicitly, so an ordinary one-element placeholder is never polled.
 
 The [worker](execution_platforms.md#npu-worker-recovery) stops admission before
 issuing a pinned host-to-device copy of one into the first 32-bit word of

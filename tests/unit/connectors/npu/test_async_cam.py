@@ -328,6 +328,20 @@ def push_world(monkeypatch, cam):
     return PushTestWorld(monkeypatch, cam.connector_module)
 
 
+def test_recovery_receivers_use_push_id_with_cancel_word(push_world):
+    attention, _, ffn, _ = push_world.members
+    hidden = _FakeTensor((3, 16))
+    module = push_world.module
+    context = module.AFDTransferContext(module.AFDTransferMetadata(2, 0, [3]))
+    attention.send_attn_output(hidden, context, **_topk_payload(3))
+    attention.recv_ffn_output(hidden, context=context)
+    ffn.recv_attn_output()
+    _, (_, combine), (_, dispatch) = push_world.torch.ops.afd_ascend.calls
+    for args, comm_id in (combine[3:5], dispatch[1:3]):
+        assert comm_id == 0
+        assert args.shape == (2,) and args.dtype == push_world.torch.float16
+
+
 @pytest.mark.parametrize("fence_after_send", [False, True])
 def test_fenced_attention_keeps_one_matching_zero_result(push_world, fence_after_send):
     connector = push_world.members[0]

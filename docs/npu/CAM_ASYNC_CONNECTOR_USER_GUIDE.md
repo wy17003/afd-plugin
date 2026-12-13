@@ -323,6 +323,8 @@ actual vendor library path. Missing source operators fail startup.
 
 - [Fixed-slot recovery](../configuration.md#fixed-slot-recovery) provides
   experimental HTTP endpoints and an opt-in TP1 eager Push protocol.
+  Rebuild both native components before running the
+  [receive cancellation check](../../tests/npu/README.md#push-receive-cancellation).
   Live CAM group recovery remains unsupported.
 - Attention is eager except for the DeepSeek-V4 native decode graph profile above.
   FFN FULL targets homogeneous W4A8 or W8A8 layers on A3/910C;

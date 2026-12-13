@@ -65,6 +65,9 @@ count to equal DP × TP. See the
 The control API is experimental and off by default. The API server binds
 its driver to every local EngineCore automatically. An unsupported Worker
 or failed startup probe stops the launch.
+The [native receive path](design/npu/cam_async_routed_ops.md#push-receive-cancellation)
+requires matching rebuilt bindings and kernels. NPU fault-injection
+qualification is pending.
 Keep `change_id` unset for normal cold starts. Do not configure the retired
 `addr` or `peer_control_addrs` registration fields.
 

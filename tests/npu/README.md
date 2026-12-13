@@ -164,7 +164,7 @@ rank. Multi-node launches use the usual torchrun rendezvous arguments;
 
 The harness creates a Gloo world for control traffic and a separate full-rank
 HCCL group for payloads. It passes the actual HCCL communicator name to every
-operator. `comm_id=0` and FP16 `comm_args` are reserved ABI placeholders.
+operator. Ordinary runs pass `comm_id=0` and a single FP16 placeholder.
 No ordinary HCCL collective is issued on the payload group's windows.
 
 `--window-mb` sets `HCCL_BUFFSIZE` and the HCCL group's `hccl_buffer_size`
@@ -200,6 +200,33 @@ timeout --kill-after=30s 600s torchrun --standalone --nproc_per_node=6 \
 Run both dtypes with quantization 0 and 1, and both balanced/sparse routing.
 The default input has distinct token/rank/layer values, distinct top-k IDs,
 nonuniform FP32 weights, and a deterministic expert-dependent affine transform.
+
+### Push receive cancellation
+
+Build the 910C extension and ACLNN package from the same checkout. Use
+direct launch, as required by the
+[worker recovery path](../../docs/design/module/execution_platforms.md#npu-worker-recovery).
+The following case uses two A3 devices and no model weights.
+
+```bash
+TASK_QUEUE_ENABLE=0 timeout --kill-after=30s 300s torchrun --standalone --nproc_per_node=2 \
+  tests/npu/afd_async_precision.py --attn-ranks 1 --moe-ranks 1 --tp-size 1 \
+  --dtype bf16 --dynamic-quant 1 --cancel-receives
+```
+
+With `--cancel-receives`, all precision rounds keep `comm_id=0` and use a
+zero-initialized `float16[2]` cancellation word. After
+the numerical checks pass, each rank repeats its last receive with both
+sends omitted. The test checks that each receive is pending before the
+session writes its cancellation word. It requires both streams to finish
+without a stream abort and checks for zero Attention output. FFN metadata
+is discarded. A successful report includes both ranks under `cancellation`.
+The watchdog terminates a worker if a receive hangs.
+
+Repeat with `--dtype fp16 --dynamic-quant 0 --lengths 64 --capacity 64`
+to cover the larger-batch combine path. Add `--dry-run` to inspect a plan
+without launching kernels. This check leaves both services alive and
+does not qualify recovery from a failed peer.
 
 ### CPU golden
 

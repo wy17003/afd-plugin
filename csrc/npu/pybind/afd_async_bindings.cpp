@@ -41,6 +41,19 @@ void check_tensor(const at::Tensor &tensor, const at::Tensor &anchor,
   TORCH_CHECK(tensor.is_contiguous(), name, " must be contiguous");
 }
 
+void check_receive_args(const at::Tensor &comm_args) {
+  TORCH_CHECK(comm_args.scalar_type() == at::kHalf,
+              "comm_args must have dtype float16");
+  constexpr int64_t word_elements = sizeof(uint32_t) / sizeof(uint16_t);
+  if (comm_args.dim() == 1 && comm_args.numel() == word_elements) {
+    TORCH_CHECK(comm_args.storage_offset() % word_elements == 0 &&
+                    (comm_args.is_meta() ||
+                     reinterpret_cast<uintptr_t>(comm_args.data_ptr()) %
+                             alignof(uint32_t) == 0),
+                "Push cancellation requires aligned float16[2] comm_args");
+  }
+}
+
 void check_topology(int64_t hidden_size, int64_t top_k, int64_t moe_rank_num,
                     int64_t attn_rank_num, int64_t route_expert_num_per_moe,
                     int64_t world_size) {
@@ -159,8 +172,7 @@ std::vector<at::Tensor> dispatch_recv(
   TORCH_CHECK(moe_rank_id >= attn_rank_num && moe_rank_id < world_size,
               "moe_rank_id must be the global rank of a MoE participant");
   TORCH_CHECK(x.dim() == 1 && x.size(0) == 1, "x must be a one-element anchor");
-  TORCH_CHECK(comm_args.scalar_type() == at::kHalf,
-              "comm_args must have dtype float16");
+  check_receive_args(comm_args);
   TORCH_CHECK(dynamic_quant == 0 || dynamic_quant == 1,
               "dynamic_quant must be 0 or 1");
   const int64_t capacity = dispatch_recv_capacity();
@@ -260,8 +272,7 @@ at::Tensor combine_recv(
                   expert_scales.dim() == 2 && expert_scales.size(0) == batch_size &&
                   expert_scales.size(1) == top_k,
               "expert_scales must be float32[batch_size, top_k]");
-  TORCH_CHECK(comm_args.scalar_type() == at::kHalf,
-              "comm_args must have dtype float16");
+  check_receive_args(comm_args);
   at::Tensor output = at::empty({batch_size, hidden_size}, expand_x.options());
   if constexpr (EXECUTE_NPU) {
     std::string group(group_name.data(), group_name.size());

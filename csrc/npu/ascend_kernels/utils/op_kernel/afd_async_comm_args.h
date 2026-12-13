@@ -46,6 +46,26 @@ constexpr static int64_t COMPARE_ALIGN_SIZE = 256;
 
 constexpr static int64_t UB_SINGLE_TOTAL_SIZE_MAX = 192 * 1024;
 
+// Only poll after a failed receive scan. Reuse its UB buffer and fetch just
+// the host-written word by DMA so a cached scalar load cannot hide a stop.
+__aicore__ inline bool PushReceiveCancelled(GM_ADDR cancel, AscendC::LocalTensor<uint32_t> scratch)
+{
+    if (cancel == nullptr) {
+        return false;
+    }
+    AscendC::GlobalTensor<uint32_t> word;
+    word.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(cancel));
+    AscendC::DataCopyPad(scratch, word, {1U, sizeof(uint32_t), 0U, 0U, 0U}, {false, 0U, 0U, 0U});
+    auto read = GetTPipePtr()->FetchEventID(AscendC::HardEvent::MTE2_S);
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(read);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(read);
+    bool cancelled = scratch.GetValue(0) != 0;
+    auto reuse = GetTPipePtr()->FetchEventID(AscendC::HardEvent::S_MTE2);
+    AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(reuse);
+    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(reuse);
+    return cancelled;
+}
+
 enum Op : int {
     COPYONLY = -1,
     ADD = 0,

@@ -172,6 +172,8 @@ ports. Add `dp_rank_offset` of 0 or 2 to the respective Attention service's
 `afd` object. This is a cold start. Omit the experimental
 [recovery fields](../../../../docs/configuration.md#fixed-slot-recovery)
 and leave `afd_recovery` out of the plugin list for these commands.
+Run the [native receive cancellation check](../../../../tests/npu/README.md#push-receive-cancellation)
+in a separate launch.
 
 ## Prefill/Decode deployment
 
