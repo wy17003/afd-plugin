@@ -5,9 +5,9 @@ Device tests run outside CI; CPU harness checks also
 run in the PR and merge unit-test jobs. Each entry states whether it needs a
 device, a multi-rank launch, or only a host Python environment.
 
-See the [A3 Docker validation guide (中文)](AFD_RECOVERY_A3.md) for the
-DeepSeek-V2-Lite CAMP2P baseline, standalone Push receive cancellation checks,
-and follow-up recovery scenarios.
+See the [A3 Docker validation guide (中文)](AFD_RECOVERY_A3.md) for a
+DeepSeek-V4-Flash W4A8 walkthrough covering Push receive cancellation and
+independent service replacement in one container.
 
 | File | Needs | Purpose |
 | --- | --- | --- |

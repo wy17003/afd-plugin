@@ -1,17 +1,51 @@
-# 在 Ascend A3 上用 Docker 验证 AFD 推理与接收取消
+# 在 A3 上验证 DeepSeek-V4-Flash 的 AFD 独立恢复
 
-首轮只准备 **DeepSeek-V2-Lite**。在同一个容器中依次跑两项实验，共需 3 个可见 NPU 逻辑设备。如果只有 2 个设备或权重还没准备好，可以先单独跑第二项。
+**验收目标是只重启故障服务，让其余三个服务继续用原来的进程和权重完成推理。** 在一个 Docker 容器里启动 A0、A1、F0、F1，强制结束 F1。在原位置重新启动 F1，四个服务重建 HCCL 通信组。最后让两个 Attention 服务分别回答冷启动时的同一道题。
 
-| 实验 | 设备与输入 | 通过后能确认什么 |
+本文使用 DeepSeek-V4-Flash **W4A8**、Async CAM **Push**、TP1、Eager。关闭 DBO、ubatching、投机解码和 vLLM 原生容错。成员数和每个服务的 Rank 数保持不变。
+
+**第一次上机只做前三项。** 先按第 1、2 节准备环境。每一项通过后再往下走。
+
+| 顺序 | 操作 | 这一步回答的问题 |
 | --- | --- | --- |
-| V2-Lite 推理 | 设备 0、1 跑 Attention，设备 2 跑 FFN，使用本地权重 | 镜像能启动两个服务，同步 CAMP2P 能完成真实推理，结果达到仓库的 GSM8K 冒烟门槛 |
-| Async CAM Push 算子 | 复用设备 0、1，使用合成数据，无需模型权重 | 正常 Dispatch/Combine 精度通过，缺少对应发送时，两种接收算子都能响应取消信号并退出 |
+| 第 3 节 · B2 | 用两个逻辑设备测试接收取消，不加载模型 | 对端没有发送数据，等待中的算子能退出吗？ |
+| 第 4 节 · B1 | 启动四个服务，分别向两个 Attention 发请求 | 注入故障前，模型和通信都能正常工作吗？ |
+| 第 5 节 · R1 | 没有用户请求时停止并替换 F1 | 另外三个服务能保留原进程并恢复推理吗？ |
+| 第 6 节 · 后续验证 | 生成中替换、连续替换、替换失败和专项检查 | 旧请求能终止吗？失败时能保持停流吗？ |
 
-**两项都通过后，独立恢复仍待验证。** V2-Lite 在这个分支上使用 `CAMP2pAFDConnector`。[固定槽位恢复](../../docs/configuration.md#fixed-slot-recovery) 需要独立编号的 `CAMAsyncAFDConnector` 和 `async_dp=true`。[NPU 启动校验](../../afd_plugin/compat/npu/feature_validation.py) 要求该路径使用 DeepSeek V4 和分层 W4A8/W8A8 FFN 专家。[V2-Lite 的异步模型路径已移除](../e2e/README.md#dsv4-flash-async-cam-and-pull-megamoe-local-a3-16-npus)。给 V2-Lite 打开 `afd_recovery` 或只改 Connector 名称都无法完成故障替换。
+> [已有 A3 记录](../../docs/support.md#tested-runtime-matrix)覆盖四服务冷启动。本文是待执行的故障验证方案。下文的 Bash 函数在当前终端定义，手动完成 Motor 的编排工作。仓库尚无一键故障注入脚本。
 
-## 1. 在 A3 宿主机构建镜像
+## 1. 先分清服务、进程和设备
 
-从待测分支的干净工作区根目录执行，避免把旧的 `.so` 或 `_cann_ops_custom` 复制进镜像。以下模板读取[安装指南](../../docs/installation.md#ascend-npu-installation)中的 arm64 基础镜像。构建前核对宿主机驱动、固件和镜像内的 CANN 编译环境、[构建依赖](../../pyproject.toml)。仓库的 `docker/Dockerfile.ci` 面向 CUDA。
+一个容器内启动四次 `vllm serve`。每个服务都有自己的 API 前端、EngineCore 和 Worker。一个服务可能包含多个进程。这里的 **2A2F 指四个服务**，每个服务用两个本地 DP Rank，合计使用 8 个 NPU 逻辑设备。
+
+| 服务 | 实例 ID | 设备 | HTTP / DP RPC 端口 | 角色内偏移 | CAM 全局 Rank |
+| --- | ---: | --- | --- | --- | --- |
+| A0 | 10 | 0,1 | 7100 / 17100 | `dp_rank_offset=0` | 0,1 |
+| A1 | 11 | 2,3 | 7102 / 17102 | `dp_rank_offset=2` | 2,3 |
+| F0 | 16 | 4,5 | 7101 / 17101 | `ep_rank_offset=0` | 4,5 |
+| F1 | 17 | 6,7 | 7103 / 17103 | `ep_rank_offset=2` | 6,7 |
+
+A0 和 A1 各自接收用户请求。两者都可以把专家计算分给 F0 和 F1。由 A0 的 CAM Rank 0 建立 Store，四个服务通过它协调建组，初始端口为 `12499`。每个服务的本地 DP 都从 0 开始，偏移量用来区分同一角色的不同服务。
+
+```text
+一次 MoE 计算            Attention                  FFN
+等候请求                                           dispatch_recv 等待数据
+收到请求                计算路由，dispatch_send  ──► 接到数据，执行专家计算
+等待专家结果            combine_recv           ◄── combine_send
+继续下一层              合并结果                   再次进入 dispatch_recv
+```
+
+**为什么空载也能测恢复？** [FFN Worker](../../afd_plugin/v1/worker/npu/ffn_worker.py) 初始化时启动接收线程。没有新请求时，[接收算子](../../csrc/npu/ascend_kernels/afd_async_dispatch_recv/op_kernel/afd_async_dispatch_recv.h)会轮询通信窗口。F1 退出后，仍在运行的 F0 需要取消旧接收，才能切换到新组。观察对象是存活的 F0。
+
+## 2. 准备镜像和容器
+
+### 在宿主机构建
+
+使用当前功能分支的干净工作区，在仓库根目录用 Bash 执行。先按[安装指南](../../docs/installation.md#ascend-npu-installation)核对 arm64 基础镜像、驱动、固件、CANN 编译环境和[构建依赖](../../pyproject.toml)。清理构建上下文中的旧算子产物，保证 Python 绑定和 CANN 算子来自同一提交。
+
+<details>
+<summary>展开构建命令（已有本次提交的镜像可跳过）</summary>
 
 ```bash
 set -euo pipefail
@@ -34,195 +68,327 @@ DOCKERFILE
 docker image inspect "$IMAGE" --format '{{.Id}} {{.Config.Labels}}'
 ```
 
-`.dockerignore` 排除了 Git 元数据，因此构建时显式传入提交号。保留镜像 ID、提交号和构建日志。若基础镜像需要手动激活 CANN，在执行安装的同一条 `RUN` 中先加载现场的环境脚本。编译失败时先检查[原生算子构建说明](../../csrc/npu/README.md)。
+`.dockerignore` 排除了 Git 元数据，所以构建时传入提交号。若基础镜像需要手动加载 CANN 环境，在安装插件的同一条 `RUN` 中先加载环境脚本。
 
-## 2. 启动一个容器并检查设备
+</details>
 
-以下命令使用 Bash。按现场 Ascend Docker 配置，在宿主机定义 `A3_RUNTIME_ARGS` 数组，填入已验证的运行时、设备、驱动及共享内存参数。核对映射后再使用下文中的容器内设备号。把 `MODEL_DIR` 改为宿主机上的 `deepseek-ai/DeepSeek-V2-Lite` 权重目录。离线环境需要预先缓存 `openai/gsm8k` 的 `main` 数据集和评测依赖。
+### 在宿主机启动一个容器
+
+把 `MODEL_DIR` 改为可信的本地 W4A8 权重目录。使用现场验证过的 Ascend Docker 参数，将运行时、设备、驱动和共享内存选项放在 Bash 数组 `A3_RUNTIME_ARGS` 中。下文假设容器内能访问设备 0 至 7。使用独占测试环境，管理接口限于容器内回环地址。
 
 ```bash
-MODEL_DIR=/path/to/DeepSeek-V2-Lite
-CACHE_DIR="$HOME/.cache/huggingface"
-RESULTS="$HOME/afd-results/$REV/$(date +%Y%m%d-%H%M%S)"
-mkdir -p "$RESULTS" "$CACHE_DIR"
+IMAGE="afd-a3:$(git rev-parse HEAD)"
+MODEL_DIR=/path/to/DeepSeek-V4-Flash-W4A8
+RESULTS="$HOME/afd-results/$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$RESULTS"
 test -f "$MODEL_DIR/config.json"
 docker image inspect "$IMAGE" > "$RESULTS/image.json"
-docker run --rm -it "${A3_RUNTIME_ARGS[@]}" \
-  -v "$MODEL_DIR:/models/DeepSeek-V2-Lite:ro" \
-  -v "$CACHE_DIR:/hf" -e HF_HOME=/hf \
-  -v "$RESULTS:/results" -w /opt/afd-plugin \
-  --entrypoint /bin/bash "$IMAGE"
+docker run --rm --init -it "${A3_RUNTIME_ARGS[@]}" \
+  -v "$MODEL_DIR:/model:ro" -v "$RESULTS:/results" \
+  -w /opt/afd-plugin --entrypoint /bin/bash "$IMAGE"
 ```
 
-只跑算子时，跳过权重检查，去掉模型和缓存挂载。进入容器后先激活 CANN，再依次执行后续命令。保持同一个 Bash 会话，日志和报告会写回宿主机的 `$RESULTS`。
+### 在容器中检查环境
+
+后续命令在**同一个 Bash 终端**执行。先加载 CANN 环境。将 `LOCAL_IP` 和 `INTERFACE` 改为容器内实际可用的通信地址和网卡。检查 `npu-smi info` 的设备映射和空闲显存。恢复期间存活 Rank 会同时持有新旧两个 HCCL 窗口。
 
 ```bash
-set -eo pipefail
+set -o pipefail
+set +m
 RUN=/results
+LOCAL_IP=192.0.2.10    # 换成本机通信 IP
+INTERFACE=eth0         # 换成对应网卡
+command -v vllm jq curl setsid ps timeout torchrun
 npu-smi info | tee "$RUN/devices-before.log"
-afd_vendor="$PWD/afd_plugin/_cann_ops_custom/vendors/afd-plugin"
-export ASCEND_CUSTOM_OPP_PATH="$afd_vendor${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
-export LD_LIBRARY_PATH="$afd_vendor/op_api/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export AFD_CUST_OPAPI_LIB_PATH="$afd_vendor/op_api/lib/libcust_opapi.so"
-python - <<'PY' | tee "$RUN/preflight.log"
+export HCCL_SOCKET_IFNAME="$INTERFACE" GLOO_SOCKET_IFNAME="$INTERFACE"
+export TP_SOCKET_IFNAME="$INTERFACE" HCCL_IF_IP="$LOCAL_IP"
+export TASK_QUEUE_ENABLE=0 VLLM_USE_V2_MODEL_RUNNER=1
+export VLLM_PLUGINS=ascend,afd,afd_recovery VLLM_ASCEND_ENABLE_FLASHCOMM1=0
+export HCCL_BUFFSIZE=256 LCCL_BUFFER_SIZE=408 OMP_NUM_THREADS=4
+OPP="$PWD/afd_plugin/_cann_ops_custom/vendors/afd-plugin"
+export ASCEND_CUSTOM_OPP_PATH="$OPP${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
+export LD_LIBRARY_PATH="$OPP/op_api/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export AFD_CUST_OPAPI_LIB_PATH="$OPP/op_api/lib/libcust_opapi.so"
+python - <<'PY'
 import torch
 import torch_npu
-import afd_plugin
 from afd_plugin.compat.npu.ops import ensure_afd_async_ops_available
 
-print(afd_plugin.__file__, torch.__version__, torch_npu.__version__)
 assert torch.npu.is_available()
-print("Visible NPUs:", torch.npu.device_count())
+print("Visible NPUs", torch.npu.device_count())
 ensure_afd_async_ops_available()
 PY
 ```
 
-核对插件从镜像内的 `/opt/afd-plugin` 加载。确认设备空闲，推理至少需要 3 个，算子至少需要 2 个。算子注册检查通过后还要实际执行收发。
+若缺工具或算子注册失败，先补齐环境。容器内 `/results` 对应宿主机 `$RESULTS`。每次冷启动都使用新的结果目录。
 
-## 3. 运行 V2-Lite 2A1F 推理
+## 3. 先验证接收算子可以退出（B2）
 
-复用[仓库 E2E 用例](../e2e/models/deepseek_v2_lite/cases.py)的 `afd-eager-2a1f`。这里的 2A1F 指 3 个 Rank。测试程序启动两个 `vllm serve` 服务，Attention 使用 DP2 × TP1，FFN 使用 DP1 × TP1，路由 Gate 在 FFN 侧执行。首轮关闭图模式和 DBO。
-
-先按 [E2E 依赖说明](../e2e/README.md#prerequisites-and-environment)准备环境。若镜像缺少评测包，可在容器内执行下面的安装命令，保留已有运行栈的版本约束。离线时使用对应的本地包源。
+先用设备 0 和 1 跑[无权重算子测试](README.md#push-receive-cancellation)。它先正常收发并检查数值，再故意省略两侧的发送。确认两个接收都在等待后，测试程序写入取消信号。两个 Rank 全程存活。
 
 ```bash
-python -m pip list --format=freeze > "$RUN/base-versions.txt"
-python -m pip install -c "$RUN/base-versions.txt" \
-  'lm_eval[api]==0.4.12' datasets huggingface_hub pytest
-python -m pip list --format=freeze > "$RUN/versions.txt"
+ASCEND_RT_VISIBLE_DEVICES=0,1 timeout --kill-after=30s 300s \
+  torchrun --standalone --nproc_per_node=2 tests/npu/afd_async_precision.py \
+  --attn-ranks 1 --moe-ranks 1 --tp-size 1 --dtype bf16 --dynamic-quant 1 \
+  --cancel-receives --output "$RUN/cancel.json" 2>&1 | tee "$RUN/cancel.log"
+jq -e '.status == "passed" and .cleanup_complete == true and
+  ([.cancellation[].cancelled] | sort) == ["combine_recv","dispatch_recv"]' "$RUN/cancel.json"
 ```
 
-先查看启动计划。默认端口为 Attention `8000`、FFN `8001`、AFD `1239`。若有冲突，在生成计划前设置 `AFD_E2E_API_PORT_BASE` 和 `AFD_E2E_AFD_PORT`。不要给本用例附加恢复插件或角色偏移。
+**通过条件**是测试退出码为 0、`jq` 返回 `true`，且两个设备均已释放。Attention 的取消输出应清零，FFN 丢弃无效元数据。超时或报告缺失时先排查算子，暂停后续故障实验。此处还没有覆盖服务退出和 HCCL 重建。
+
+## 4. 启动四个服务，保存推理基线（B1）
+
+以下示例沿用[独立编号配方](../../recipe/npu/CAMAsyncAFDConnector/deepseek_v4_flash/README.md#independently-numbered-services)的 TP1 布局，启用[固定槽位恢复](../../docs/configuration.md#fixed-slot-recovery)。冷启动四端都加载 `afd_recovery`，都不填 `change_id`。在替换 F1 时，只有新 F1 的启动配置填这个字段。
+
+<details>
+<summary>展开并执行一次，定义服务参数和启动函数</summary>
+
+`slot` 按第 1 节的表设置参数。`start_service` 为每个服务单独创建 Linux 进程组，用于只终止目标服务。`BUDGET` 是恢复超时秒数，示例值只用于调试。存活服务从接受 POST 开始计时，所以预算要覆盖新 F1 加载权重、建组和通信探测的时间。替换端在加载权重后才开始自己的建组计时。
 
 ```bash
-unset AFD_GSM8K_LIMIT AFD_GSM8K_THRESHOLD
-LITE=(python -m tests.e2e.models.deepseek_v2_lite.cases
-  --scenario afd-eager-2a1f --model /models/DeepSeek-V2-Lite
-  --device-backend npu --devices 0,1,2 --output-path "$RUN/lite")
-"${LITE[@]}" --describe > "$RUN/plan.json"
-cat "$RUN/plan.json"
-```
-
-确认 `effective.deployment.connector` 为 `CAMP2pAFDConnector`，并核对 `commands` 中的两个启动命令。`--describe` 只生成计划，`execution.status=not_started` 是预期结果。然后运行同一用例。
-
-```bash
-"${LITE[@]}" 2>&1 | tee "$RUN/lite.log"
-python - "$RUN/lite/run.json" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-report = json.loads(Path(sys.argv[1]).read_text())
-print(report["execution"], report["cleanup"], report.get("shutdown"))
-assert report["acceptance_passed"] is True
-assert report["cleanup"]["status"] == "passed"
-PY
-npu-smi info | tee "$RUN/devices-after-lite.log"
-```
-
-默认 GSM8K 采用 8-shot、前 7 题，exact match 门槛为 0.25，至少答对 2 题。失败时查看 `lite/run.json`、`lite/attention.log` 和 `lite/ffn.log`。单独记录退出方式和清理结果，强制清理成功不能计作正常退出。确认服务进程已退出、端口和设备已释放后再复用设备。
-
-## 4. 单独验证 Push 接收取消
-
-使用[两设备算子测试](README.md#push-receive-cancellation)，每个命令独立启动一个 Attention Rank 和一个 FFN Rank。普通 BF16 与取消 BF16 使用相同的量化配置，最后一条可选命令覆盖非量化 FP16。
-
-```bash
-run_push_check() {
-  ASCEND_RT_VISIBLE_DEVICES=0,1 TASK_QUEUE_ENABLE=0 \
-    timeout --kill-after=30s 300s torchrun --standalone --nproc_per_node=2 \
-    tests/npu/afd_async_precision.py --attn-ranks 1 --moe-ranks 1 --tp-size 1 "$@"
+BUDGET=900
+export BATCH_SIZE_FACTOR=0.00390625
+slot() {
+  case "$1" in
+    A0) devices=0,1; api=7100; offset=0; instance=10 ;;
+    A1) devices=2,3; api=7102; offset=2; instance=11 ;;
+    F0) devices=4,5; api=7101; offset=0; instance=16 ;;
+    F1) devices=6,7; api=7103; offset=2; instance=17 ;;
+    *) return 1 ;;
+  esac
+  if [[ "$1" == A* ]]; then
+    backend=allgather_reducescatter
+    assignment="{\"role\":\"attention\",\"dp_rank_offset\":$offset}"
+  else
+    backend=flashinfer_all2allv
+    assignment="{\"role\":\"ffn\",\"ep_rank_offset\":$offset}"
+  fi
 }
-run_push_check --dtype bf16 --dynamic-quant 1 \
-  --output "$RUN/normal.json" 2>&1 | tee "$RUN/normal.log"
-run_push_check --dtype bf16 --dynamic-quant 1 --cancel-receives \
-  --output "$RUN/cancel-bf16.json" 2>&1 | tee "$RUN/cancel-bf16.log"
-run_push_check --dtype fp16 --dynamic-quant 0 --lengths 64 --capacity 64 \
-  --cancel-receives --output "$RUN/cancel-fp16.json" 2>&1 | tee "$RUN/cancel-fp16.log"
-npu-smi info | tee "$RUN/devices-after-push.log"
-```
 
-每份报告都应有 `status=passed` 和 `cleanup_complete=true`。带 `--cancel-receives` 的报告还要检查 `cancellation` 数组里两个 Rank 的 `cancelled` 字段，分别为 `dispatch_recv` 和 `combine_recv`。超时、报告缺失或设备被遗留进程占用都要保留日志排查。
-
-测试先用有效发送验证数值，再省略对应发送，确认接收仍在等待后写入取消字。Attention 检查取消后的输出清零，FFN 丢弃本轮无效元数据。两个进程始终存活。这项实验没有覆盖对端退出、在途 Send、Worker 的 `stream_abort` 或新旧 HCCL 组的切换。
-
-## 附录　后续独立恢复验收（首轮跳过）
-
-此阶段需要支持 Async CAM Push 的模型及权重。先确认[兼容范围](../../docs/support.md)和[恢复配置](../../docs/configuration.md#fixed-slot-recovery)，再按[独立编号配方](../../recipe/npu/CAMAsyncAFDConnector/deepseek_v4_flash/README.md#independently-numbered-services)规划资源。若后续仍选用 V2-Lite，须先补齐异步模型和 FFN 执行路径。以下是待执行的实验设计，四容器编排、故障注入及逐 Rank 采集需另行准备。
-
-由宿主机脚本模拟 Motor 的编排，实际请求经过 HTTP、EngineCore、Executor 和 Worker。管理接口没有插件级鉴权，将 `/afd/*` 限制在隔离的测试网络内。四端及替换端使用相同镜像和模型版本。先关闭投机解码。
-
-### 四服务冷启动
-
-这里的 2A2F 指四个服务，每个服务有两个本地 DP Rank，合计 4 个 Attention Rank 和 4 个 FFN Rank。表中的设备编号指示例宿主机可见的 NPU 逻辑设备，实际要核对容器重映射和故障隔离边界。
-
-| 槽位 | instance_id | 设备 | HTTP / DP RPC | 本地 DP | 角色偏移 | CAM 全局 Rank |
-| --- | ---: | --- | --- | --- | --- | --- |
-| A0 | 10 | 0,1 | 7100 / 17100 | 0,1 | dp_rank_offset=0 | 0,1 |
-| A1 | 11 | 2,3 | 7102 / 17102 | 0,1 | dp_rank_offset=2 | 2,3 |
-| F0 | 16 | 4,5 | 7101 / 17101 | 0,1 | ep_rank_offset=0 | 4,5 |
-| F1 | 17 | 6,7 | 7103 / 17103 | 0,1 | ep_rank_offset=2 | 6,7 |
-
-- 公共参数使用 `--api-server-count 1 --enforce-eager --tensor-parallel-size 1 --data-parallel-size 2 --data-parallel-size-local 2`，本地 uni 或 mp 执行器，每个 EngineCore 一个 Worker。四端使用 MRV2，关闭 DBO、ubatching 和原生 vLLM FT。FFN 也保留 API 前端。
-- `VLLM_USE_V2_MODEL_RUNNER=1`、`TASK_QUEUE_ENABLE=0`。先跑一次关闭恢复的推理对照组，再启用恢复。对照组用 `VLLM_PLUGINS=ascend,afd`，恢复组四端都用 `VLLM_PLUGINS=ascend,afd,afd_recovery`。核实现场实际插件名，避免启动脚本覆盖。使用配方的 W4A8 eager 配置，初始建议 MBT 512、上下文 4096、并发上限 4，并为存活 Rank 同时持有两块 HCCL 窗口留出显存。
-- 四端 `afd` 共用 `connector=CAMAsyncAFDConnector`、`async_dp=true`、`compute_gate_on_attention=true`、`num_attention_ranks=4`、`num_ffn_ranks=4`、`connector_extra_config={"dynamicQuant":1,"attn_ranks_per_dp":1}`。按表填本端 `role` 和一种偏移。初次 Store 用 A0 所在主机可达地址和端口 12499，冷启动省略 `change_id`。
-- 先提交四端启动任务再等就绪。记录每个服务容器 ID、EngineCore 和 Worker 的宿主机 PID 及启动时间、显存和启动各阶段耗时。恢复组需核实四个服务均已注册管理接口，FFN 接收循环工作。向两个 Attention 各发同一批固定请求，保存 prompt、token ID、完成原因与耗时，并确认路由覆盖两个 FFN 服务。
-- 恢复组的四个服务初次启动时显式填入同一个 `control_timeout_s`。代码默认 30 秒。先根据冷启动实测设置足够覆盖替换加载、建组、回收与 Probe 的有限调试预算，记录原始耗时。默认值能否达标单独测。恢复期间，存活端从接受拓扑请求开始计时，替换端的阶段计时与之独立。另加宿主机总超时看门狗，避免底层调用挂住却被 API 超时掩盖。
-
-### 替换 F1
-
-第一次无在途用户请求，FFN 接收循环照常运行。完成后重新构造同样的初始条件，在两个 Attention 持续生成时重复。故障只作用于专用实验环境中已核对身份的 F1 测试容器，关闭自动重启。保留容器退出记录和日志。
-
-1. 测试脚本停止分配新请求，记录在途请求 ID、故障时间和四端进程身份。模拟突发故障时，先使 F1 容器退出，随即关闭外部流量。确认旧 F1 的两个 Rank 已退出并释放目标设备。
-2. 生成新 UUID 和未使用的 Store 端口，如 A0 地址的 12502。用原镜像、原 F1 偏移 2、原设备和原 HTTP 端口重建 F1，在其启动配置 `afd` 中设置本轮 `change_id`、新 `host` 和 `port`。只重建该容器，单纯重启旧容器会沿用旧配置。
-3. 协调替换进程启动和三端 POST，使启动加载与恢复预算匹配。向 A0、A1、F0 **并行**下发 `POST /afd/topology`，不要等待替换容器先 ready。替换端会加入同一新组，等待存活方参与。不给替换端发送本轮 POST。
-4. 记录各端 HTTP 响应。首次接受为 202，存活端阶段为 `prepare → rebuild`，替换端为 `startup`。连续查询四端 `GET /afd/changes/{change_id}`。替换前端启动前可能尚不可达，须在总预算内重试和记录。对 pending 的存活 Attention 发一条探测请求，应返回 503。
-5. 四端对同一 UUID 均返回 `status=ready` 后，重新向 A0 和 A1 分别发小流量请求，验证业务后再放开外部路由。任一端失败、超时、进程意外变化或结果异常时，保持停流并保存现场。`/health`、HTTP 202 和单端 ready 均不足以恢复全组流量。
-
-#### F1 替换时发给 A0 的示例请求
-
-将示例地址替换为 A0 所在主机实际可达的通信地址。每轮均使用新 UUID 和新 Store 端口。
-
-```json
-{
-  "change_id": "4ff3de0f-c22f-495e-9470-432cf18bf696",
-  "previous_change_id": null,
-  "attention": [{"instance_id": 10, "ranks": 2}, {"instance_id": 11, "ranks": 2}],
-  "ffn": [{"instance_id": 16, "ranks": 2}, {"instance_id": 17, "ranks": 2}],
-  "replacement": 17,
-  "store_endpoint": {"host": "192.0.2.10", "port": 12502},
-  "afd": {"role": "attention", "dp_rank_offset": 0}
+start_service() {
+  local name=$1 store=$2 change=${3:-} config log
+  slot "$name" || return 1
+  log="$RUN/$name.${change:-cold}"
+  config=$(jq -cn --argjson slot "$assignment" --arg ip "$LOCAL_IP" \
+    --argjson port "$store" --arg change "$change" --argjson timeout "$BUDGET" '
+    {enable_cpu_binding:false,enable_force_eplb:false,multistream_dsv4_dsa_overlap:false,
+     afd:($slot + {
+       connector:"CAMAsyncAFDConnector",async_dp:true,host:$ip,port:$port,
+       num_attention_ranks:4,num_ffn_ranks:4,compute_gate_on_attention:true,
+       connector_extra_config:{dynamicQuant:1,attn_ranks_per_dp:1},
+       control_timeout_s:$timeout,afd_process_group_timeout_s:900
+     } + (if $change == "" then {} else {change_id:$change} end))}') || return 1
+  echo "$config" > "$log.json"
+  ASCEND_RT_VISIBLE_DEVICES="$devices" setsid vllm serve /model \
+    --host 127.0.0.1 --port "$api" --data-parallel-rpc-port "$((api+10000))" \
+    --served-model-name dsv4 --api-server-count 1 --enforce-eager \
+    --tensor-parallel-size 1 --data-parallel-size 2 --data-parallel-size-local 2 \
+    --enable-expert-parallel --all2all-backend "$backend" --seed 1024 \
+    --max-model-len 4096 --max-num-batched-tokens 512 --max-num-seqs 4 \
+    --block-size 128 --gpu-memory-utilization 0.85 --quantization ascend \
+    --attention_config.indexer_kv_dtype int8 --tokenizer-mode deepseek_v4 \
+    --trust-remote-code --no-enable-prefix-caching --enable-chunked-prefill \
+    --no-disable-hybrid-kv-cache-manager --additional-config "$config" \
+    </dev/null > "$log.log" 2>&1 &
+  echo "$!" > "$RUN/$name.pid"
 }
 ```
 
-发给 A1 时只把 `afd` 改成 `{"role":"attention","dp_rank_offset":2}`，发给 F0 时改成 `{"role":"ffn","ep_rank_offset":0}`。`replacement` 使用实例 ID 17。下一轮的 `previous_change_id` 填上一轮四端都成功的 UUID。下一轮若替换 A0，原 F1 也属于本轮存活方。
+</details>
 
-#### 对照代码定位失败阶段
+启动时四个服务要一起参与建组。先提交四个后台任务，再等待就绪。
 
-| 现象 | 重点检查 | 需要保留的证据 |
+```bash
+for name in A0 A1 F0 F1; do start_service "$name" 12499; done
+tail -n 10 "$RUN"/*.cold.log
+```
+
+模型加载完成后逐个检查。若仍在加载，查看各自的 `*.cold.log`，不要重复执行启动命令。`/health` 应返回 200。用未使用过的 UUID 查询，四端都应返回 `404` 和 `Unknown AFD change`。若返回通用的 `Not Found`，检查恢复插件是否注册。
+
+```bash
+for port in 7100 7102 7101 7103; do
+  curl -sS -m 5 -w " $port health %{http_code}\n" "http://127.0.0.1:$port/health"
+  curl -sS -m 5 -w " $port change %{http_code}\n" \
+    "http://127.0.0.1:$port/afd/changes/00000000-0000-0000-0000-000000000000"
+done
+```
+
+用固定请求在 A0、A1 各跑两次。确认都有可读结果、答案为 42，记录同一端两次结果是否稳定。保存进程树，后续用 PID 和启动时间识别原进程。
+
+```bash
+snapshot() {
+  ps -eo pid,ppid,pgid,sid,lstart,args --forest > "$RUN/$1.ps"
+  npu-smi info > "$RUN/$1.npu"
+}
+ask() {
+  curl -fsS --max-time 120 "http://127.0.0.1:$1/v1/completions" \
+    -H 'Content-Type: application/json' \
+    -d '{"model":"dsv4","prompt":"17 + 25 =","max_tokens":32,"temperature":0,"seed":7}' |
+    tee "$RUN/$2-$1.json" | jq -e '.choices[0] | {text,finish_reason}'
+}
+for port in 7100 7102; do ask "$port" base1; ask "$port" base2; done
+snapshot before
+```
+
+若任一端失败，先修复冷启动。保留真实基线结果，单题只用于快速判断服务是否还能回答。正式验收再加入长输入和多 Token 生成，并确认请求覆盖 F0、F1。
+
+## 5. 第一次故障，空载替换 F1（R1）
+
+这一轮不发送推理请求。先看懂三个动作，再执行命令。
+
+| 谁 | 要做什么 | 观察什么 |
 | --- | --- | --- |
-| 首次请求未获 202 | 插件注册、旧轮次 ID、目标实例、偏移和 Store 端口 | 三份请求体、HTTP 码和响应 |
-| 停在 prepare | 输入线程分发、Worker 控制线程、输出截断、取消字、旧执行流 abort、设备同步及主循环 pause | 各 Rank 的 ACCEPTED、PREPARED、同步完成时间、主循环处理 barrier 的时间 |
-| 停在 rebuild 或 startup | 新旧 HCCL 窗口是否重叠、旧组销毁、接收线程重启、每个 A 的 Dispatch/Combine 和全员 phase | 各 Rank 的组名、窗口范围、建组与销毁起止、首个失败码和设备时间线 |
-| 四端 ready 但新请求失败 | 路由偏移、专家权重分片、存活方旧状态、旧流或迟到写入 | 模型版本、请求 ID、token、实际命中的 FFN Rank、显存及运行时错误 |
+| 测试人员 | 终止旧 F1，在同一槽位启动新 F1 | 只有 F1 的进程身份变化 |
+| A0、A1、F0 | 接受 `POST /afd/topology`，停止旧工作并重建通信组 | `prepare` 期间能退出旧算子，`rebuild` 期间能加入新组 |
+| 新 F1 | 从启动配置读取本轮 UUID 和新 Store，直接加入 | `startup` 完成，无需接收本轮 POST |
 
-HTTP 只公开粗粒度状态。上述内部时间点需要用可用日志、测试专用观测点或 profiler 补齐。不能把缺失的内部事件直接记作成功。
+### 5.1 确认目标进程组，停止旧 F1
 
-### 专项用例和判定
+只在专用测试容器执行。先核对下方输出和 `before.ps`。F1 的进程组必须只包含 F1，且包含它的 EngineCore 和 Worker。若某个子进程创建了独立进程组，先查明归属，停止本例。只杀 API 父进程可能让旧 Rank 继续占用设备。
 
-| 用例 | 故障时机 | 通过条件 |
+```bash
+VICTIM=F1
+leader=$(cat "$RUN/$VICTIM.pid")
+snapshot "before-$leader"
+ps -eo pid,ppid,pgid,sid,args | awk -v g="$leader" 'NR==1 || $3==g'
+```
+
+确认无误后，向这个测试进程组发送 `SIGKILL`，模拟异常退出。下方检查确保记录的 PID 仍是该组的组长。
+
+```bash
+if [[ "$leader" =~ ^[1-9][0-9]+$ && "$leader" -gt 1 &&
+      "$(ps -o pgid= -p "$leader" | tr -d ' ')" == "$leader" ]]; then
+  date -Ins | tee "$RUN/$VICTIM-$leader-fault.time"
+  kill -KILL -- "-$leader"
+else
+  echo "进程组不匹配，未注入故障。停止本轮并核对 PID。" >&2
+fi
+snapshot "stopped-$leader"
+```
+
+**暂停核对。** 旧 F1 的两个 Rank 都要退出，设备 6、7 释放，端口 7103 和 17103 空闲。回收可能有延迟。确认设备回收后再继续。若始终有残留，或其他服务也已退出，保留现场并判本轮失败。
+
+### 5.2 启动替换服务，并行通知三个存活服务
+
+示例将 Store 从 `12499` 换到 `12502`，执行前确认新端口空闲。每轮都生成新的 `change_id`。第一轮的 `previous_change_id` 是 `null`。`replacement=17` 指 F1 的实例 ID。发给三个存活服务的成员表相同，`afd` 填**接收方自己**的角色和偏移。
+
+```bash
+PREVIOUS=""    # 仅首次恢复为空
+STORE=12502
+CHANGE=$(python -c 'import uuid; print(uuid.uuid4())')
+ROUND="$RUN/$CHANGE"
+mkdir "$ROUND"
+slot "$VICTIM"
+jq -n --arg id "$CHANGE" --arg prev "$PREVIOUS" --argjson victim "$instance" \
+  --arg host "$LOCAL_IP" --argjson port "$STORE" '
+  {change_id:$id,previous_change_id:(if $prev=="" then null else $prev end),
+   attention:[{instance_id:10,ranks:2},{instance_id:11,ranks:2}],
+   ffn:[{instance_id:16,ranks:2},{instance_id:17,ranks:2}],
+   replacement:$victim,store_endpoint:{host:$host,port:$port}}' > "$ROUND/target.json"
+
+notify_survivors() {
+  local name pid
+  local jobs=()
+  date -Ins > "$ROUND/submitted.time"
+  for name in A0 A1 F0 F1; do
+    [[ "$name" == "$VICTIM" ]] && continue
+    slot "$name" || return 1
+    jq --argjson local_slot "$assignment" '. + {afd:$local_slot}' \
+      "$ROUND/target.json" > "$ROUND/$name.request.json" || return 1
+    curl -sS -m 10 -w " $name HTTP %{http_code}\n" \
+      -H 'Content-Type: application/json' --data-binary "@$ROUND/$name.request.json" \
+      "http://127.0.0.1:$api/afd/topology" > "$ROUND/$name.response" &
+    jobs+=("$!")
+  done
+  for pid in "${jobs[@]}"; do wait "$pid"; done
+  cat "$ROUND"/*.response
+}
+```
+
+下面两行一起执行。**不能先等新 F1 就绪**，它需要三个存活服务参与建组。只等待三个 HTTP 请求返回，不能用不带参数的 `wait` 等待所有后台服务。
+
+```bash
+start_service "$VICTIM" "$STORE" "$CHANGE"
+notify_survivors
+```
+
+在 `$ROUND` 中应看到 A0、A1、F0 的请求和响应文件。核对三份 `afd` 分别为 Attention 偏移 0、Attention 偏移 2、FFN 偏移 0。首次提交应收到三份 HTTP 202。此时三个存活方刚接受恢复任务。若 A0 仍为 `pending`，执行 `ask 7100 "pending-$CHANGE"` 应看到 curl 报 HTTP 503。替换服务加载权重期间 HTTP 可能暂时不可达。
+
+### 5.3 四端是否真的恢复
+
+每隔几秒执行一次下方查询。每次查看同一个 `change_id`。若任一端报告 `failed`、超过本轮预算还未就绪，或存活服务失联，停止发流并保存日志。记录从故障到恢复的总时间，单独记录从提交 POST 到四端就绪的时间。
+
+```bash
+date -Ins | tee -a "$ROUND/status.log"
+for port in 7100 7102 7101 7103; do
+  curl -sS -m 5 -w " $port HTTP %{http_code}\n" \
+    "http://127.0.0.1:$port/afd/changes/$CHANGE"
+done | tee -a "$ROUND/status.log"
+```
+
+**只有四端都返回本轮的 `status=ready` 后**，才向 A0、A1 回放基线请求。恢复 Probe 只验证 HCCL 收发，推理结果需要单独检查。
+
+```bash
+for port in 7100 7102; do ask "$port" "$CHANGE"; done
+snapshot "$CHANGE"
+```
+
+| 验收项 | 通过条件 |
+| --- | --- |
+| 独立替换 | 对比 `before-$leader.ps` 和 `$CHANGE.ps`。A0、A1、F0 的 EngineCore 和 Worker PID、启动时间均不变。新 F1 占用原设备。 |
+| 通信恢复 | 四端同一轮 ready。检查各 Rank 日志或设备时间线，确认旧接收结束，新旧 HCCL 窗口不重叠，旧组只销毁一次。 |
+| 推理恢复 | 两端都能完成新请求。核对答案、结束原因和稳定样例的输出。旧请求的结果不得混入新请求。 |
+
+HTTP 状态不包含旧组释放细节。日志不足时，将这项标为“缺少证据”，补采 profiler 或逐 Rank 记录。`/health` 返回 200 不能代替以上验收。
+
+## 6. 加入在途请求和异常情况
+
+除 R5 外，建议各用例从一次新的冷启动开始。复用第 5 节的流程，按下表更换目标和触发时机。更换目标后按第 1 节的表核对设备、端口和存活方。这里的“存活”按每轮故障前的进程身份判断。
+
+| 用例 | 改动哪一步 | 重点观察 |
 | --- | --- | --- |
-| R1 | F1 空载时退出，FFN 在等 Dispatch | 仅替换 F1，存活 FFN 退出旧接收循环，重建后两个 A 均恢复推理 |
-| R2 | F1 在两个 A 正在生成时退出 | 存活 A 的未完成请求有明确终止，旧输出不混入新轮次，两个 A 均可继续处理新请求 |
-| R3 | A1 在生成时退出 | 已退出 A1 的客户端可观察到断连。存活 A0 的旧请求正常收口或终止，F0/F1 能够恢复 |
-| R4 | 替换承载 CAM Rank 0 的 A0 | 新 A0 用新端口承担新组 rendezvous。记录旧 Store 消失对其他 Rank 的影响，观察新组能否建成 |
-| S1 | A 的 `dispatch_send` 正在写入 F1 时停止 F1 | 对应旧写入能完成或被运行时终止，设备同步返回。新组完成收发、推理和正确性检查后方可判恢复成功 |
-| S2 | F 的 `combine_send` 正在写入 A1 时停止 A1 | 同 S1，重点排查旧返回数据污染新请求 |
-| N1 | 重投相同拓扑，再用同一 ID 改动端口或成员 | 相同请求幂等且不重复建组，冲突返回 409。未知 UUID 查询返回 404 |
-| N2 | 不启动替换容器，单独使用有限的短超时 | 在预算到期后观察到 failed，失败端拒绝新推理，全组不恢复路由。额外检查底层线程是否仍挂住 |
-| R5 | 同一批进程连续替换 F1 → A1 → F1，按需扩到 10 轮 | 每轮用新 Store、正确前驱 ID。存活端无重启，旧组不重复销毁，稳定负载下无持续增长的显存或残留进程 |
+| R2 生成时替换 F1 | 两个 A 都在输出 Token 时终止 F1 | 等待 `combine_recv` 的 A 能退出，未完成的旧请求有明确终点，两个 A 均恢复推理 |
+| R3 生成时替换 A1 | 将 `VICTIM` 改为 `A1` | A1 客户端可能断连。A0 能结束旧请求，两个 F 能退出旧循环并服务新请求 |
+| R4 替换 A0 | 将 `VICTIM` 改为 `A0` | 旧 Store 随 Rank 0 消失。新 A0 用新端口建 Store，其余服务不重启 |
+| R5 连续替换 | 同一批服务依次替换 F1、A1、F1，再扩到 10 轮 | 每轮都重新验证推理，记录显存、线程和进程数，检查资源是否持续增长 |
+| R6 缺少替换服务 | 在定义启动函数后、冷启动前调短 `BUDGET`。停止 F1 后跳过 `start_service`，生成目标文件并执行 `notify_survivors` | 存活端应在预算内进入 `failed`，拒绝推理。检查底层线程有无卡死，禁止恢复流量 |
 
-**如何验证 Send 的风险**　先在两个设备上做可控的单向重复写入实验。发送端与接收端分属两个独立容器，控制器在容器外，避免一个 torchrun 父进程连带结束存活端。单独触发两个方向的发送，扩大合法数据规模或重复次数，捕获发送前后设备事件、目标 Rank 和故障时间，并用算子时间线及可用的 DMA 记录确认重叠。下一步再在四服务中复现，观察实际 Worker 的 `stream_abort` 和 `synchronize_device`。这两个方向需要补充定向测试和观测。仅凭 CPU 已返回、发送事件未完成或随机杀容器，只能记为并发故障，不能声称命中在途 DMA。若运行时只返回错误且不能恢复，归为可控失败，不能计入恢复成功率。
+### R2 和 R3 如何确认故障发生在生成期间
 
-**输出验收**　固定模型、采样参数、输入、生成长度和两端的请求顺序。建议选择短问答、长 prefill、多 token decode 三类输入。先做 `temperature=0`、固定 seed 的串行基线，重复跑以确定稳定性。重建后先在每个 A 上回放相同请求，再跑并发。比较稳定样例的 token ID，其他样例核对预先定义的答案、结束原因及长度。有差异保留样例排查。恢复 Probe 只判断 HCCL 收发是否完成，精度核对放在外部测试中。
+在第 5.1 节核对完进程组后、发送信号前，启动两个长请求。先确认两份日志都出现非空生成文本，且两个请求仍在进行，再终止目标服务。若请求已结束，本轮未命中目标时机。
 
-**现场记录**　每轮单独保存镜像 ID、实际启动参数、设备与进程映射、请求及响应、四端时间线、日志、监控与清理结果。统计从故障到四端 ready、从首次 POST 到四端 ready、从故障到两个 A 均有成功推理的耗时。单列权重加载、取消、建组、旧组销毁、Probe 和显存峰值。区分“恢复成功”“可控失败”“挂死或需强制清理”“目标时机未命中”。失败后保留现场，按分配范围清理本次实验容器、检查 PID、端口与设备，再从干净冷启动继续。
+```bash
+for port in 7100 7102; do
+  curl -sS -N --max-time 300 "http://127.0.0.1:$port/v1/completions" \
+    -H 'Content-Type: application/json' \
+    -d '{"model":"dsv4","prompt":"Count from 1 to 1000.","stream":true,"max_tokens":1024,"ignore_eos":true}' \
+    > "$RUN/stream-$port.log" 2> "$RUN/stream-$port.err" &
+done
+tail -n 3 "$RUN"/stream-*.log
+```
+
+检查流式响应的结束原因和客户端错误。等到客户端超时才断开，不能证明旧请求被正确终止。
+
+### R5 如何开始下一轮
+
+四端就绪且推理复查通过后，用 `PREVIOUS=$CHANGE` 保存上一轮 UUID，再生成新 UUID。换一个未用过的 Store 端口。第 5.2 节不能再清空 `PREVIOUS`。每轮重新读取目标服务的 PID 文件，单独保存故障前后的进程和设备快照。
+
+### 三项专项检查
+
+- **S1、S2 发送中断。** 分别在 A 的 `dispatch_send` 写 F1、F 的 `combine_send` 写 A1 时终止对端。重点检查旧写入能否结束、设备同步能否返回、新结果是否被污染。需要额外采集设备事件和 DMA 时间线。R2、R3 的流式输出只能证明请求在途。
+- **S3 控制接口重试。** 向同一存活服务重发原请求，确认返回同一轮状态且没有重复建组。保留 UUID，改动新 Store 端口后提交应返回 409。查询未知 UUID 应返回 404。
+
+## 7. 失败时先查哪里
+
+| 现象 | 优先查看 |
+| --- | --- |
+| 四端起不来 | `*.cold.log`、设备映射、端口、权重格式、算子注册、各端偏移和全局 Rank 数 |
+| POST 返回 409 | `$ROUND/*.request.json` 中的前驱 UUID、成员顺序、本端偏移和新 Store 地址 |
+| 停在 `prepare` | 哪个 Worker 仍在提交旧任务，取消字是否写入，旧接收、流中止和设备同步是否返回 |
+| 停在 `rebuild` 或 `startup` | 替换服务日志、新 Store 可达性、四端 UUID、显存余量、旧组销毁以及 Probe 收发 |
+| 四端 ready 但答案异常 | 对比基线和新请求，检查专家分片、路由偏移、旧请求或迟到写入 |
+
+结束时先保存进程和设备快照，再退出本次专用容器。宿主机检查设备已释放，保留 `$RESULTS`。若依赖容器退出才结束挂起任务，将该轮记为强制清理。
+
+接口细节见[恢复配置](../../docs/configuration.md#fixed-slot-recovery)、[Worker 恢复流程](../../docs/design/module/execution_platforms.md#npu-worker-recovery)和[通信组切换顺序](../../docs/design/module/connector_contracts.md#push-session-recovery)。
