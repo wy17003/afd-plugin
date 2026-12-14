@@ -77,7 +77,6 @@ def _install_fake_vllm_config(monkeypatch):
                 data_parallel_rank=self.data_parallel_rank,
                 data_parallel_size=self.data_parallel_size,
                 data_parallel_size_local=self.data_parallel_size,
-                data_parallel_start_rank=0,
                 tensor_parallel_size=1,
                 use_ubatching=self.enable_dbo or self.ubatch_size > 1,
                 all2all_backend=self.all2all_backend,

@@ -38,7 +38,6 @@ def npu_parallel_config(**overrides):
         "data_parallel_size": 1,
         "data_parallel_size_local": 1,
         "data_parallel_rank": 0,
-        "data_parallel_start_rank": 0,
         "enable_dbo": False,
         "use_ubatching": False,
         "num_ubatches": 1,

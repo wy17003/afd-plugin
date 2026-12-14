@@ -41,10 +41,12 @@ layered FFN FULL, without DBO; see
 [MRV2 deployment](npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md#modelrunnerv2-deployment).
 
 Independent Async CAM service numbering for DeepSeek-V4 is experimental.
-Four-service A3 qualification passed: token-identical output versus native
-global DP numbering, byte-identical expert shard fingerprints with the EP
-weight filter on and off, and negative launch checks, on a CANN 9.3.0.P257
-A3 host with the W4A8 MTP checkpoint.
+Four-service A3 qualification on a CANN 9.3.0.P257 host with the W4A8 MTP
+checkpoint, TP1, eager execution, no speculative decoding: token-identical
+output versus native global DP numbering from both Attention entries,
+boundary-slot expert shard fingerprints (first and last slot per layer)
+with the EP weight filter on and off, and negative launch checks. DSpark,
+Attention TP2 and FULL are not covered.
 
 Current `vLLM 0.34.0` validation records (see [installation](installation.md)
 for exact stack pins):
