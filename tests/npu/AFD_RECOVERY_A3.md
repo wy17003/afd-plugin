@@ -1,154 +1,305 @@
 # 在 A3 上验证 DeepSeek-V4-Flash 的 AFD 独立恢复
 
-**每轮只停一个服务。** 在一个 Docker 容器里启动 A0、A1、F0、F1。先替换 F1，推理恢复后再替换 A1。每轮都要求另外三个服务的 API 和 Worker 进程保持不变，只接收新拓扑、重建 CAMWorld、继续推理。
+**首轮目标是用一个容器连续验证两次单服务故障。** 先停 F1，恢复推理后再停 A1。每轮只有目标服务换进程，其余三个服务接收新拓扑、重建 CAMWorld，保持原 API 和 EngineCore 进程。
 
-这是待执行的 A3 验证方案。[已有四服务记录](../../docs/support.md#tested-runtime-matrix)只覆盖冷启动。先跑 AsyncPush，再用独立容器跑 MegaPull。每次 `run` 都会建立自己的基线，结束后退出容器，保留宿主机上的结果。
+在 **A3 宿主机的同一个 Bash 终端** 按第 1 至 5 节执行。第 6 节再测生成中故障和 MegaPull。命令失败时先看第 7 节，避免用旧镜像或上一轮结果继续验收。[已有四服务记录](../../docs/support.md#tested-runtime-matrix)只覆盖冷启动，本文的恢复流程仍待实机验证。
 
-## 0. 先采集 A3 宿主机环境
+| 步骤 | 在哪里做 | 何时继续 |
+| --- | --- | --- |
+| 1–2 准备 | 宿主机 | 找到正确的权重、空闲 DIE 和基础镜像 |
+| 3 构建 | 宿主机执行 `build` | 恢复镜像的版本标签与当前提交一致 |
+| 4 AsyncPush | 宿主机执行一次 `run` | 自动完成取消测试、四服务冷启动、F1 故障、A1 故障 |
+| 5 验收 | 宿主机读结果 | 两轮均只有目标换进程，两端推理输出与冷启动一致 |
 
-首次拉取时，在 A3 宿主机的工作目录执行以下命令。已有该分支的最新代码可直接进入仓库根目录。
+## 1. 准备代码和本机报告
+
+**已有 `afd-results/afd_a3_env.txt`** 时，从保存报告的原仓库根目录执行。将代码拉到同级新目录，保留原报告。即使旧分支与远端历史分叉，也无需合并或重新推送旧提交。若已在最新代码目录，只需执行第一行。
 
 ```bash
+REPORT="$PWD/afd-results/afd_a3_env.txt"
+test -r "$REPORT" &&
 git clone --single-branch -b codex/afd-recovery-and-scaling \
-    https://github.com/wy17003/afd-plugin.git afd-plugin-recovery
-cd afd-plugin-recovery
+    https://github.com/wy17003/afd-plugin.git ../afd-plugin-a3-run &&
+cd ../afd-plugin-a3-run
 ```
 
-把 `MODEL` 改成宿主机上包含 `config.json` 的实际目录。只做环境采集时，执行完这一组命令即可。
+**还没有报告** 时，先从上面 `git clone` 那行开始拉取代码，再在新仓库根目录执行下面这组命令。将 `MODEL` 指向宿主机上包含 `config.json` 的可信权重目录。若已有本地基础镜像，在采集命令的 `--model "$MODEL"` 后加 `--image 镜像名或ID`。
 
 ```bash
+umask 077
 MODEL=/data/models/DeepSeek-V4-Flash-W4A8
 mkdir -p afd-results
-python3 -u tests/npu/afd_a3_collect.py --model "$MODEL" \
-    2>&1 | tee afd-results/afd_a3_env.txt
+REPORT="$PWD/afd-results/afd_a3_env.txt"
+python3 -u tests/npu/afd_a3_collect.py --model "$MODEL" 2>&1 | tee "$REPORT"
 ```
 
-[采集脚本](afd_a3_collect.py)只依赖 Python 标准库，不拉取镜像、不启动容器、不加载权重。模型还没准备好时可去掉 `--model "$MODEL"`。要核对已有基础镜像，在同一行追加 `--image 镜像名或ID`。
+[采集脚本](afd_a3_collect.py)只查询本机和权重元数据。报告、命令预览和日志可能包含本机路径、进程和镜像名称。只在本地使用，不要强制添加到 Git。
 
-查看 `afd-results/afd_a3_env.txt`，确认可用 DIE、驱动挂载路径、Docker 和本地镜像。权重索引中的 `missing/empty/unreadable` 和 `outside-model` 应为 0。指向模型目录外的分片可能在挂载后无法访问。只有使用 `--network host` 时才需要检查宿主机端口冲突。分享报告前请检查路径、进程和镜像名称中是否有敏感信息。
+## 2. 确认本轮参数
 
-## 1. 首次执行
+### 2.1 从报告读取模型和镜像
 
-在独占的 A3 Linux 主机上准备 Docker、Python 3.9+、Git、可用的 `npu-smi` 和本地 **DeepSeek-V4-Flash W4A8** 权重。建议首轮使用两种传输都能加载的 **per-channel W4A8**。脚本启用 `--trust-remote-code`，只挂载可信模型目录。下列命令在该分支的仓库根目录执行，先改 `MODEL`。
+以下命令读取报告中的模型目录和第一个已成功识别的 Linux arm64 基础镜像，跳过恢复镜像。没有候选时使用[安装指南](../../docs/installation.md#ascend-npu-installation)锁定的镜像。报告是采集时的快照，运行前请核对打印出的路径、镜像和当前设备状态。
 
 ```bash
-MODEL=/data/models/DeepSeek-V4-Flash-W4A8
+umask 077
+set -o pipefail
 A3=tests/npu/afd_recovery_a3.py
+DEVICES=0,1,2,3,4,5
+IMAGE=afd-a3:recovery
+mkdir -p afd-results
+OUT=$(mktemp -d "$PWD/afd-results/check.XXXXXXXX")
+MODEL=$(awk '/^\[Model\][[:space:]]+\// {sub(/^\[Model\][[:space:]]+/, ""); print; exit}' "$REPORT")
+PINNED=$(awk '/^quay\.io\/ascend\/vllm-ascend@sha256:/ {print; exit}' docs/installation.md)
+BASE=$(awk '/^\[Docker\]$/ {inside=1; next} /^\[/ {inside=0}
+    inside && $2 ~ /^sha256:/ && $3 == "linux/arm64" && $1 != "afd-a3:recovery" {print $1; exit}' "$REPORT")
+if [[ -z "$BASE" ]]; then BASE="$PINNED"; fi
+
+printf 'MODEL=%s\nBASE=%s\nDEVICES=%s\nOUT=%s\n' "$MODEL" "$BASE" "$DEVICES" "$OUT"
+git log -1 --oneline
+python3 --version
+docker version --format 'Docker server {{.Server.Version}}'
 npu-smi info
-test -f "$MODEL/config.json"
-python3 "$A3" build
-python3 "$A3" run --model "$MODEL" --mode push --cases F1 A1
+npu-smi info -m
+npu-smi info -t topo
 ```
 
-默认用逻辑设备 `0,1,2,3,4,5`。运行前核对设备空闲、驱动与[镜像版本](../../docs/installation.md#ascend-npu-installation)匹配。脚本会自动触发 `SIGKILL`，仅作用于本次启动的目标服务进程组。无需登录容器、查 PID 或手工发请求。
+宿主机需要 Python 3.9+、Git、Docker 和可用的 `npu-smi`。若 `MODEL` 为空，回到第 1 节补采模型信息。只使用你信任的镜像和权重，启动命令启用了 `--trust-remote-code`。
 
-**先看终端的 `Results` 目录和 `summary.json`。** 首轮预期 `status` 为 `passed`，`passed` 依次包含 `B2`、`B1`、`F1`、`A1`。任一步失败就停止。先处理失败项，避免把后续报错误当成根因。
+### 2.2 核对设备分配
 
-| 阶段 | 脚本做什么 | 通过条件 |
-| --- | --- | --- |
-| 预检 | 检查版本、设备可见性、取消接口、直发模式和算子加载 | `devices.log` 与 `preflight.log` 正常 |
-| B2 · 仅 Push | 先用两个 DIE 运行[无权重收发测试](README.md#push-receive-cancellation)，再省略发送、取消接收 | `cancel.json` 中两侧分别取消 `dispatch_recv` 和 `combine_recv`，数值检查与资源清理通过 |
-| B1 · 冷启动 | 同时启动四个服务，检查 `/health` 和恢复接口，向 A0、A1 各发两次固定请求 | 四端可用。每个 A 都有非空响应，重复请求的 token ID、文本和结束原因一致 |
-| R1 · 空载 F1 故障 | 只停 F1，向 A0、A1、F0 下发拓扑，原槽位拉起 F1 | F0 能退出旧接收。三个存活服务保留原进程，四端同轮就绪，两个 A 的输出各自匹配基线 |
-| R2 · 空载 A1 故障 | 在 R1 恢复后的同一容器内只停 A1，向 A0、F0、F1 下发下一轮拓扑 | 上轮新 F1 此时必须存活。只有 A1 换进程，四端同轮就绪，两个 A 的输出再次匹配基线 |
+先确认本次分配的 **6 个 DIE** 空闲。按 A3 每卡两个 DIE 计，以下示例使用 **3 张物理卡**。核对 `Phy-ID` 和 `/dev/davinciN` 的对应关系，优先选同卡成对的 DIE。设备状态会变化，不要根据旧报告停掉别人的进程。若需要换设备，按表中顺序修改 `DEVICES`，后续命令会复用它。
 
-B1 用 `17 + 25 =`、`temperature=0`、`seed=7`、最多 32 个 token。人工看一下两端是否确实答出 42。脚本核对输出是否稳定，单题不能证明整模型精度。
-
-## 2. 用多少卡
-
-**首选 6 个 DIE，按 A3 每卡两个 DIE 计约 3 张物理卡。** 这是按 W4A8 估算的最小尝试，尚无本布局的实机恢复数据。四个服务各有自己的 API。A0、A1 各用一个 DP Rank，F0、F1 各用两个，四个 FFN Rank 合起来分片全部专家。
-
-| 服务 | 实例 ID | DIE | 本地 DP | 角色内偏移 | CAM Rank | HTTP / DP RPC |
+| 服务 | 实例 ID | DIE 示例 | 本地 DP | 角色内偏移 | CAM Rank | HTTP / DP RPC |
 | --- | ---: | --- | ---: | --- | --- | --- |
 | A0 | 10 | 0 | 1 | `dp_rank_offset=0` | 0 | 7100 / 17100 |
 | A1 | 11 | 1 | 1 | `dp_rank_offset=1` | 1 | 7102 / 17102 |
 | F0 | 16 | 2,3 | 2 | `ep_rank_offset=0` | 2,3 | 7101 / 17101 |
 | F1 | 17 | 4,5 | 2 | `ep_rank_offset=2` | 4,5 | 7103 / 17103 |
 
-按[模型结构](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/raw/main/config.json)，只算 43 层、256 个路由专家的三块 4 bit 矩阵，`43 × 256 × 3 × 4096 × 2048 × 0.5 B = 129 GiB`。分两份每 DIE 约 64.5 GiB，64 GiB 级设备连原始专家权重都放不下。分四份约 32.25 GiB，还要留出量化参数、工作区和新旧 HCCL 窗口。实际占用取决于现场权重格式。设备编号和卡的对应关系以 [A3 设备映射](https://docs.vllm.ai/projects/ascend/en/main/getting_started/installation.html)及现场拓扑为准。
+按[模型结构](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/raw/main/config.json)，43 层、256 个路由专家的三块 4 bit 矩阵约占 `43 × 256 × 3 × 4096 × 2048 × 0.5 B = 129 GiB`。每个 FFN DIE 分一半约 64.5 GiB，超过 64 GiB 级设备容量。EP4 下每个 DIE 约 32.25 GiB，另需量化参数、工作区和通信窗口。6 DIE 是估算的最小尝试，实际峰值待测。
 
-如需沿用原来的 8 DIE 配置，在 `run` 后指定 `--devices 0,1,2,3,4,5,6,7`。脚本改为四个服务各 DP2，A1 偏移改为 2。增加的两个 DIE 分给 Attention，FFN 仍是 EP4。模拟服务进程退出时，物理卡和驱动仍在工作。
+也可在运行前设 `DEVICES=0,1,2,3,4,5,6,7`。此时前四个 DIE 均分给 A0、A1，A1 偏移为 2。最后四个仍分给 F0、F1，FFN 的 EP4 和每个 DIE 的专家数不变。
 
-## 3. 每轮如何恢复
-
-[脚本](afd_recovery_a3.py)在容器内代行 Motor 的编排职责。四个服务都用 `CAMAsyncAFDConnector`、`async_dp=true`、TP1、eager、单 API、`uni` 执行器和 `TASK_QUEUE_ENABLE=0`。首轮关闭异步调度、DBO、投机解码和 vLLM 原生容错。AsyncPush 与 MegaPull 的选择由四端一致的 `ffn_mega_moe` 决定。
-
-脚本通过 `afd_recovery` 插件加载 [`AFDTopologyEndpoints`](../../afd_plugin/entrypoints/serve/fault_tolerance/api_router.py)。每个服务的 [`AFDTopologyManager`](../../afd_plugin/v1/fault_tolerance/manager.py) 只向本地 EngineCore 下发指令。升级旧镜像时先执行上面的 `build`，让安装包里的入口指向新类。
-
-1. 冷启动不传 `change_id`。A0 的 CAM Rank 0 建立初始 Store，端口为 `12499`。
-2. 记录服务组长和每个 EngineCore 的 PID、Linux 启动时刻。`uni` 下 Worker 与 EngineCore 同进程。核对目标属于本次启动的独立会话后，终止该服务整个进程组。
-3. 并行向三个存活端提交 `POST /afd/topology`。每端都要返回 `202 pending`。存活 A 此时应拒绝新推理并返回 `503 AFD service paused`。框架无需向对端查询成员或转发通知。
-4. 旧进程组退出后，只重启目标服务，复用原设备、端口、角色和偏移，启动参数携带本轮 UUID 和新 Store。替换端不接收本轮 POST。存活端在新组等待它加入，不能先等三端 `ready` 才拉起替换端。
-5. 轮询四端 `GET /afd/changes/{change_id}`。存活端完成 `prepare → rebuild`，替换端完成 `startup`。四端都要返回同一 UUID 的 `ready`。检查进程身份和两端推理输出，再进入下一轮。
-
-首轮发给 A0 的请求示例如下。F1 的实例 ID 是 17，`afd` 描述接收方 A0。发给 A1 和 F0 时，只改 `afd`。第二轮替换 A1 时，`replacement` 改成 11，`previous_change_id` 填上轮成功的 UUID，生成新的 `change_id`，Store 端口改为 `12501`。
-
-```json
-{
-  "change_id": "4ff3de0f-c22f-495e-9470-432cf18bf696",
-  "previous_change_id": null,
-  "replacement": 17,
-  "attention": [{"instance_id": 10, "ranks": 1}, {"instance_id": 11, "ranks": 1}],
-  "ffn": [{"instance_id": 16, "ranks": 2}, {"instance_id": 17, "ranks": 2}],
-  "store_endpoint": {"host": "192.0.2.1", "port": 12500},
-  "afd": {"role": "attention", "dp_rank_offset": 0}
-}
-```
-
-示例 IP 仅用于说明。脚本会读取容器网卡的 IPv4 地址。默认使用 Docker bridge 和 `eth0`，HTTP 仅监听 `127.0.0.1`。如现场通信必须用宿主机网卡，可指定 `--network host --interface 实际网卡名`。先确认各端口空闲，限制管理接口的访问范围。`/afd/*` 没有独立鉴权。
-
-## 4. 扩大覆盖范围
-
-每条命令启动一个新容器。**同一条命令里的多个用例按顺序执行，一次只故障一个服务。** 先跑完 Push 的空载与生成中故障，再切换 Pull。Pull 需要 per-channel W4A8 和 `dynamicQuant=1`。它使用 A3 的 `CAMAsyncAFDConnector` 加 `ffn_mega_moe=true`，跳过 Push 专用的 B2。
+### 2.3 核对权重和挂载
 
 ```bash
-# 生成中先替换 F1，推理恢复后再替换 A1
-python3 "$A3" run --model "$MODEL" --mode push --skip-b2 --cases stream-F1 stream-A1
-
-# 在同一批服务上连续验证四个槽位，覆盖旧 Store 所在的 A0
-python3 "$A3" run --model "$MODEL" --mode push --skip-b2 --cases F1 A1 A0 F0 F1
-
-# MegaPull 独立冷启动，再按相同顺序验证
-python3 "$A3" run --model "$MODEL" --mode pull --cases F1 A1 stream-F1 stream-A1
+grep -E '^(config\.json|quant_model_description\.json|Expert weight types|.*safetensors\.index\.json|Top-level safetensors)' "$REPORT"
+ls -lh "$MODEL"/{config.json,tokenizer.json,tokenizer_config.json,quant_model_description.json,quant_model_weights.safetensors.index.json}
+ls -l /dev/davinci_manager /dev/devmm_svm /dev/hisi_hdc
+for dev in ${DEVICES//,/ }; do ls -l "/dev/davinci$dev"; done
+ls -ld /usr/local/dcmi /usr/local/Ascend/driver /etc/ascend_install.info
+command -v npu-smi
 ```
 
-| 用例 | 注入时机 | 额外检查 |
+- 本流程使用 DeepSeek-V4-Flash **ModelSlim W4A8**。检查路由专家的 `W4A8_DYNAMIC` 和 `group_size 0`，以便同一套 per-channel 权重先跑 Push 再跑 Pull。权重带有 MTP 层也保持投机解码关闭。
+- 查看 `quant_model_weights.safetensors.index.json` 对应的统计，`missing/empty/unreadable` 和 `outside-model` 都应为 0。此格式可以没有 `model.safetensors.index.json`。容器只读挂载模型目录，指向目录外的分片需要先处理。
+- 脚本会按选定的 DIE 逐个传入 `--device`，并挂载管理设备、驱动、DCMI 和实际找到的 `npu-smi`。宿主机已有 Ascend Docker runtime 时，先沿用现有配置，不需要把整机设备传入容器。
+
+## 3. 检查基础镜像并构建
+
+### 3.1 先核对本地镜像
+
+```bash
+docker image inspect "$BASE" --format '{{.Os}}/{{.Architecture}} {{.Id}}'
+if [[ "$BASE" != "$PINNED" ]]; then
+    echo '当前选择的是本地候选镜像，请核对容器内版本'
+fi
+```
+
+本地标签（包括 RC 版）不能证明镜像内容与锁定版本相同。第一次使用候选镜像时，先用下面的临时容器查版本。它不挂载权重、不指定 NPU，退出即删除。若镜像已不在本机或依赖不匹配，直接看本节末尾的切换命令。
+
+```bash
+docker run --rm -i --pull=never --network none --entrypoint /bin/bash "$BASE" -s <<'SH'
+for env in /usr/local/Ascend/{cann,ascend-toolkit}/set_env.sh; do
+    if [[ -f "$env" ]]; then source "$env" || exit 1; break; fi
+done
+set -e
+python --version
+cmake --version
+command -v g++
+python - <<'PY'
+from importlib.metadata import version
+for package in ("vllm", "vllm-ascend", "torch", "torch-npu", "setproctitle"):
+    print(package, version(package))
+PY
+echo "ASCEND_HOME_PATH=$ASCEND_HOME_PATH"
+for file in "$ASCEND_HOME_PATH"/{version.cfg,version.info} /usr/local/Ascend/cann/version.info; do
+    if [[ -f "$file" ]]; then head -n 5 "$file"; break; fi
+done
+SH
+```
+
+对照[运行栈与镜像来源](../../docs/installation.md#ascend-npu-installation)检查架构、Python、vLLM、vLLM-Ascend、torch-npu 和 CANN。宿主机驱动版本无法代替镜像内的 CANN 版本。仅凭包版本无法确认源码提交完全一致。已决定使用本地候选时跳过下面两行。要复现仓库基线，或本地候选无法满足要求时，执行这两行。
+
+```bash
+BASE="$PINNED"
+docker image inspect "$BASE" >/dev/null 2>&1 || docker pull "$BASE"
+```
+
+### 3.2 编译并核对版本
+
+```bash
+python3 -u "$A3" build --base-image "$BASE" --image "$IMAGE" 2>&1 | tee "$OUT/build.log" &&
+docker image inspect "$IMAGE" --format '{{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}}' &&
+git rev-parse HEAD
+```
+
+最后两行的提交号应一致。存在未提交改动时，镜像标签会带 `.dirty`。[Dockerfile](../../docker/Dockerfile.a3-recovery)编译 Ascend 绑定和 CANN 算子，再安装当前分支的 `afd` 与 `afd_recovery` 入口。已有基础镜像也可能需要从 Python 包源安装缺少的 `setuptools-scm`、`pybind11` 和 `wheel`。构建失败时检查 `build.log`，不要拿旧的同名镜像继续。
+
+## 4. 一次运行 AsyncPush 的两轮恢复
+
+先预览实际命令。`--dry-run` 不访问设备，示例地址 `192.0.2.1` 和 UUID 只用于展示。
+
+```bash
+python3 "$A3" run --image "$IMAGE" --model "$MODEL" --devices "$DEVICES" \
+    --mode push --cases F1 A1 --dry-run > "$OUT/push-plan.txt"
+grep -E '^[AF][01] ASCEND_RT_VISIBLE_DEVICES=|^[AF][01]: stop' "$OUT/push-plan.txt" | cut -d' ' -f1-3
+```
+
+确认四端分配和 `F1: stop F1`、`A1: stop A1` 的顺序。下面这一条命令会实际占用设备，自动发送请求、注入故障、下发拓扑和验收。无需另开服务或手动杀进程。
+
+```bash
+python3 -u "$A3" run --image "$IMAGE" --model "$MODEL" --devices "$DEVICES" \
+    --mode push --cases F1 A1 --out "$OUT/push" 2>&1 | tee "$OUT/push.log" &&
+cat "$OUT/push/summary.json"
+```
+
+[脚本](afd_recovery_a3.py)使用一个 `--rm --init` 容器、16 GiB 共享内存、Docker bridge 和容器内 `eth0`。它从网卡读取 IPv4 地址设置 HCCL、Gloo 和 CAM Store。四个 HTTP 服务只在容器内监听 `127.0.0.1`。如确需宿主机网络，在 `run` 后加 `--network host --interface 实际网卡名`，先核对 HTTP、DP RPC 和 Store 端口。`/afd/*` 没有独立鉴权。
+
+| 阶段 | 自动执行的动作 | 通过条件 |
 | --- | --- | --- |
-| `stream-F1` | 两个 A 都已返回首个 token，且仍在生成 | 两条旧流都以 `finish_reason=abort` 结束。超时、异常断流或自然结束均需排查 |
-| `stream-A1` | 同上 | 旧 A1 客户端断连，存活 A0 明确返回 `abort`。新 A1 能完成推理 |
-| `A0` | 空载 | 旧 Store 随 A0 消失。新 A0 在本轮新端口创建 Store，其余三个服务存活 |
-| `F0` 或重复 `F1` | 空载 | 检查不同专家分片、连续换组和前一轮替换端再次作为存活端参加恢复 |
+| 预检 | 记录设备和包版本，检查 `acl.rt.stream_abort`、直发模式和算子 | 查看 `devices.log` 与 `preflight.log`，确认可见 DIE 数符合分配 |
+| B2 | 前两个 DIE 做[无权重收发及接收取消](README.md#push-receive-cancellation) | `cancel.json` 记录 `dispatch_recv` 和 `combine_recv` 均能取消，数值和清理检查通过 |
+| B1 | 四端冷启动，A0、A1 各答两次 `17 + 25 =` | 四端健康，两个 A 各自的文本、token ID 和结束原因稳定。人工确认答案为 42 |
+| F1 | 停 F1，通知 A0、A1、F0，原槽位启动新 F1 | 三个存活端身份不变，四端同轮就绪，两端输出各自匹配 B1 |
+| A1 | F1 验收通过后才停 A1，通知 A0、F0、F1 | 新 F1 也必须保持原进程。只有 A1 换进程，推理再次匹配 B1 |
 
-流式用例证明故障发生在请求期间。若要分别命中 `dispatch_send` 或 `combine_send` 的实际写入，还需采集设备事件与 DMA 时间线。B2、HTTP 就绪和固定问答都不能单独证明旧域没有迟到写入。
+**通过标准**为 `summary.json` 中 `status` 等于 `passed`，`passed` 数组依次是 `["B2", "B1", "F1", "A1"]`。一次 `run` 结束后才统一退出容器，结果保留在宿主机。不能用两次独立 `run` 的 PID 证明进程连续存活。
 
-## 5. 快速迭代和定位失败
+## 5. 检查三个健康服务是否真的没有重启
+
+这一步只读宿主机结果。对比的是 API 组长的 PID 和启动时刻，以及全部 EngineCore 的 PID 和启动时刻。当前 `uni` 执行器下 Worker 与 EngineCore 同进程。下列命令还会核对第二轮的起点与第一轮恢复结果一致。
 
 ```bash
-# 只打印构建、Docker、四端启动和每轮拓扑参数，不访问设备
-python3 "$A3" build --dry-run
-python3 "$A3" run --model "$MODEL" --dry-run
+python3 - "$OUT/push" <<'PY'
+import json
+import sys
+from pathlib import Path
 
-# 修改代码后重新构建，只重跑一个用例
-python3 "$A3" build
-python3 "$A3" run --model "$MODEL" --cases A1 --timeout 1800
+root = Path(sys.argv[1])
 
-# 仅检查冷启动和两端基线，不注入故障
-python3 "$A3" run --model "$MODEL" --skip-b2 --cases cold
+def read(path):
+    return json.loads(path.read_text())
+
+summary = read(root / "summary.json")
+if summary["status"] != "passed" or summary["passed"] != ["B2", "B1", "F1", "A1"]:
+    raise SystemExit("Check summary.json before accepting this run")
+previous = read(root / "00-cold/processes.json")
+change_id = None
+for case in ("01-F1", "02-A1"):
+    folder = root / case
+    before = read(folder / "before.json")
+    after = read(folder / "processes.json")
+    target = read(folder / "target.json")
+    status = read(folder / "status.json")
+    if target["previous_change_id"] != change_id:
+        raise SystemExit("Broken change history")
+    change_id = target["change_id"]
+    changed = [name for name in before if before[name] != after[name]]
+    print(case, "changed", changed, "store", target["store_endpoint"]["port"])
+    if before != previous or changed != [case.split("-")[1]]:
+        raise SystemExit("Unexpected process change")
+    for name in ("A0", "A1", "F0", "F1"):
+        item = status[name]
+        print(name, before[name]["leader"], "->", after[name]["leader"],
+              item["phase"], item["status"])
+        phase = "startup" if name in changed else "rebuild"
+        if (item["change_id"], item["phase"], item["status"]) != (change_id, phase, "ready"):
+            raise SystemExit("Incomplete topology change")
+    previous = after
+PY
 ```
 
-[Dockerfile](../../docker/Dockerfile.a3-recovery)默认采用安装指南锁定的基础镜像，可用 `build --base-image` 指定本地同版本镜像。首次构建需要可用的 CANN 编译环境和 Python 构建依赖。普通 Python 运行时和测试脚本修改可复用原生层缓存。修改 `csrc/npu` 后重新构建绑定和 CANN 算子，并重跑 B2。`--skip-b2` 只建议在同一套算子已通过后用于加速迭代。
+预期先看到 `01-F1 changed ['F1'] store 12500`，再看到 `02-A1 changed ['A1'] store 12501`。三端是 `rebuild ready`，替换端是 `startup ready`。如果需要逐条核对控制面，按以下顺序看每轮目录。
 
-默认每次启动和每轮恢复的外部等待预算各为 1200 秒。存活端从接受拓扑起计时，包含替换端加载权重的时间。`--timeout` 同时传给四端 `control_timeout_s`。超时后本轮失败，不会通过重启健康服务补救。容器退出时的统一清理不计入恢复。
+1. 冷启动不传 `change_id`，由 A0 的 CAM Rank 0 在 `12499` 创建初始 Store。每轮脚本代行 Motor，记录 `before.json`，只向本次启动的目标进程组发送 `SIGKILL`。
+2. `target.json` 包含本轮 UUID、前驱 UUID、替换实例和新 Store。首轮替换实例 17，次轮替换实例 11，次轮 `previous_change_id` 等于首轮 `change_id`。
+3. 三个健康端各收到一次 `POST /afd/topology`。查看 `*.topology.json` 和 `*.accepted.json`，接收端偏移应与表中一致，返回 `202 pending`。存活 A 的 `*.paused.json` 应记录 `503 AFD service paused`。
+4. 目标旧进程组退出后立即在原槽位、原端口拉起替换端，携带新 Store 和本轮 UUID。替换端不接收本轮 POST。不能在启动替换端之前等待其余三端就绪。
+5. 四端各自响应 `GET /afd/changes/{change_id}`。`status.json` 记录最近结果，`processes.json` 记录恢复后的身份。对照 `00-cold/*.first.json` 和本轮 `*.after.json` 检查推理。
 
-结果默认写到 `afd-results/<时间>-<模式>/`，也可用 `--out` 指定一个新目录。先看 `summary.json` 最后一个通过项。日志保存在各服务**最近一次启动**的目录里，例如第二轮存活的 F1 仍向 `01-F1/F1.log` 写日志。
+[AFDTopologyEndpoints](../../afd_plugin/entrypoints/serve/fault_tolerance/api_router.py)复用各自的 vLLM HTTP 端口。[AFDTopologyManager](../../afd_plugin/v1/fault_tolerance/manager.py)只控制本地 EngineCore。服务间无需转发拓扑。四端均使用 `CAMAsyncAFDConnector`、`async_dp=true`、TP1、eager、单 API、`TASK_QUEUE_ENABLE=0`，关闭异步调度、DBO、投机解码和 vLLM 原生容错。
+
+## 6. 扩展用例，先 Push 再 Pull
+
+每条命令会启动一个新容器并重做 B1。按顺序执行，检查本次 `summary.json` 后再继续。仅在同一套镜像和算子已通过 B2 时使用 `--skip-b2`。
+
+```bash
+# AsyncPush，两个 A 均开始输出后依次验证单边故障
+python3 -u "$A3" run --image "$IMAGE" --model "$MODEL" --devices "$DEVICES" \
+    --mode push --skip-b2 --cases stream-F1 stream-A1 --out "$OUT/push-stream"
+```
+
+```bash
+# 可选，覆盖初始 Store 所在的 A0、不同专家分片和重复故障
+python3 -u "$A3" run --image "$IMAGE" --model "$MODEL" --devices "$DEVICES" \
+    --mode push --skip-b2 --cases F1 A1 A0 F0 F1 --out "$OUT/push-slots"
+```
+
+```bash
+# MegaPull，先空载再流式，仍然每轮只停一个服务
+python3 -u "$A3" run --image "$IMAGE" --model "$MODEL" --devices "$DEVICES" \
+    --mode pull --cases F1 A1 stream-F1 stream-A1 --out "$OUT/pull"
+```
+
+A3 的 Pull 仍使用 `CAMAsyncAFDConnector`，四端一致设置 `ffn_mega_moe=true` 和 `dynamicQuant=1`，需要 per-channel 权重，跳过 Push 专用的 B2。Pull 的预期通过顺序为 `B1 → F1 → A1 → stream-F1 → stream-A1`。
+
+| 用例 | 额外检查 |
+| --- | --- |
+| `stream-F1` | 两个 A 都已输出且仍在生成。两条旧流都以 `finish_reason=abort` 结束，检查 `*.sse` |
+| `stream-A1` | 故障侧 A1 的旧连接断开，存活 A0 返回 `abort`。新 A1 能完成推理 |
+| `A0` | 原 Store 随 A0 消失，新 A0 在本轮新端口创建 Store，另外三端存活 |
+| `F0` 或重复 `F1` | 不同专家分片正确，上一轮替换端能作为下一轮的健康端参与恢复 |
+
+流式用例证明故障发生在请求期间。若要确认命中了 `dispatch_send` 或 `combine_send` 的实际写入，还需要设备事件和 DMA 时间线。固定问答只检查输出稳定性。
+
+## 7. 快速定位和重跑
+
+`OUT` 是本次检查的宿主机目录。容器里的 `/results` 对应单次 `--out`，例如 `$OUT/push`。如果换了终端，请用第 2 节打印的绝对路径恢复 `OUT`。日志一直写在服务**最近一次启动**时的目录中，第 2 轮存活的 F1 仍向 `01-F1/F1.log` 写日志。
+
+```bash
+RESULT="$OUT/push"
+ls -lh "$RESULT"
+if [[ -f "$RESULT/summary.json" ]]; then cat "$RESULT/summary.json"; fi
+find "$RESULT" -name '*.log' -exec grep -inHE 'Traceback|RuntimeError|TimeoutError|out of memory' {} + | head -40
+```
 
 | 现象 | 先看哪些证据 |
 | --- | --- |
-| 容器或算子起不来 | `docker.txt`、`image.txt`、`devices.log`、`preflight.log`、`cancel.log`。核对驱动挂载、CANN、算子版本与设备编号 |
-| B1 未通过 | `00-cold/*.launch.json`、`*.log`、`status.json`。通用 `404 Not Found` 表示路由未加载，已注册的接口对未知 UUID 返回 `404 Unknown AFD change` |
-| POST 返回 409 | 本轮 `*.topology.json` 和 `*.accepted.json`。核对前驱 UUID、接收方偏移、实例顺序和新端口 |
-| 停在 `prepare` | 本轮 `status.json` 和存活端日志。查取消字、旧接收退出、StreamAbort、设备同步和 Worker 的异常栈 |
-| 停在 `rebuild` 或 `startup` | 本轮替换端日志和 `target.json`。核对新 Store、各端 UUID、窗口显存、旧组销毁、收发探测 |
-| 进程或结果不符 | 对照 `before.json`、`processes.json`、`*.sse`、`00-cold/*.first.json` 和 `*.after.json`。核对专家分片和旧请求终止情况 |
+| 还没有 `summary.json` | `build.log`、`push.log`、`docker.txt`、`image.txt`。检查镜像、设备映射、驱动挂载和容器网卡 |
+| 预检或 B2 失败 | `devices.log`、`preflight.log`、`cancel.log`。检查 CANN、`stream_abort`、可见 DIE 和原生算子 |
+| B1 失败 | `00-cold/*.launch.json`、`*.log`、`status.json`。通用 `404 Not Found` 表示路由未加载，已注册接口对未知 UUID 返回 `404 Unknown AFD change` |
+| POST 返回 409 | 本轮前驱 UUID、接收方偏移、实例顺序、Store 端口和 `*.accepted.json` |
+| 停在 `prepare` | 存活端日志中的接收取消、StreamAbort、设备同步和 Worker 异常 |
+| 停在 `rebuild` 或 `startup` | 存活端和替换端日志中的新 Store、加载耗时、窗口显存、旧组销毁和收发探测 |
+| 进程或结果不符 | 按第 5 节比对进程、拓扑结果和推理输出，再看流式请求的 `*.sse` |
+
+每个 `--out` 必须是新目录。下列排查命令省略该参数，每次自动写入 `afd-results/<时间>-<模式>/`，不会覆盖首轮证据。
+
+```bash
+# 只做冷启动和基线推理，不注入故障
+python3 -u "$A3" run --image "$IMAGE" --model "$MODEL" --devices "$DEVICES" \
+    --mode push --skip-b2 --cases cold
+```
+
+```bash
+# 修改代码后重新构建，跑 B2、B1 和一次 A1 故障
+python3 -u "$A3" build --base-image "$BASE" --image "$IMAGE" &&
+python3 -u "$A3" run --image "$IMAGE" --model "$MODEL" --devices "$DEVICES" \
+    --mode push --cases A1 --timeout 1800
+```
+
+只改 Python 通常可复用原生编译层。修改 `csrc/npu` 后需重建并重跑 B2。默认冷启动和每轮恢复各有 1200 秒预算，`--timeout` 也会传给四端的 `control_timeout_s`。恢复预算包括替换端加载权重的时间。超时即失败，不会重启健康服务补救。
 
 协议详见[恢复配置](../../docs/configuration.md#fixed-slot-recovery)、[Worker 取消顺序](../../docs/design/module/execution_platforms.md#npu-worker-recovery)和[通信组切换](../../docs/design/module/connector_contracts.md#cam-session-recovery)。
