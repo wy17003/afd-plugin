@@ -49,11 +49,13 @@ model loading or rank placement delays group initialization.
 
 For independent Async CAM services, an explicit offset (including zero) selects
 native DP ranks starting at zero and requires resolved local DP size to equal
-DP size. The launcher partitions each global role across services exactly once.
-For PCP=1, Attention uses `(dp_rank_offset + dp_rank) * tp_size + tp_rank`
-and FFN uses `ep_rank_offset + native_ep_rank`. Each service checks that its
-whole interval fits. Omitting offsets uses native global DP numbering and
-requires the role count to equal DP × TP. See the
+DP size. The launcher partitions each global role across services exactly
+once. The routed expert count must divide by `num_ffn_ranks`; workers reject
+indivisible counts at admission. For PCP=1, Attention uses
+`(dp_rank_offset + dp_rank) * tp_size + tp_rank` and FFN uses
+`ep_rank_offset + native_ep_rank`. Each service checks that its whole interval
+fits. Omitting offsets uses native global DP numbering and requires the role
+count to equal DP × TP. See the
 [four-service example](../recipe/npu/CAMAsyncAFDConnector/deepseek_v4_flash/README.md#independently-numbered-services).
 
 ## Compatibility aliases

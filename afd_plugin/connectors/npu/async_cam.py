@@ -695,6 +695,8 @@ def build_async_topology(
         world_rank = attn_size + role_rank
 
     expert_count = num_routed_experts if num_routed_experts is not None else ffn_size
+    # Divisibility is enforced at worker admission by
+    # fail_if_unsupported_npu_afd_features on both roles.
     expert_per_rank = expert_count // ffn_size
     return AFDAsyncTopology(
         role=afd_config.role,
