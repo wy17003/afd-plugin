@@ -339,8 +339,9 @@ when used. It guards both execution and sampling because the executor
 may submit them separately. A delayed output keeps the original session
 identity. A cancelled step returns only the request IDs needed by the
 scheduler and any available KV completion data. A stale output cannot
-wait on a retired copy event. Recovery clears pending forward state before
-the next session starts.
+wait on a retired copy event. Recovery clears pending forward state and releases all
+remaining MRV2 request slots before the next session starts. A cleanup-only
+batch may have been fenced before reaching the model runner.
 
 Initialization fails early for a missing or role-mismatched AFD config, an
 unsupported connector/feature combination, an implicit or incorrect worker

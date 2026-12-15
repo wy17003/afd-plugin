@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Same-slot Push recovery, shared by the Attention and FFN NPU workers."""
+"""Same-slot CAM recovery, shared by the Attention and FFN NPU workers."""
 
 from __future__ import annotations
 

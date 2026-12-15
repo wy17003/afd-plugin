@@ -124,6 +124,10 @@ cluster routing separately and waits for all services in the same round.
 
 ### Engine recovery control
 
+With `afd_recovery` enabled, both spawned engine entry points load the
+general plugins before constructing EngineCore. A constructor patch loaded
+inside the native constructor would miss that first instance.
+
 The [EngineCore adapter](compatibility_and_patches.md#monkey-patch-inventory)
 binds the local uni or mp executor after model initialization and before
 the socket threads start. An opted-in NPU worker binds its

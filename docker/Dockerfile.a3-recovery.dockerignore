@@ -1,0 +1,19 @@
+# Only build this checkout's sources. Never overlay a host-built extension.
+**
+!LICENSE
+!README.md
+!MANIFEST.in
+!pyproject.toml
+!setup.py
+!csrc/npu/**
+!afd_plugin/**
+!tests/npu/afd_async_common.py
+!tests/npu/afd_async_precision.py
+!tests/npu/afd_recovery_a3.py
+**/__pycache__
+**/*.pyc
+**/*.so
+**/.DS_Store
+afd_plugin/_cann_ops_custom
+csrc/npu/build
+csrc/npu/output

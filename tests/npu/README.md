@@ -6,11 +6,13 @@ run in the PR and merge unit-test jobs. Each entry states whether it needs a
 device, a multi-rank launch, or only a host Python environment.
 
 See the [A3 Docker validation guide (中文)](AFD_RECOVERY_A3.md) for a
-DeepSeek-V4-Flash W4A8 walkthrough covering Push receive cancellation and
-independent service replacement in one container.
+DeepSeek-V4-Flash W4A8 walkthrough covering AsyncPush followed by MegaPull.
+Each fault replaces one Attention or one FFN service while the other three
+keep their original processes.
 
 | File | Needs | Purpose |
 | --- | --- | --- |
+| [`afd_recovery_a3.py`](afd_recovery_a3.py) | Docker, A3, W4A8 model | Build the image, start four services and inject one fault per round. Use `--dry-run` for host planning. |
 | `afd_async_precision.py` | torchrun, 4 ranks | Independent dispatch and weighted-combine reference |
 | `afd_async_performance.py` | torchrun, 4 ranks | Per-operator and complete-round measurements |
 | `afd_async_common.py` | - | Protocol planning, HCCL setup, and four-stage execution |

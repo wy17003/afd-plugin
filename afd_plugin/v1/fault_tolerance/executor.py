@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import time
@@ -80,6 +81,12 @@ def _run_worker_control(worker: RecoveryWorker, rank: int, channel: Connection) 
                     )
                     command.remaining()
                 except Exception:
+                    logging.getLogger(__name__).exception(
+                        "AFD preparation failed change_id=%s rank=%d pid=%d",
+                        command.change_id,
+                        rank,
+                        pid,
+                    )
                     channel.send(WorkerReply(command, pid, "FAILED"))
                 else:
                     channel.send(WorkerReply(command, pid, "PREPARED"))

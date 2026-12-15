@@ -40,6 +40,7 @@ def _config(
             data_parallel_size_local=data_parallel_size,
             data_parallel_rank=0,
             data_parallel_rank_local=None,
+            reconfigure_for_independent_dp_rank=lambda: None,
             data_parallel_master_ip="127.0.0.1",
             data_parallel_rpc_port=0,
             local_engines_only=False,
@@ -60,6 +61,7 @@ def _config(
 def _install_fake_vllm_engine(monkeypatch: pytest.MonkeyPatch):
     vllm_module = types.ModuleType("vllm")
     vllm_module.__version__ = "0.34.0"
+    vllm_module.envs = SimpleNamespace(VLLM_PLUGINS=["ascend", "afd"])
     vllm_v1_module = types.ModuleType("vllm.v1")
     engine_module = types.ModuleType("vllm.v1.engine")
     core_module = types.ModuleType("vllm.v1.engine.core")
@@ -259,6 +261,32 @@ def test_async_dp_attention_uses_regular_engine_core(monkeypatch):
     assert engine.kind == "engine"
     assert engine.engine_index == 1
     assert engine.shutdown_called is True
+
+
+@pytest.mark.parametrize("dp_size", [1, 2])
+def test_spawned_attention_has_recovery_at_construction(monkeypatch, dp_size):
+    _load_patch_module(monkeypatch)
+    core = sys.modules["vllm.v1.engine.core"]
+    sys.modules["vllm"].envs.VLLM_PLUGINS.append("afd_recovery")
+
+    # A fresh interpreter has not inherited the frontend's patched constructor.
+    # Mirror the registration hook that binds the startup utility on construction.
+    native_init = core.EngineCoreProc.__init__
+
+    def register():
+        def init(engine, *args, **kwargs):
+            native_init(engine, *args, **kwargs)
+            engine.afd_recovery_rank = lambda: engine.engine_index
+
+        monkeypatch.setattr(core.EngineCoreProc, "__init__", init)
+
+    monkeypatch.setitem(
+        sys.modules, "vllm.plugins", SimpleNamespace(load_general_plugins=register)
+    )
+    config = _config(data_parallel_size=dp_size)
+    config.additional_config["afd"]["dp_rank_offset"] = 0
+    core.EngineCoreProc.run_engine_core(vllm_config=config, dp_rank=dp_size - 1)
+    assert core.last_engine.afd_recovery_rank() == dp_size - 1
 
 
 def test_async_dp_engine_patch_preserves_non_async_moe_dp(monkeypatch):

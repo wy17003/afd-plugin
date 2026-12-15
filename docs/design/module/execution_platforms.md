@@ -81,10 +81,10 @@ transport and topology semantics.
 
 The [executor control channel](plugin_boundary.md#engine-recovery-control)
 binds a separate [recovery state](../../../afd_plugin/v1/worker/npu/recovery.py)
-to each explicitly enabled Push worker before serving. Binding checks the
+to each explicitly enabled Async CAM worker before serving. Binding checks the
 local DP rank, session and connector capabilities, and direct device launch.
-The [Push connector](connector_contracts.md#push-session-recovery) implements
-the host contract. The [native receivers](../npu/cam_async_routed_ops.md#push-receive-cancellation)
+The [Async CAM connector](connector_contracts.md#cam-session-recovery) implements
+the host contract. The [native Push receivers](../npu/cam_async_routed_ops.md#push-receive-cancellation)
 check cancellation after an unsuccessful scan. All vector cores reach the
 same barrier even when some skip their rows. The
 [stream adapter](../../../afd_plugin/v1/worker/npu/recovery_streams.py)

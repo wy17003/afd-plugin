@@ -243,17 +243,17 @@ class AFDAsyncTransferState(AFDTransferState):
 
 
 @dataclass
-class _PushRecovery:
+class _CAMRecovery:
     """Retain both domains across partial failures. Only serving groups may close."""
 
     change_id: str | None
     stage: str = "starting"
     candidate_pg: ProcessGroup | None = None
-    candidate_session: PushCAMSession | None = None
+    candidate_session: PushCAMSession | PullCAMSession | None = None
     lock: Lock = field(default_factory=Lock)
 
 
-def _push_recovery(config: AFDConfig, vllm_config: VllmConfig) -> _PushRecovery | None:
+def _cam_recovery(config: AFDConfig, vllm_config: VllmConfig) -> _CAMRecovery | None:
     if config.role_rank_offset is None:
         return None
     from vllm import envs
@@ -262,7 +262,7 @@ def _push_recovery(config: AFDConfig, vllm_config: VllmConfig) -> _PushRecovery 
         return None
     validate_recovery_config(config)
     validate_recovery_runtime(vllm_config)
-    return _PushRecovery(str(UUID(config.change_id)) if config.change_id else None)
+    return _CAMRecovery(str(UUID(config.change_id)) if config.change_id else None)
 
 
 class CAMAsyncAFDConnector(AFDConnectorBase):
@@ -278,7 +278,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
 
     control_plane = None
     extra_info: AFDAsyncExtraInfo
-    _recovery: _PushRecovery | None = None
+    _recovery: _CAMRecovery | None = None
 
     @classmethod
     def parse_extra_config(
@@ -327,17 +327,21 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         self.attn_size = self.topology.attn_size
         self.ffn_size = self.topology.ffn_size
         self.expert_per_rank = self.topology.expert_per_rank
-        if not extra_info.ffn_mega_moe:
-            self._recovery = _push_recovery(afd_config, vllm_config)
+        self._recovery = _cam_recovery(afd_config, vllm_config)
         self.graph_startup = AsyncCAMGraphStartup(
             self.world_rank,
             self.attn_size,
             self.topology.world_size,
             recovery=self._recovery is not None,
         )
-        self._session: PushCAMSession | PullCAMSession = (
-            PullCAMSession(
-                self.graph_startup,
+        self._session = self._new_session(self.graph_startup)
+
+    def _new_session(
+        self, startup: AsyncCAMGraphStartup
+    ) -> PushCAMSession | PullCAMSession:
+        if self.extra_info.ffn_mega_moe:
+            return PullCAMSession(
+                startup,
                 self.topology,
                 hidden_size=self.hidden_size,
                 topk=self.topk,
@@ -345,11 +349,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 tp_size=self.tp_size,
                 receive_capacity=cam_receive_capacity(),
             )
-            if extra_info.ffn_mega_moe
-            else PushCAMSession(
-                self.activation_dtype, recovery=self._recovery is not None
-            )
-        )
+        return PushCAMSession(self.activation_dtype, recovery=startup.recovery)
 
     @property
     def comm_args(self) -> Tensor | None:
@@ -533,6 +533,8 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 self.wait_graph_device(done)
             else:
                 self.wait_graph_device(done, deadline)
+            if self._recovery is not None and not torch.isfinite(output).all().item():
+                raise RuntimeError("CAM probe returned non-finite values")
             del output
             if self.graph_startup.mode == "full":
                 self.graph_startup.phase("warmup")
@@ -573,8 +575,9 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
     def rebuild_session(
         self, change_id: str, host: str, port: int, deadline: float
     ) -> bool:
-        """Swap a quiescent Push session after proving local window isolation."""
-        old_session = self._require_push_session()
+        """Swap a quiescent CAM session after proving local window isolation."""
+        self._require_initialized()
+        old_session = self._session
         recovery = self._recovery
         if recovery is None or self.cam_pg is None:
             raise RuntimeError("CAM recovery is disabled")
@@ -595,7 +598,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             deadline=deadline,
         )
         startup.plan = self.graph_startup.plan
-        session = PushCAMSession(self.activation_dtype, recovery=True)
+        session = self._new_session(startup)
         recovery.candidate_session = session
         try:
             old_window = query_hccl_window(self.group_name, self.world_rank)
@@ -632,7 +635,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             raise
 
     def verify_session(self, change_id: str, deadline: float) -> bool:
-        """Wait for every Attention rank to complete a Push round trip."""
+        """Wait for every Attention rank to complete a CAM round trip."""
         recovery = self._recovery
         if recovery is None:
             raise RuntimeError("CAM recovery is disabled")

@@ -228,3 +228,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# A3 recovery harness logs and model responses
+/afd-results/

@@ -29,25 +29,23 @@ PULL_FAILURE_INDEX = 24
 PULL_SOURCE_INDEX = 32
 PULL_IDLE_BUDGET_INDEX = 64
 PULL_IDLE_SCANS = 8
+# Cam::Pull::State offsets count int64 words, including the dedicated STOP line.
+PULL_STOP_INDEX = 104
+PULL_CANCELLED = -10
 
 
 class CAMReceiverStoppedError(RuntimeError):
-    """A fenced Push receive has no valid routing or token metadata."""
+    """Results from a fenced CAM session cannot be consumed."""
 
-    def __init__(self, session: PushCAMSession) -> None:
+    def __init__(self, session: _RecoverableCAMSession) -> None:
         self.session = session
         super().__init__("AFD receive cancelled")
 
 
-class PushCAMSession(FFNExecutionSession):
-    """Push owns per-stage routing queues; FFN uses separate receive/send calls."""
+class _RecoverableCAMSession(FFNExecutionSession):
+    """Own a single cancellation copy and the lifetime of admitted CAM calls."""
 
-    comm_id = CAM_COMM_ID
-    signature_prefix = ""
-    allow_row_slicing = False
-
-    def __init__(self, dtype: torch.dtype, *, recovery: bool = False) -> None:
-        self.dtype = dtype
+    def __init__(self, *, recovery: bool) -> None:
         self.recovery = recovery
         self._condition = Condition()
         self._active = 0
@@ -56,30 +54,18 @@ class PushCAMSession(FFNExecutionSession):
         self._cancel_stream: torch.npu.Stream | None = None
         self._cancel_word: Tensor | None = None
         self.comm_args: Tensor | None = None
-        self.placeholder: Tensor | None = None
-        self.pending: dict[int, list[tuple[AFDTransferContext, Tensor, Tensor]]] = {}
+        self._cancel_target: Tensor | None = None
 
-    @property
-    def has_pending_attention(self) -> bool:
-        return bool(self.pending)
-
-    def initialize(self, device: str, group_name: str) -> None:
+    def _arm_cancel(self, device: str, target: Tensor, dtype: torch.dtype) -> None:
         import torch
 
-        if self.recovery:
-            # The native schema is fp16. Reserve one aligned int32 cancellation
-            # word and finish zeroing it before any receiver can start polling.
-            self.comm_args = torch.zeros(
-                (PUSH_CANCEL_FP16_ELEMENTS,), dtype=torch.float16, device=device
-            )
-            self._cancel_word = torch.ones(
-                (1,), dtype=torch.int32, device="cpu", pin_memory=True
-            )
-            self._cancel_stream = torch.npu.Stream(device=device)
-            torch.npu.current_stream(device).synchronize()
-        else:
-            self.comm_args = torch.empty((1,), dtype=torch.float16, device=device)
-        self.placeholder = torch.empty((1,), dtype=self.dtype, device=device)
+        self._cancel_target = target
+        self._cancel_word = torch.ones((1,), dtype=dtype, device="cpu", pin_memory=True)
+        self._cancel_stream = torch.npu.Stream(device=device)
+
+    def release(self) -> None:
+        self.comm_args = self._cancel_target = self._cancel_word = None
+        self._cancel_stream = None
 
     def submission(self) -> AbstractContextManager[bool]:
         if not self.recovery:
@@ -105,7 +91,7 @@ class PushCAMSession(FFNExecutionSession):
     def stop_submitting(self) -> None:
         with self._condition:
             if not self.recovery or self._stopped or self.comm_args is None:
-                raise RuntimeError("Push session unavailable for recovery")
+                raise RuntimeError("CAM session unavailable for recovery")
             self._stopped = True
 
     def issue_cancel_copy(self) -> torch.npu.Stream:
@@ -114,12 +100,12 @@ class PushCAMSession(FFNExecutionSession):
 
         with self._condition:
             if not self._stopped or self._cancel_stream is None or self._copy_started:
-                raise RuntimeError("Push session must be fenced before cancellation")
+                raise RuntimeError("CAM session must be fenced before cancellation")
             self._copy_started = True
             stream = self._cancel_stream
-        assert self.comm_args is not None and self._cancel_word is not None
+        assert self._cancel_target is not None and self._cancel_word is not None
         with torch.inference_mode(), torch.npu.stream(stream):
-            self.comm_args.view(torch.int32).copy_(self._cancel_word, non_blocking=True)
+            self._cancel_target.copy_(self._cancel_word, non_blocking=True)
         with self._condition:
             self._copy_issued = True
         return stream
@@ -135,6 +121,39 @@ class PushCAMSession(FFNExecutionSession):
                     return False
                 self._condition.wait(remaining)
             return time.monotonic() < deadline
+
+
+class PushCAMSession(_RecoverableCAMSession):
+    """Push owns per-stage routing queues; FFN uses separate receive/send calls."""
+
+    comm_id = CAM_COMM_ID
+    signature_prefix = ""
+    allow_row_slicing = False
+
+    def __init__(self, dtype: torch.dtype, *, recovery: bool = False) -> None:
+        self.dtype = dtype
+        super().__init__(recovery=recovery)
+        self.placeholder: Tensor | None = None
+        self.pending: dict[int, list[tuple[AFDTransferContext, Tensor, Tensor]]] = {}
+
+    @property
+    def has_pending_attention(self) -> bool:
+        return bool(self.pending)
+
+    def initialize(self, device: str, group_name: str) -> None:
+        import torch
+
+        if self.recovery:
+            # The native schema is fp16. Reserve one aligned int32 cancellation
+            # word and finish zeroing it before any receiver can start polling.
+            self.comm_args = torch.zeros(
+                (PUSH_CANCEL_FP16_ELEMENTS,), dtype=torch.float16, device=device
+            )
+            self._arm_cancel(device, self.comm_args.view(torch.int32), torch.int32)
+            torch.npu.current_stream(device).synchronize()
+        else:
+            self.comm_args = torch.empty((1,), dtype=torch.float16, device=device)
+        self.placeholder = torch.empty((1,), dtype=self.dtype, device=device)
 
     def check_receiver(self) -> None:
         """Wait inside the submission, then reject cancelled device output."""
@@ -192,12 +211,12 @@ class PushCAMSession(FFNExecutionSession):
                 self._stopped = True
 
     def release(self) -> None:
-        self.comm_args = self.placeholder = self._cancel_word = None
-        self._cancel_stream = None
+        super().release()
+        self.placeholder = None
         self.pending.clear()
 
 
-class PullCAMSession(FFNExecutionSession):
+class PullCAMSession(_RecoverableCAMSession):
     """One in-flight Attention window; FFN runs the native fused transaction."""
 
     requires_drain = True
@@ -216,6 +235,7 @@ class PullCAMSession(FFNExecutionSession):
         tp_size: int,
         receive_capacity: int,
     ) -> None:
+        super().__init__(recovery=startup.recovery)
         self.startup = startup
         self.max_num_batched_tokens = max_num_batched_tokens
         self.topk = topk
@@ -231,7 +251,6 @@ class PullCAMSession(FFNExecutionSession):
             topology.world_rank,
             tp_size,
         ]
-        self.comm_args: Tensor | None = None
         self._pending: tuple[AFDTransferContext, Tensor, Tensor] | None = None
         self._defer_status = False
         self.receiver_finished = False
@@ -254,7 +273,12 @@ class PullCAMSession(FFNExecutionSession):
         )
         torch.npu.synchronize()
         self.check_pull_status()
-        self.startup.phase("pull-initialized")
+        if self.recovery:
+            stop = self.comm_args.view(torch.int64)[
+                PULL_STOP_INDEX : PULL_STOP_INDEX + 1
+            ]
+            self._arm_cancel(device, stop, torch.int64)
+        self.startup.phase("pull-initialized", self.startup.deadline)
 
     def pending_for(
         self, stage: int
@@ -273,19 +297,25 @@ class PullCAMSession(FFNExecutionSession):
         if self._pending is not None:
             raise RuntimeError("Pull window is pending; finish Combine before Dispatch")
         # A launch can enqueue work before raising; retain ownership on failure.
-        self._pending = payload
-        torch.ops.afd_ascend.afd_mega_dispatch_send(**args)
+        with self.submission() as admitted:
+            if not admitted:
+                raise CAMReceiverStoppedError(self)
+            self._pending = payload
+            torch.ops.afd_ascend.afd_mega_dispatch_send(**args)
 
     def combine(self, stage: int, **args: Tensor | int | str | None) -> Tensor:
         import torch
 
-        output = torch.ops.afd_ascend.afd_mega_combine_recv(
-            **args, max_seq_len=self.max_num_batched_tokens, tp_size=self.tp_size
-        )
-        if not self._defer_status:
-            self.check_pull_status()
-        self._pending = None
-        return output
+        with self.submission() as admitted:
+            if not admitted:
+                raise CAMReceiverStoppedError(self)
+            output = torch.ops.afd_ascend.afd_mega_combine_recv(
+                **args, max_seq_len=self.max_num_batched_tokens, tp_size=self.tp_size
+            )
+            if not self._defer_status:
+                self.check_pull_status()
+            self._pending = None
+            return output
 
     @contextmanager
     def attention_step(self) -> Iterator[None]:
@@ -304,6 +334,8 @@ class PullCAMSession(FFNExecutionSession):
         assert self.comm_args is not None
         # The model runner batches this fence outside the DBO receive hook.
         status = int(self.comm_args.view(torch.int64)[PULL_FAILURE_INDEX].item())
+        if status == PULL_CANCELLED and self._stopped:
+            raise CAMReceiverStoppedError(self)
         if status:
             raise RuntimeError(f"AFD pull transaction failed with status {status}")
 
@@ -331,10 +363,13 @@ class PullCAMSession(FFNExecutionSession):
                 self.validate_shutdown()
 
     def release(self) -> None:
-        self.comm_args = None
+        super().release()
         self._pending = None
 
     def keep_serving(self, shutdown_requested: bool) -> bool:
+        # Rank zero may have died. Only normal shutdown still needs pull_quiet.
+        if self.recovery and not shutdown_requested:
+            return True
         startup = self.startup
         assert startup._store is not None
         startup.check_failure()

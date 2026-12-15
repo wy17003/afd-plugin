@@ -159,8 +159,10 @@ vllm serve "$MODEL" "${COMMON_ARGS[@]}" "${A_EXEC_ARGS[@]}" \
 
 ## Independently numbered services
 
-The [recovery probe](../../../../docs/design/module/connector_contracts.md#push-session-recovery)
-runs only when verifying a rebuilt group.
+The [recovery probe](../../../../docs/design/module/connector_contracts.md#cam-session-recovery)
+runs on independently numbered Attention ranks during cold start and when
+verifying a rebuilt group. The [single-container A3 procedure](../../../../tests/npu/AFD_RECOVERY_A3.md)
+uses the target model without speculative decoding and starts each service separately.
 
 For two Attention and two FFN services on eight devices, run the commands
 above once per service with TP1 and

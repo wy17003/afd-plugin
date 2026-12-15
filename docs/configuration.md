@@ -39,7 +39,7 @@ ModelRunnerV2; FFN is connector-driven. Send requests only to the Attention API.
 | `num_ffn_ranks` | `1` | Positive total FFN worker count, including DP/TP ranks. |
 | `dp_rank_offset` | omitted | Async CAM Attention only. Nonnegative integer, measured in DP replicas. |
 | `ep_rank_offset` | omitted | Async CAM FFN only. Nonnegative integer, measured in EP shards. |
-| `change_id` | omitted | UUID string supplied at replacement startup only. Requires an independently numbered Async CAM Push service and the [recovery endpoint](#fixed-slot-recovery). |
+| `change_id` | omitted | UUID string supplied at replacement startup only. Requires an independently numbered Async CAM service and the [recovery endpoint](#fixed-slot-recovery). |
 | `control_timeout_s` | `30` | Positive integer seconds for one local recovery round, including command delivery, preparation, rebuild and verification. Retries do not reset it. |
 | `compute_gate_on_attention` | `false` | Gate placement; allowed values depend on the connector and model. |
 | `connector_extra_config` | `{}` | Connector-specific mapping; unknown keys fail in the selected connector parser. |
@@ -83,13 +83,15 @@ Restrict access to `/afd/topology` and `/afd/changes/` to Motor at the
 network or proxy boundary. The plugin does not authenticate these routes
 and vLLM's inference API key does not protect them.
 
-On independently numbered Push services, opting in also selects the
-[connector recovery protocol](design/module/connector_contracts.md#push-session-recovery).
-FFN ranks synchronize receives to check for cancellation. All ranks need
-matching settings. Use direct NPU launch (`TASK_QUEUE_ENABLE=0`) for recovery.
+On independently numbered Async CAM services, opting in also selects the
+[connector recovery protocol](design/module/connector_contracts.md#cam-session-recovery).
+Set `ffn_mega_moe=false` for AsyncPush or `true` for MegaPull in
+`connector_extra_config` on all four services. Push synchronizes receives
+before consuming metadata. Pull uses the STOP field in the session state. Use direct NPU launch (`TASK_QUEUE_ENABLE=0`) for recovery.
 Each survivor needs memory for two independent HCCL windows. Before resuming
-traffic, each Attention rank must complete a Push round trip through every
-FFN rank within the recovery deadline.
+traffic, each Attention rank must complete a round trip through every FFN
+rank with finite results within the recovery deadline. See the
+[A3 validation procedure](../tests/npu/AFD_RECOVERY_A3.md).
 
 Motor sends `POST /afd/topology` to each
 survivor. The following example targets the first Attention service.

@@ -48,6 +48,14 @@ class FakePullState(_FakeTensor):
         return self
 
     def __getitem__(self, index):
+        if isinstance(index, slice):
+
+            def copy(source, *, non_blocking):
+                assert source.pinned and source.dtype == "int64" and non_blocking
+                assert index.stop == index.start + 1
+                self.words[index.start] = 1
+
+            return SimpleNamespace(copy_=copy)
         return SimpleNamespace(
             item=lambda: self.words.get(index, 0),
             fill_=lambda value: self.words.__setitem__(index, value),
@@ -235,14 +243,16 @@ def recording_cam_connector(
         _afd_config(role=role),
         0,
     )
-    monkeypatch.setattr(connector.graph_startup, "phase", lambda phase: None)
+    monkeypatch.setattr(
+        connector.graph_startup, "phase", lambda phase, deadline=None: None
+    )
     connector.ffn_session().initialize("npu:0", "recorded")
     connector._initialized = True
     fake_torch.ops.afd_ascend.calls.clear()
     return SimpleNamespace(connector=connector, torch=fake_torch)
 
 
-class RecordingPushTorch(_FakeTorch):
+class RecordingCAMTorch(_FakeTorch):
     """Record pinned writes, stream waits and probe launches at the torch API."""
 
     def __init__(self):
@@ -290,13 +300,17 @@ class RecordingPushTorch(_FakeTorch):
     def full(self, shape, value, *, device):
         return _FakeTensor(shape, dtype="fp32", device=device)
 
+    def isfinite(self, tensor):
+        return SimpleNamespace(all=lambda: SimpleNamespace(item=lambda: True))
 
-class PushTestWorld:
+
+class RecoveryTestWorld:
     """Real startup negotiation over a fresh in-memory Store per group."""
 
-    def __init__(self, monkeypatch, module):
+    def __init__(self, monkeypatch, module, *, mega=False):
+        self.mega = mega
         self.module = module
-        self.torch = RecordingPushTorch()
+        self.torch = RecordingCAMTorch()
         self.stores = {}
         self.requests = []
         self.windows = {}
@@ -316,7 +330,9 @@ class PushTestWorld:
         self.torch.ops.afd_ascend.calls.clear()
 
     def connector(self, rank, change_id=None):
-        config = cam_vllm_config(extra_config={})
+        config = cam_vllm_config(
+            extra_config={"ffn_mega_moe": self.mega, "dynamicQuant": 1}
+        )
         config.parallel_config.__dict__.update(
             _api_process_count=1,
             data_parallel_size_local=1,

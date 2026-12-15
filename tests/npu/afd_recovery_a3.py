@@ -1,0 +1,819 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+"""Build and exercise a four-service, single-container A3 recovery deployment.
+
+Run from the repository root. See AFD_RECOVERY_A3.md for the acceptance criteria.
+The host and --dry-run paths only need the Python standard library.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import http.client
+import json
+import os
+import shlex
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from threading import Event
+from typing import Any
+from uuid import uuid4
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = "tests/npu/afd_recovery_a3.py"
+RESULTS = Path("/results")
+INITIAL_STORE_PORT = 12499
+DP_PORT_OFFSET = 10000
+SLOTS = ("A0", "A1", "F0", "F1")
+CASES = SLOTS + tuple(f"stream-{name}" for name in SLOTS)
+REQUEST = {
+    "model": "dsv4",
+    "prompt": "17 + 25 =",
+    "max_tokens": 32,
+    "temperature": 0,
+    "seed": 7,
+    "return_token_ids": True,
+}
+CANN_ENV = """for env in /usr/local/Ascend/{cann,ascend-toolkit}/set_env.sh; do
+    if [[ -f $env ]]; then source "$env" || exit 1; break; fi
+done
+"""
+PREFLIGHT = """
+from importlib import metadata
+import acl
+import setproctitle
+import torch
+import torch_npu
+from afd_plugin.compat.npu.ops import ensure_afd_async_ops_available
+from afd_plugin.v1.worker.npu.recovery_streams import ensure_host_queue_drained
+for name in ("vllm", "vllm-ascend", "torch", "torch-npu", "vllm-afd-plugin"):
+    print(name, metadata.version(name))
+print("Visible DIEs", torch.npu.device_count())
+assert torch.npu.is_available()
+assert callable(acl.rt.stream_abort)
+ensure_host_queue_drained()
+ensure_afd_async_ops_available()
+"""
+
+
+@dataclass(frozen=True)
+class Slot:
+    name: str
+    instance: int
+    port: int
+    offset: int
+    devices: tuple[int, ...]
+
+    @property
+    def assignment(self) -> dict:
+        if self.name.startswith("A"):
+            return {"role": "attention", "dp_rank_offset": self.offset}
+        return {"role": "ffn", "ep_rank_offset": self.offset}
+
+    @property
+    def member(self) -> dict:
+        return {"instance_id": self.instance, "ranks": len(self.devices)}
+
+    @property
+    def visible(self) -> str:
+        return ",".join(map(str, self.devices))
+
+
+def layout(devices: tuple[int, ...]) -> dict[str, Slot]:
+    # FFN owns 256 routed experts across four ranks in both layouts.
+    width = (len(devices) - 4) // 2
+    return {
+        slot.name: slot
+        for slot in (
+            Slot("A0", 10, 7100, 0, devices[:width]),
+            Slot("A1", 11, 7102, width, devices[width : 2 * width]),
+            Slot("F0", 16, 7101, 0, devices[-4:-2]),
+            Slot("F1", 17, 7103, 2, devices[-2:]),
+        )
+    }
+
+
+def topology(
+    slots: dict[str, Slot], victim: str, previous: str | None, ip: str, port: int
+) -> dict:
+    return {
+        "change_id": str(uuid4()),
+        "previous_change_id": previous,
+        "attention": [slots[name].member for name in ("A0", "A1")],
+        "ffn": [slots[name].member for name in ("F0", "F1")],
+        "replacement": slots[victim].instance,
+        "store_endpoint": {"host": ip, "port": port},
+    }
+
+
+def launch_command(
+    args: argparse.Namespace,
+    slot: Slot,
+    ip: str,
+    port: int = INITIAL_STORE_PORT,
+    change: str | None = None,
+) -> list[str]:
+    afd = {
+        **slot.assignment,
+        "connector": "CAMAsyncAFDConnector",
+        "async_dp": True,
+        "host": ip,
+        "port": port,
+        "num_attention_ranks": len(args.devices) - 4,
+        "num_ffn_ranks": 4,
+        "compute_gate_on_attention": True,
+        "connector_extra_config": {
+            "dynamicQuant": 1,
+            "attn_ranks_per_dp": 1,
+            "ffn_mega_moe": args.mode == "pull",
+        },
+        "control_timeout_s": args.timeout,
+    }
+    if change:
+        afd["change_id"] = change
+    config = {
+        "enable_cpu_binding": False,
+        "enable_force_eplb": False,
+        "multistream_dsv4_dsa_overlap": False,
+        "afd": afd,
+    }
+    dp = len(slot.devices)
+    backend = (
+        "allgather_reducescatter"
+        if slot.name.startswith("A")
+        else "flashinfer_all2allv"
+    )
+    return shlex.split(f"""
+        vllm serve /model --host 127.0.0.1 --port {slot.port}
+        --data-parallel-rpc-port {slot.port + DP_PORT_OFFSET}
+        --served-model-name dsv4 --api-server-count 1 --enforce-eager
+        --distributed-executor-backend uni --no-async-scheduling
+        --tensor-parallel-size 1
+        --data-parallel-size {dp} --data-parallel-size-local {dp}
+        --enable-expert-parallel --all2all-backend {backend} --seed 1024
+        --max-model-len 4096 --max-num-batched-tokens 512 --max-num-seqs 4
+        --block-size 128 --gpu-memory-utilization 0.85 --quantization ascend
+        --attention_config.indexer_kv_dtype int8 --tokenizer-mode deepseek_v4
+        --trust-remote-code --no-enable-prefix-caching --enable-chunked-prefill
+        --no-disable-hybrid-kv-cache-manager --additional-config
+    """) + [json.dumps(config, separators=(",", ":"))]
+
+
+def build(args: argparse.Namespace) -> None:
+    base = args.base_image or next(
+        line
+        for line in (ROOT / "docs/installation.md").read_text().splitlines()
+        if line.startswith("quay.io/ascend/vllm-ascend@sha256:")
+    )
+    rev = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
+    ).strip()
+    if subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT):
+        rev += ".dirty"
+    cmd = [
+        "docker",
+        "build",
+        "-f",
+        "docker/Dockerfile.a3-recovery",
+        "--build-arg",
+        f"BASE_IMAGE={base}",
+        "--build-arg",
+        f"AFD_REV={rev}",
+        "-t",
+        args.image,
+        ".",
+    ]
+    print(shlex.join(cmd), flush=True)
+    if not args.dry_run:
+        subprocess.run(cmd, cwd=ROOT, check=True)
+        subprocess.run(
+            [
+                "docker",
+                "image",
+                "inspect",
+                "--format",
+                "{{.Id}} {{.Config.Labels}}",
+                args.image,
+            ],
+            check=True,
+        )
+
+
+def docker_run(args: argparse.Namespace) -> None:
+    out = (
+        args.out
+        or Path("afd-results") / datetime.now().strftime(f"%Y%m%d-%H%M%S-{args.mode}")
+    ).resolve()
+    model = args.model.resolve()
+    cmd = [
+        "docker",
+        "run",
+        "--rm",
+        "--init",
+        "--network",
+        args.network,
+        "--shm-size=16g",
+    ]
+    for device in [
+        *(f"davinci{i}" for i in args.devices),
+        "davinci_manager",
+        "devmm_svm",
+        "hisi_hdc",
+    ]:
+        cmd += ["--device", f"/dev/{device}"]
+    smi = shutil.which("npu-smi") or "/usr/local/bin/npu-smi"
+    for path in (
+        "/usr/local/dcmi",
+        "/usr/local/Ascend/driver",
+        "/etc/ascend_install.info",
+    ):
+        cmd += ["-v", f"{path}:{path}:ro"]
+    cmd += [
+        "-v",
+        f"{smi}:/usr/local/bin/npu-smi:ro",
+        "-v",
+        f"{model}:/model:ro",
+        "-v",
+        f"{out}:/results",
+        "--entrypoint",
+        "/bin/bash",
+        args.image,
+        "-c",
+        CANN_ENV + f'exec python -u {SCRIPT} inside "$@"',
+        "afd",
+        "--mode",
+        args.mode,
+        "--interface",
+        args.interface,
+        "--timeout",
+        str(args.timeout),
+        "--devices",
+        ",".join(map(str, args.devices)),
+        "--cases",
+        *args.cases,
+    ]
+    if args.skip_b2:
+        cmd.append("--skip-b2")
+    print(shlex.join(cmd), flush=True)
+    if args.dry_run:
+        preview(args)
+        return
+    if not (model / "config.json").is_file():
+        raise ValueError(f"Missing {model}/config.json")
+    out.mkdir(parents=True, exist_ok=False)
+    print(f"Results: {out}", flush=True)
+    (out / "docker.txt").write_text(shlex.join(cmd) + "\n")
+    with (out / "image.txt").open("w") as log:
+        subprocess.run(
+            [
+                "docker",
+                "image",
+                "inspect",
+                "--format",
+                "{{.Id}} {{.Config.Labels}}",
+                args.image,
+            ],
+            stdout=log,
+            check=True,
+        )
+    subprocess.run(cmd, check=True)
+
+
+def preview(args: argparse.Namespace) -> None:
+    ip = "192.0.2.1"
+    slots = layout(args.devices)
+    for slot in slots.values():
+        print(
+            slot.name,
+            f"ASCEND_RT_VISIBLE_DEVICES={slot.visible}",
+            shlex.join(launch_command(args, slot, ip)),
+        )
+    previous = None
+    for i, case in enumerate(args.cases, 1):
+        if case == "cold":
+            return
+        victim = case.split("-")[-1]
+        port = INITIAL_STORE_PORT + i
+        target = topology(slots, victim, previous, ip, port)
+        previous = target["change_id"]
+        print(f"{case}: stop {victim}")
+        for name, slot in slots.items():
+            if name != victim:
+                print(
+                    name,
+                    "POST /afd/topology",
+                    json.dumps({**target, "afd": slot.assignment}),
+                )
+        print(
+            "restart",
+            victim,
+            shlex.join(launch_command(args, slots[victim], ip, port, previous)),
+        )
+
+
+def save(path: Path, value: Any) -> None:
+    path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n")
+
+
+def config_environment(interface: str, devices: tuple[int, ...]) -> str:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        # Linux SIOCGIFADDR. All services live in this one network namespace.
+        addr = fcntl.ioctl(sock, 0x8915, struct.pack("256s", interface.encode()))
+        ip = socket.inet_ntoa(addr[20:24])
+    vendor = ROOT / "afd_plugin/_cann_ops_custom/vendors/afd-plugin"
+    lib = vendor / "op_api/lib"
+    os.environ.update(
+        HCCL_IF_IP=ip,
+        HCCL_SOCKET_IFNAME=interface,
+        GLOO_SOCKET_IFNAME=interface,
+        TP_SOCKET_IFNAME=interface,
+        VLLM_HOST_IP=ip,
+        VLLM_USE_V2_MODEL_RUNNER="1",
+        TASK_QUEUE_ENABLE="0",
+        VLLM_PLUGINS="ascend,afd,afd_recovery",
+        VLLM_ASCEND_ENABLE_FLASHCOMM1="0",
+        BATCH_SIZE_FACTOR="0.00390625",
+        HCCL_BUFFSIZE="256",
+        LCCL_BUFFER_SIZE="408",
+        OMP_NUM_THREADS="4",
+        AFD_CUST_OPAPI_LIB_PATH=str(lib / "libcust_opapi.so"),
+        ASCEND_RT_VISIBLE_DEVICES=",".join(map(str, devices)),
+    )
+    for key, path in (("ASCEND_CUSTOM_OPP_PATH", vendor), ("LD_LIBRARY_PATH", lib)):
+        os.environ[key] = os.pathsep.join(filter(None, [str(path), os.getenv(key)]))
+    return ip
+
+
+def run_check(label: str, command: list[str], timeout: int, **env: str) -> None:
+    print(f"{label} -> {label}.log")
+    with (RESULTS / f"{label}.log").open("w") as log:
+        subprocess.run(
+            command,
+            env={**os.environ, **env},
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            timeout=timeout,
+            check=True,
+        )
+
+
+def check_push(devices: tuple[int, ...]) -> None:
+    report = RESULTS / "cancel.json"
+    run_check(
+        "cancel",
+        shlex.split(f"""
+        torchrun --standalone --nproc_per_node=2 tests/npu/afd_async_precision.py
+        --attn-ranks 1 --moe-ranks 1 --tp-size 1 --dtype bf16 --dynamic-quant 1
+        --cancel-receives --output {report}
+    """),
+        300,
+        ASCEND_RT_VISIBLE_DEVICES=",".join(map(str, devices[:2])),
+    )
+    data = json.loads(report.read_text())
+    cancelled = sorted(rank["cancelled"] for rank in data.get("cancellation", []))
+    if (
+        data["status"] != "passed"
+        or not data["cleanup_complete"]
+        or cancelled != ["combine_recv", "dispatch_recv"]
+    ):
+        raise RuntimeError(f"Push cancellation failed. See {report}")
+
+
+def request(
+    slot: Slot, path: str, payload: dict | None = None, timeout: float = 5
+) -> tuple[int, dict]:
+    conn = http.client.HTTPConnection("127.0.0.1", slot.port, timeout=timeout)
+    try:
+        if payload is None:
+            conn.request("GET", path)
+        else:
+            conn.request(
+                "POST", path, json.dumps(payload), {"Content-Type": "application/json"}
+            )
+        response = conn.getresponse()
+        body = response.read()
+        return response.status, json.loads(body) if body and path != "/health" else {}
+    finally:
+        conn.close()
+
+
+def stream(slot: Slot, first: Event, path: Path) -> str:
+    payload = dict(REQUEST, stream=True, ignore_eos=True, max_tokens=2048)
+    conn = http.client.HTTPConnection("127.0.0.1", slot.port, timeout=120)
+    reason = ""
+    try:
+        conn.request(
+            "POST",
+            "/v1/completions",
+            json.dumps(payload),
+            {"Content-Type": "application/json"},
+        )
+        response = conn.getresponse()
+        if response.status != 200:
+            raise RuntimeError(f"{slot.name} stream HTTP {response.status}")
+        with path.open("wb") as log:
+            for line in response:
+                log.write(line)
+                if not line.startswith(b"data: "):
+                    continue
+                if line.strip() == b"data: [DONE]":
+                    return reason
+                chunk = json.loads(line[6:])
+                if "error" in chunk:
+                    raise RuntimeError(chunk["error"])
+                for choice in chunk["choices"]:
+                    if choice.get("token_ids") or choice.get("text"):
+                        first.set()
+                    reason = choice.get("finish_reason") or reason
+    except (ConnectionError, http.client.IncompleteRead):
+        if not first.is_set():
+            raise
+    finally:
+        conn.close()
+    return "disconnected"
+
+
+def group_members(leader: int) -> dict[int, tuple[int, str]]:
+    # Linux /proc/<pid>/stat fields 5, 6 and 22 are pgid, sid and starttime.
+    members = {}
+    for directory in Path("/proc").glob("[0-9]*"):
+        try:
+            stat = (directory / "stat").read_text().rsplit(")", 1)[1].split()
+            if stat[0] == "Z" or int(stat[3]) != leader:
+                continue
+            if int(stat[2]) != leader:
+                raise RuntimeError(f"{directory} left process group {leader}")
+            title = (
+                (directory / "cmdline")
+                .read_bytes()
+                .split(b"\0", 1)[0]
+                .decode(errors="replace")
+            )
+            members[int(directory.name)] = (int(stat[19]), title)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    return members
+
+
+def identity(process: subprocess.Popen, slot: Slot) -> dict:
+    pid = process.pid
+    if (
+        process.poll() is not None
+        or pid <= 1
+        or os.getpgid(pid) != pid
+        or os.getsid(pid) != pid
+    ):
+        raise RuntimeError(f"{slot.name} lost its private process group {pid}")
+    members = group_members(pid)
+    engines = {
+        p: start for p, (start, title) in members.items() if "::EngineCore" in title
+    }
+    if len(engines) != len(slot.devices):
+        raise RuntimeError(
+            f"{slot.name} cannot identify uni EngineCore Workers: {members}"
+        )
+    return {"leader": [pid, members[pid][0]], "workers": engines}
+
+
+def launch(
+    args: argparse.Namespace,
+    slot: Slot,
+    ip: str,
+    path: Path,
+    port: int = INITIAL_STORE_PORT,
+    change: str | None = None,
+) -> subprocess.Popen:
+    command = launch_command(args, slot, ip, port, change)
+    save(
+        path / f"{slot.name}.launch.json",
+        {
+            "devices": slot.visible,
+            "command": command,
+            "config": json.loads(command[-1]),
+        },
+    )
+    with (path / f"{slot.name}.log").open("w") as log:
+        proc = subprocess.Popen(
+            command,
+            env={**os.environ, "ASCEND_RT_VISIBLE_DEVICES": slot.visible},
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+    print(
+        f"{slot.name} pid={proc.pid} devices={slot.visible} -> {path}/{slot.name}.log"
+    )
+    return proc
+
+
+def await_ready(
+    slots: dict[str, Slot],
+    processes: dict[str, subprocess.Popen],
+    path: Path,
+    deadline: float,
+    change: str | None = None,
+    victim: str | None = None,
+) -> dict:
+    query = f"/afd/changes/{change or uuid4()}"
+    pending = set(slots)
+    statuses: dict[str, dict] = {}
+    while pending:
+        for name, proc in processes.items():
+            if proc.poll() is not None:
+                raise RuntimeError(
+                    f"{name} exited with {proc.returncode}. See its last launch log"
+                )
+        for name in sorted(pending):
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Waiting for {sorted(pending)}. Last responses: {statuses}"
+                )
+            slot = slots[name]
+            try:
+                if not change and request(slot, "/health")[0] != 200:
+                    continue
+                code, data = request(slot, query)
+            except (OSError, http.client.HTTPException):
+                continue  # A cold or replacement API may not be listening yet.
+            if statuses.get(name) != data:
+                statuses[name] = data
+                save(path / "status.json", statuses)
+                print(f"{name} HTTP {code} {data}")
+            if not change:
+                if code != 404 or data.get("detail") != "Unknown AFD change":
+                    raise RuntimeError(f"{name} recovery endpoint unavailable")
+            else:
+                if (
+                    code != 200
+                    or data.get("change_id") != change
+                    or data["status"] == "failed"
+                ):
+                    raise RuntimeError(f"{name} failed recovery: HTTP {code} {data}")
+                if data["status"] == "pending":
+                    continue
+                phase = "startup" if name == victim else "rebuild"
+                if data["status"] != "ready" or data["phase"] != phase:
+                    raise RuntimeError(f"Unexpected {name} change: {data}")
+            pending.remove(name)
+        if pending:
+            time.sleep(1)
+    for name, slot in slots.items():
+        if request(slot, "/health", timeout=15)[0] != 200:
+            raise RuntimeError(f"{name} failed /health")
+    result = {name: identity(processes[name], slot) for name, slot in slots.items()}
+    save(path / "processes.json", result)
+    return result
+
+
+def answers(slots: dict[str, Slot], path: Path, label: str) -> dict:
+    outputs = {}
+    for name in ("A0", "A1"):
+        code, data = request(slots[name], "/v1/completions", REQUEST, timeout=180)
+        save(path / f"{name}.{label}.json", data)
+        if code != 200:
+            raise RuntimeError(f"{name} HTTP {code}: {data}")
+        choice = data["choices"][0]
+        if (
+            not choice.get("token_ids")
+            or not choice["text"].strip()
+            or choice["finish_reason"] not in ("stop", "length")
+        ):
+            raise RuntimeError(f"{name} incomplete response: {choice}")
+        outputs[name] = (choice["text"], choice["token_ids"], choice["finish_reason"])
+        print(name, label, repr(choice["text"]))
+    return outputs
+
+
+def notify(slot: Slot, target: dict, path: Path) -> None:
+    payload = {**target, "afd": slot.assignment}
+    save(path / f"{slot.name}.topology.json", payload)
+    code, data = request(slot, "/afd/topology", payload)
+    save(path / f"{slot.name}.accepted.json", {"http": code, "body": data})
+    if (
+        code != 202
+        or data.get("change_id") != target["change_id"]
+        or data["status"] != "pending"
+    ):
+        raise RuntimeError(f"{slot.name} rejected topology: HTTP {code} {data}")
+    if slot.name.startswith("A"):
+        code, data = request(slot, "/v1/completions", REQUEST)
+        save(path / f"{slot.name}.paused.json", {"http": code, "body": data})
+        if code != 503 or data.get("detail") != "AFD service paused":
+            raise RuntimeError(
+                f"{slot.name} failed admission check: HTTP {code} {data}"
+            )
+
+
+def recover(
+    args: argparse.Namespace,
+    case: str,
+    slots: dict[str, Slot],
+    processes: dict[str, subprocess.Popen],
+    before: dict,
+    target: dict,
+    path: Path,
+) -> dict:
+    victim = case.split("-")[-1]
+    lost = processes[victim]
+    survivors = [slot for name, slot in slots.items() if name != victim]
+    save(path / "target.json", target)
+    current = {name: identity(processes[name], slot) for name, slot in slots.items()}
+    save(path / "before.json", current)
+    if current != before:
+        raise RuntimeError("Service identity changed before injection")
+    with ThreadPoolExecutor(max_workers=len(slots) + 1) as pool:
+        streams = {}
+        if case.startswith("stream-"):
+            for name in ("A0", "A1"):
+                event = Event()
+                streams[name] = (
+                    event,
+                    pool.submit(stream, slots[name], event, path / f"{name}.sse"),
+                )
+            for event, _ in streams.values():
+                if not event.wait(120):
+                    raise RuntimeError("No token before fault injection")
+        # Only a private session created by this invocation can be signalled.
+        if identity(lost, slots[victim]) != before[victim]:
+            raise RuntimeError("Target changed before injection")
+        if any(future.done() for _, future in streams.values()):
+            raise RuntimeError("Generation ended before fault injection")
+        print(f"SIGKILL {victim} pgid={lost.pid}, change_id={target['change_id']}")
+        os.killpg(lost.pid, signal.SIGKILL)
+        deadline = time.monotonic() + args.timeout
+        pending = [pool.submit(notify, slot, target, path) for slot in survivors]
+        for task in pending:
+            task.result()
+        lost.wait(timeout=30)
+        while group_members(lost.pid):
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Old {victim} group still present")
+            time.sleep(0.5)
+        store = target["store_endpoint"]
+        processes[victim] = launch(
+            args, slots[victim], store["host"], path, store["port"], target["change_id"]
+        )
+        for name, (_, future) in streams.items():
+            reason = future.result(timeout=120)
+            print(name, "old stream", reason)
+            expected = "disconnected" if name == victim else "abort"
+            if reason != expected:
+                raise RuntimeError(f"{name} expected {expected}, got {reason}")
+    after = await_ready(slots, processes, path, deadline, target["change_id"], victim)
+    for slot in survivors:
+        if before[slot.name] != after[slot.name]:
+            raise RuntimeError(f"Survivor restarted: {slot.name}")
+    if before[victim]["leader"] == after[victim]["leader"]:
+        raise RuntimeError(f"Missing replacement for {victim}")
+    return after
+
+
+def inside(args: argparse.Namespace) -> None:
+    if not RESULTS.is_dir() or not Path("/model/config.json").is_file():
+        raise RuntimeError("Use the run subcommand on the A3 Docker host")
+    ip = config_environment(args.interface, args.devices)
+    slots = layout(args.devices)
+    processes: dict[str, subprocess.Popen] = {}
+    passed: list[str] = []
+    report: dict[str, Any] = {
+        "mode": args.mode,
+        "ip": ip,
+        "cases": args.cases,
+        "devices": args.devices,
+        "passed": passed,
+        "status": "running",
+    }
+    summary = RESULTS / "summary.json"
+    save(summary, report)
+    try:
+        run_check("devices", ["npu-smi", "info"], 30)
+        run_check("preflight", [sys.executable, "-c", PREFLIGHT], 90)
+        if args.mode == "push" and not args.skip_b2:
+            check_push(args.devices)
+            passed.append("B2")
+        cold = RESULTS / "00-cold"
+        cold.mkdir()
+        for slot in slots.values():
+            processes[slot.name] = launch(args, slot, ip, cold)
+        before = await_ready(slots, processes, cold, time.monotonic() + args.timeout)
+        baseline = answers(slots, cold, "first")
+        if answers(slots, cold, "repeat") != baseline:
+            raise RuntimeError("Unstable cold baseline, stopped before fault injection")
+        passed.append("B1")
+        save(summary, report)
+        previous = None
+        for i, case in enumerate(args.cases, 1):
+            if case == "cold":
+                break
+            path = RESULTS / f"{i:02d}-{case}"
+            path.mkdir()
+            target = topology(
+                slots, case.split("-")[-1], previous, ip, INITIAL_STORE_PORT + i
+            )
+            before = recover(args, case, slots, processes, before, target, path)
+            if answers(slots, path, "after") != baseline:
+                raise RuntimeError(f"Output differs from cold baseline after {case}")
+            previous = target["change_id"]
+            passed.append(case)
+            save(summary, report)
+        report["status"] = "passed"
+    except BaseException as exc:
+        report.update(status="failed", error=str(exc))
+        raise
+    finally:
+        save(summary, report)
+        print(json.dumps(report, ensure_ascii=False))
+        # Docker --init tears down this dedicated container after evidence is saved.
+        for process in processes.values():
+            if process.poll() is None:
+                process.terminate()
+
+
+def device_list(value: str) -> tuple[int, ...]:
+    devices = tuple(int(d) for d in value.split(","))
+    if (
+        len(devices) not in (6, 8)
+        or len(set(devices)) != len(devices)
+        or min(devices) < 0
+    ):
+        raise argparse.ArgumentTypeError(
+            "Provide six or eight distinct nonnegative DIE IDs"
+        )
+    return devices
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    image = commands.add_parser(
+        "build", help="Build or incrementally update the A3 image"
+    )
+    image.add_argument(
+        "--base-image", help="Defaults to the digest in docs/installation.md"
+    )
+    host = commands.add_parser(
+        "run", help="Start one fresh container and run the selected cases"
+    )
+    host.add_argument(
+        "--model", type=Path, required=True, help="Trusted local W4A8 model directory"
+    )
+    host.add_argument("--network", choices=("bridge", "host"), default="bridge")
+    host.add_argument("--out", type=Path, help="New directory for this run")
+    for sub in (host, image):
+        sub.add_argument(
+            "--dry-run",
+            action="store_true",
+            help="Print commands without running Docker",
+        )
+        sub.add_argument("--image", default="afd-a3:recovery")
+    for sub in (
+        host,
+        commands.add_parser("inside", help="Internal container entry point"),
+    ):
+        sub.add_argument("--mode", choices=("push", "pull"), default="push")
+        sub.add_argument("--devices", type=device_list, default="0,1,2,3,4,5")
+        sub.add_argument(
+            "--interface", default="eth0", help="IPv4 interface inside the container"
+        )
+        sub.add_argument(
+            "--timeout",
+            type=int,
+            default=1200,
+            help="Seconds for startup and each recovery",
+        )
+        sub.add_argument(
+            "--skip-b2",
+            action="store_true",
+            help="Skip the standalone Push cancellation test",
+        )
+        sub.add_argument(
+            "--cases",
+            nargs="+",
+            choices=("cold", *CASES),
+            default=["F1", "A1"],
+            help="Stop one service per case. Use cold alone for startup only.",
+        )
+    args = parser.parse_args()
+    if args.action == "build":
+        build(args)
+    elif args.timeout <= 0 or ("cold" in args.cases and len(args.cases) > 1):
+        parser.error("Use a positive timeout and specify cold only on its own")
+    elif args.action == "run":
+        docker_run(args)
+    else:
+        inside(args)
+
+
+if __name__ == "__main__":
+    main()

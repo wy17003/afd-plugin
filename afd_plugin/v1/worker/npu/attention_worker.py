@@ -13,6 +13,7 @@ from collections.abc import Callable
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 from vllm.v1.worker.workspace import init_workspace_manager
 from vllm_ascend.utils import register_ascend_fla_customop
@@ -44,7 +45,7 @@ from afd_plugin.validation import (
 
 if TYPE_CHECKING:
     import torch
-    from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+    from vllm.v1.core.sched.output import GrammarOutput
     from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput
 
 
@@ -144,6 +145,12 @@ class AFDNPUAttentionWorker(NPUWorker):
         command.remaining()
         runner = self.model_runner
         runner.execute_model_state = None
+        # A fenced execute_model can consume the scheduler's cleanup-only
+        # batch without reaching MRV2. All resident requests belong to the
+        # retired generation. Return their slots before admitting new work.
+        cleanup = SchedulerOutput.make_empty()
+        cleanup.finished_req_ids.update(runner.req_states.req_id_to_index)
+        runner.finish_requests(cleanup)
         self._afd_req_ids = []
         if runner.speculator is not None or runner.sync_spec_pp_cpu_counts:
             import torch

@@ -105,6 +105,11 @@ def load_ffn_owners(monkeypatch, modules):
             module.__dict__["NPUWorker"] = _HostWorker
         monkeypatch.setitem(sys.modules, name, module)
     outputs = ModuleType("vllm.v1.outputs")
+    scheduler = ModuleType("vllm.v1.core.sched.output")
+    scheduler.__dict__["SchedulerOutput"] = SimpleNamespace(
+        make_empty=lambda: SimpleNamespace(finished_req_ids=set())
+    )
+    monkeypatch.setitem(sys.modules, scheduler.__name__, scheduler)
     outputs.__dict__.update(
         AsyncModelRunnerOutput=HostAsyncOutput,
         ModelRunnerOutput=SimpleNamespace,

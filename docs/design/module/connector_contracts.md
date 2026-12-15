@@ -77,7 +77,7 @@ native vLLM DBO retains scheduling and microbatch ownership.
 | Ascend CAMP2P | [`npu/camp2p/connector.py`](../../../afd_plugin/connectors/npu/camp2p/connector.py) | [`test_camp2p_connector.py`](../../../tests/unit/connectors/test_camp2p_connector.py), [`test_camp2p_token_ids.py`](../../../tests/unit/connectors/test_camp2p_token_ids.py), [`test_external_routing.py`](../../../tests/unit/connectors/test_external_routing.py), [DeepSeek-V2-Lite E2E](../../../tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py) |
 | Ascend CAM async | [`npu/async_cam.py`](../../../afd_plugin/connectors/npu/async_cam.py), [`Push/Pull sessions`](../../../afd_plugin/connectors/npu/async_cam_runtime/async_cam_session.py) | [Connector unit tests](../../../tests/unit/connectors/test_async_cam_connector.py), [CAM host contracts](../../../tests/unit/connectors/npu/test_async_cam.py), [fused routing device test](../../../tests/npu/test_async_cam_connector.py), [`test_async_cam_npu.py`](../../../tests/e2e/models/deepseek_v4_flash/test_async_cam_npu.py) |
 | Ascend Mega (A5) | [`npu/async_mega/`](../../../afd_plugin/connectors/npu/async_mega/) | [`test_connector.py`](../../../tests/unit/connectors/npu/async_mega/test_connector.py), [`test_dispatch.py`](../../../tests/unit/connectors/npu/async_mega/test_dispatch.py), [`test_mega_remote.py`](../../../tests/unit/connectors/npu/async_mega/test_mega_remote.py), [`test_mega_topology.py`](../../../tests/unit/connectors/npu/test_mega_topology.py) |
-| [Push session recovery](#push-session-recovery) | [Window inspection](../../../afd_plugin/connectors/npu/async_cam_runtime/async_cam_window.py), [phase synchronization](../../../afd_plugin/connectors/npu/async_cam_runtime/async_cam_startup.py) | [Window tests](../../../tests/unit/connectors/npu/async_cam_runtime/test_async_cam_window.py), [startup tests](../../../tests/unit/connectors/npu/test_async_cam_startup.py), [connector tests](../../../tests/unit/connectors/npu/test_async_cam.py) |
+| [CAM session recovery](#cam-session-recovery) | [Window inspection](../../../afd_plugin/connectors/npu/async_cam_runtime/async_cam_window.py), [phase synchronization](../../../afd_plugin/connectors/npu/async_cam_runtime/async_cam_startup.py) | [Window tests](../../../tests/unit/connectors/npu/async_cam_runtime/test_async_cam_window.py), [startup tests](../../../tests/unit/connectors/npu/test_async_cam_startup.py), [connector tests](../../../tests/unit/connectors/npu/test_async_cam.py) |
 | Process-group construction | [`afd_process_group.py`](../../../afd_plugin/distributed/afd_process_group.py) | Connector initialization tests plus platform E2E paths |
 
 ## Factory and construction
@@ -391,11 +391,17 @@ eager fallback shapes; it does not yet share the hidden-state retention policy.
 See [`test_p2p_connector.py`](../../../tests/unit/connectors/test_p2p_connector.py)
 for capture-address reuse and eager-cache regression coverage.
 
-## Push session recovery
+## CAM session recovery
 
 An explicit [recovery configuration](../../configuration.md#fixed-slot-recovery)
-selects the TP1 eager Push path. Ordinary Push, FULL and Pull use their
-existing startup and transfer protocols. Recovery sessions select the
+selects TP1 eager execution for AsyncPush or MegaPull. The opt-in applies to
+all ranks in the same world. Independently numbered Attention services also
+run a startup transfer on a cold start. A replacement defers its probe until
+the receiver is running on every FFN rank.
+
+### AsyncPush cancellation
+
+Push recovery sessions select the
 [native cancellation protocol](../npu/cam_async_routed_ops.md#push-receive-cancellation)
 explicitly, so an ordinary one-element placeholder is never polled.
 
@@ -408,6 +414,19 @@ FFN waits for receive completion in that scope and rejects cancelled results
 before reading any metadata. Attention still records a refused dispatch in
 its stage FIFO and consumes the matching combine with a zero result of the
 expected shape. The worker discards this output.
+
+### MegaPull cancellation
+
+The same dedicated copy writes one to the existing 64-bit STOP word at
+index 104 of the Pull state. Idle FFN selection already reads STOP. On
+Attention, lane zero checks STOP while waiting for combine flags. It
+publishes status `-10` before the shared barrier. Only the fenced local
+session treats this status as cancellation. The worker also stops further
+Mega launches and aborts busy streams. A surviving FFN does not consult
+the old Store during normal recovery-enabled polling. The quiet/drain
+handshake still applies to ordinary shutdown.
+
+### Rebuild and verification
 
 Survivors use the original deadline for a fresh Store, startup negotiation,
 process group and verification. The group name includes the change UUID.
@@ -424,10 +443,10 @@ Store and enters `phase("probe", deadline)`. Once all receivers are ready,
 each Attention rank dispatches to every FFN rank and waits for the device
 event after combine receive. It then joins the same phase. All ranks wait
 for every `ready` marker under the new session nonce before serving traffic.
-A transfer error or an expired recovery deadline fails the probe.
-
-The probe checks HCCL round-trip completion. It does not validate model
-outputs, safe HCCL teardown or device reuse after a remote fault.
+Transfer errors, non-finite outputs and expired deadlines fail the probe.
+The finite check runs only during recovery-enabled startup and verification.
+The [A3 procedure](../../../tests/npu/AFD_RECOVERY_A3.md) separately compares
+model outputs. Safe HCCL teardown and device reuse need hardware evidence.
 
 ## Failure behavior
 

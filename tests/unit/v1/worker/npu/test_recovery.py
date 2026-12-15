@@ -131,7 +131,15 @@ def workers(monkeypatch):
             worker = attention.AFDNPUAttentionWorker.__new__(
                 attention.AFDNPUAttentionWorker
             )
+            slots: dict[str, int] = {}
+
+            def finish_requests(output):
+                for request_id in output.finished_req_ids:
+                    slots.pop(request_id, None)
+
             model = SimpleNamespace(
+                req_states=SimpleNamespace(req_id_to_index=slots),
+                finish_requests=finish_requests,
                 main_stream=stream(11),
                 output_copy_stream=stream(12),
                 speculator=None,
@@ -270,6 +278,7 @@ def test_attention_cancels_between_forward_and_sampling_and_rejects_late_output(
         worker.execute_model(SimpleNamespace(num_scheduled_tokens={"old": 1})) is None
     )
     runner.execute_model_state = object()
+    runner.req_states.req_id_to_index.update(old=0, previous=1)
     prepare(worker, command)
     assert worker.sample_tokens(None).req_ids == ["old"]
     assert worker.execute_model(
@@ -278,6 +287,7 @@ def test_attention_cancels_between_forward_and_sampling_and_rejects_late_output(
     assert worker.sample_tokens(None).req_ids == ["queued"]
     assert rebuild(worker, command) == RANK
     assert runner.execute_model_state is None
+    assert not runner.req_states.req_id_to_index
     assert worker.sample_tokens(None).result == "fresh"
 
 
@@ -308,6 +318,21 @@ def test_receiver_exits_without_close_then_restarts_once_on_new_session(
         assert "close" not in connector.events
     finally:
         worker.stop_ffn_server_loop()
+
+
+def test_rearmed_mega_executor_uses_new_group_and_state(workers):
+    model = workers.make(receiver=True).model_runner
+    connector = model.connector
+    connector.session = Session(connector.events)
+    connector.comm_args, connector.group_name = object(), "rebuilt"
+    bound = []
+    model._mega_executor = SimpleNamespace(
+        bind_communication=lambda *arguments: bound.append(arguments)
+    )
+    model.rebind_afd_session()
+    assert model.session is connector.session
+    assert bound == [(connector.comm_args, "rebuilt")]
+    assert not model.receiver_exited
 
 
 @pytest.mark.parametrize("failure", ["drain", "sync", "retirement", "verify"])

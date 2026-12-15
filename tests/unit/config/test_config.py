@@ -111,17 +111,16 @@ def test_reject_invalid_recovery_config(fields):
         afd_config_from_mapping(fields)
 
 
-def test_recovery_metadata_does_not_change_model_graph():
+@pytest.mark.parametrize("mega", [False, True])
+def test_recovery_metadata_does_not_change_model_graph(mega):
     raw = dict(connector="CAMAsyncAFDConnector", async_dp=True, dp_rank_offset=0)
+    raw["connector_extra_config"] = {"ffn_mega_moe": mega, "dynamicQuant": 1}
     original = afd_config_from_mapping(raw)
     assert original.change_id is None and original.control_timeout_s == 30
     raw.update(change_id="4ff3de0f-c22f-495e-9470-432cf18bf696", control_timeout_s="42")
     replacement = afd_config_from_mapping(raw)
     assert replacement.control_timeout_s == 42
     assert replacement.compute_hash() == original.compute_hash()
-    raw["connector_extra_config"] = {"ffn_mega_moe": True}
-    with pytest.raises(ValueError, match="Push"):
-        afd_config_from_mapping(raw)
 
 
 def test_compute_gate_on_attention_is_common_config():

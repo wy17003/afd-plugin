@@ -101,7 +101,7 @@ class AFDNPUFFNWorker(NPUWorker):
         if self._ffn_thread is not None or not isinstance(
             self.model_runner, AsyncNPUFFNModelRunner
         ):
-            raise RuntimeError("bind AFD recovery before starting the Push loop")
+            raise RuntimeError("bind AFD recovery before starting the CAM loop")
         state = recovery.bind_afd_recovery(self, rank)
         self.model_runner.afd_recovery = self.afd_recovery = state
 
@@ -283,9 +283,11 @@ class AFDNPUFFNWorker(NPUWorker):
                 # Capture on the receiver thread, not the control thread.
                 stream = torch.npu.current_stream(self.device)
                 try:
-                    while not event.is_set():
+                    while True:
                         with state.operation(stream):
-                            if not self.model_runner.execute_connector_driven_step():
+                            if not self.model_runner.execute_connector_driven_step(
+                                event.is_set()
+                            ):
                                 break
                             state.check_running()
                             torch.npu.synchronize()

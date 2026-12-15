@@ -14,7 +14,7 @@ import pytest
 
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_window import HCCLWindow
 from tests.unit.fakes.async_cam import (
-    PushTestWorld,
+    RecoveryTestWorld,
     _FakeTensor,
     _topk_payload,
     recording_cam_connector,
@@ -325,7 +325,7 @@ def test_window_allocation_failure_reaches_peer_before_ready(cam, monkeypatch, m
 
 @pytest.fixture
 def push_world(monkeypatch, cam):
-    return PushTestWorld(monkeypatch, cam.connector_module)
+    return RecoveryTestWorld(monkeypatch, cam.connector_module)
 
 
 def test_recovery_receivers_use_push_id_with_cancel_word(push_world):
@@ -446,6 +446,68 @@ def test_survivors_retire_once_and_verify_with_a_replacement(push_world, replace
     assert (
         len(world.torch.destroyed) == len({id(pg) for pg in world.torch.destroyed}) == 7
     )
+
+
+@pytest.mark.parametrize("replacement", [0, 3])
+def test_replacement_rebinds_pull_windows_and_probes_all_ranks(
+    monkeypatch, cam, replacement
+):
+    world = RecoveryTestWorld(monkeypatch, cam.connector_module, mega=True)
+    _, surviving_a, surviving_f, _ = world.members
+    old = [
+        member.comm_args
+        for rank, member in enumerate(world.members)
+        if rank != replacement
+    ]
+    epoch = surviving_f.graph_startup.session_epoch
+    # A failed Store owner must not stop F before local cancellation.
+    surviving_a.graph_startup.fail(RuntimeError("old world gone"))
+    assert surviving_f.ffn_session().keep_serving(False)
+    change_id = str(uuid4())
+    assert all(world.rebuild(change_id, replacement))
+    assert [state.words for state in old] == [{32: -1, 104: 1}] * 3
+    assert len(world.torch.destroyed) == 3
+    assert all(member.comm_args.words == {32: -1} for member in world.members)
+    next_epoch = surviving_a.graph_startup.session_epoch
+    assert next_epoch != epoch
+    ops = world.torch.ops.afd_ascend
+    assert {args[4]: args[3] for name, args in ops.calls if name == "pull_init"} == {
+        member.group_name: next_epoch for member in world.members
+    }
+    deadline = monotonic() + 5
+    assert all(world.run(lambda member: member.verify_session(change_id, deadline)))
+    assert {args[3] for name, args in ops.calls if name == "mega_combine_recv"} == {
+        member.comm_args for member in world.members[:2]
+    }
+
+
+def test_pull_stop_is_cancellation_only_for_fenced_session(monkeypatch, cam):
+    world = RecoveryTestWorld(monkeypatch, cam.connector_module, mega=True)
+    member = world.members[0]
+    session = member.ffn_session()
+    member.comm_args.words[24] = -10
+    with pytest.raises(RuntimeError, match="status -10"):
+        session.after_step()
+    session.stop_submitting()
+    session.issue_cancel_copy()
+    with pytest.raises(world.module.CAMReceiverStoppedError):
+        session.after_step()
+    member.comm_args.words[24] = -7
+    with pytest.raises(RuntimeError, match="status -7"):
+        session.after_step()
+
+
+def test_nonfinite_recovery_probe_fails_the_round(push_world, monkeypatch):
+    change_id = str(uuid4())
+    assert all(push_world.rebuild(change_id, 3))
+    invalid = SimpleNamespace(all=lambda: SimpleNamespace(item=lambda: False))
+    monkeypatch.setattr(push_world.torch, "isfinite", lambda output: invalid)
+
+    def verify(member):
+        with pytest.raises(RuntimeError, match="non-finite"):
+            member.verify_session(change_id, monotonic() + 5)
+
+    push_world.run(verify)
 
 
 @pytest.mark.parametrize("op", ["afd_async_dispatch_send", "afd_async_combine_recv"])

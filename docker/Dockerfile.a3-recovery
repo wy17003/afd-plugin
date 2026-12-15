@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+
+SHELL ["/bin/bash", "-c"]
+WORKDIR /opt/afd-plugin
+# Keep native compilation cached across changes to the Python runtime or tests.
+COPY LICENSE README.md MANIFEST.in pyproject.toml setup.py ./
+COPY csrc/npu/ ./csrc/npu/
+COPY afd_plugin/__init__.py ./afd_plugin/
+RUN set -e; \
+    for env in /usr/local/Ascend/{cann,ascend-toolkit}/set_env.sh; do \
+        if [[ -f $env ]]; then source "$env"; break; fi; \
+    done; \
+    python -m pip install --no-cache-dir "setuptools-scm>=8" "pybind11>=2.12" wheel; \
+    command -v cmake; \
+    SETUPTOOLS_SCM_PRETEND_VERSION_FOR_VLLM_AFD_PLUGIN=0.0.0 \
+    AFD_BUILD_ASCEND_OPS=1 SOC_VERSION=910c MAX_JOBS=8 \
+        python setup.py build_ext --inplace; \
+    test -f afd_plugin/_cann_ops_custom/vendors/afd-plugin/op_api/lib/libcust_opapi.so; \
+    test -f afd_plugin/_C_ascend*.so
+
+COPY afd_plugin/ ./afd_plugin/
+ARG AFD_REV
+LABEL org.opencontainers.image.revision=$AFD_REV
+RUN SETUPTOOLS_SCM_PRETEND_VERSION_FOR_VLLM_AFD_PLUGIN="0.0.0+g${AFD_REV}" \
+    AFD_BUILD_ASCEND_OPS=0 python -m pip install --no-build-isolation --no-deps -e . \
+    && python -c 'from importlib.metadata import distribution; assert {"afd","afd_recovery"} <= {ep.name for ep in distribution("vllm-afd-plugin").entry_points}'
+COPY tests/npu/afd_async_common.py tests/npu/afd_async_precision.py tests/npu/afd_recovery_a3.py ./tests/npu/

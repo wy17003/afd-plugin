@@ -422,17 +422,13 @@ def validate_recovery_runtime(config: VllmConfig) -> None:
 
 
 def validate_recovery_config(config: AFDConfig) -> None:
-    """Require an independently numbered Push service for control operations."""
+    """Require an independently numbered Async CAM service for control operations."""
     if (
         config.connector != AFD_ASYNC_CONNECTOR
         or not config.async_dp
         or config.role_rank_offset is None
-        or _coerce_bool(
-            config.connector_extra_config.get("ffn_mega_moe", False),
-            field_name="ffn_mega_moe",
-        )
     ):
-        raise ValueError("AFD recovery requires Async CAM Push with a rank offset")
+        raise ValueError("AFD recovery requires Async CAM with a rank offset")
 
 
 __all__ = [

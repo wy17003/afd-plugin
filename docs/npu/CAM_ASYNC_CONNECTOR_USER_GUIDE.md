@@ -312,7 +312,7 @@ For the experimental FlashComm1/SP cases, set
 `VLLM_ASCEND_ENABLE_FLASHCOMM1=1` only on Attention. Set it to `0` for plain TP
 Attention and on every FFN process.
 
-The [recovery probe](../design/module/connector_contracts.md#push-session-recovery)
+The [recovery probe](../design/module/connector_contracts.md#cam-session-recovery)
 checks that dispatch and combine complete across the rebuilt HCCL group.
 
 At initialization, the runtime verifies all four
@@ -322,10 +322,10 @@ actual vendor library path. Missing source operators fail startup.
 ## Current limitations
 
 - [Fixed-slot recovery](../configuration.md#fixed-slot-recovery) provides
-  experimental HTTP endpoints and an opt-in TP1 eager Push protocol.
-  Rebuild both native components before running the
-  [receive cancellation check](../../tests/npu/README.md#push-receive-cancellation).
-  Live CAM group recovery remains unsupported.
+  experimental HTTP endpoints for TP1 eager AsyncPush and MegaPull.
+  Rebuild both native components before following the
+  [single-container recovery procedure](../../tests/npu/AFD_RECOVERY_A3.md).
+  Live CAM group recovery has not been qualified on A3.
 - Attention is eager except for the DeepSeek-V4 native decode graph profile above.
   FFN FULL targets homogeneous W4A8 or W8A8 layers on A3/910C;
   see [supported configuration](../design/npu/async_ffn_runtime.md#selection-and-startup)

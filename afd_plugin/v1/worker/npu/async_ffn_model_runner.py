@@ -103,15 +103,20 @@ class AsyncNPUFFNModelRunner:
         self.model_memory_usage = parameter_bytes
 
     def rebind_afd_session(self) -> None:
-        """Re-arm the eager Push loop only after the old receiver has exited."""
-        if (
-            self.effective_mode != "eager"
-            or self._is_shutdown
-            or self._mega_executor is not None
-        ):
-            raise RuntimeError("AFD recovery requires a live eager Push runner")
+        """Re-arm the eager loop after the old receiver has exited."""
+        if self.effective_mode != "eager" or self._is_shutdown:
+            raise RuntimeError("AFD recovery requires a live eager runner")
         self.session = self.connector.ffn_session()
+        self._bind_communication()
         self._first_step = True
+        self._graph_receiver_exited = False
+
+    def _bind_communication(self) -> None:
+        if self._mega_executor is not None:
+            assert self.connector.comm_args is not None
+            self._mega_executor.bind_communication(
+                self.connector.comm_args, self.connector.group_name
+            )
 
     def mark_receiver_exited(self) -> None:
         """Allow release only after the owner joined a successful receive loop."""
@@ -221,11 +226,7 @@ class AsyncNPUFFNModelRunner:
         )
         try:
             self.connector.init_afd_connector()
-            if self._mega_executor is not None:
-                assert self.connector.comm_args is not None
-                self._mega_executor.bind_communication(
-                    self.connector.comm_args, self.connector.group_name
-                )
+            self._bind_communication()
             self.effective_mode = self.connector.graph_startup.mode
             if self.effective_mode == "full":
                 chunks = self.connector.graph_startup_chunks() * (
@@ -437,6 +438,8 @@ class AsyncNPUFFNModelRunner:
         self, *, retained_tensors: list[torch.Tensor] | None = None
     ) -> torch.Tensor:
         if self._mega_executor is not None:
+            if self.afd_recovery is not None:
+                self.afd_recovery.check_running()
             return self._mega_executor()
         assert self._layered_executor is not None
         payload = self.connector.recv_attn_output()

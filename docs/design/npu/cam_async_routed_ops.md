@@ -199,7 +199,7 @@ communication and proves no device correctness or graph support.
 
 Both Push modes use `comm_id=0`. Receive tiling enables cancellation only
 for a one-dimensional `float16[2]` input. Ordinary Push uses `float16[1]`
-and its contents are never read. [Recoverable Push sessions](../module/connector_contracts.md#push-session-recovery)
+and its contents are never read. [Recoverable Push sessions](../module/connector_contracts.md#cam-session-recovery)
 reserve the two elements for a single 4-byte aligned, zero-initialized word.
 The session copies integer one into that word on a separate stream. Raw
 callers must reserve this shape for cancellation. Rebuild the PyTorch
