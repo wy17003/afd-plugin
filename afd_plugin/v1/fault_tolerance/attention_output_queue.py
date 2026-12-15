@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from vllm.v1.engine import EngineCoreOutputs
 
 
-class OutputGate(Queue["tuple[int, EngineCoreOutputs] | bytes"]):
+class AFDAttentionOutputQueue(Queue["tuple[int, EngineCoreOutputs] | bytes"]):
     """EngineCore's unbounded output queue for a recoverable Attention engine.
 
     The input thread tracks ADDs before the scheduler can see them. The main

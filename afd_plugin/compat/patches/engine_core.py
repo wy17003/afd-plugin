@@ -535,12 +535,14 @@ def _install_afd_recovery(self) -> None:
     from vllm.v1.executor.multiproc_executor import MultiprocExecutor
     from vllm.v1.executor.uniproc_executor import UniProcExecutor
 
+    from afd_plugin.v1.fault_tolerance.attention_output_queue import (
+        AFDAttentionOutputQueue,
+    )
     from afd_plugin.v1.fault_tolerance.engine_core_sentinel import (
+        AFDAttentionInputQueue,
         AFDEngineCoreSentinel,
-        AttentionInputQueue,
     )
     from afd_plugin.v1.fault_tolerance.executor import ExecutorControl
-    from afd_plugin.v1.fault_tolerance.output_gate import OutputGate
 
     validate_recovery_config(afd)
     validate_recovery_runtime(config)
@@ -560,8 +562,8 @@ def _install_afd_recovery(self) -> None:
     else:
         raise ValueError("AFD recovery requires a local uni or mp executor")
     control = ExecutorControl.bind(executor, self.engine_index, pid)
-    gate = OutputGate() if afd.is_attention_server else None
-    sentinel = AFDEngineCoreSentinel(self, control, gate, afd.change_id)
+    output_queue = AFDAttentionOutputQueue() if afd.is_attention_server else None
+    sentinel = AFDEngineCoreSentinel(self, control, output_queue, afd.change_id)
     # The pinned input thread always dispatches FT_UTILITY_METHOD to
     # ft_sentinel. Native FT is disabled so vLLM will not override this slot.
     self.ft_sentinel = sentinel
@@ -572,9 +574,9 @@ def _install_afd_recovery(self) -> None:
     self.afd_rebuild = sentinel.rebuild
     self.afd_resume = sentinel.resume
     self.afd_verify_replacement = sentinel.verify_replacement
-    if gate is not None:
-        self.input_queue = AttentionInputQueue(gate)
-        self.output_queue = gate
+    if output_queue is not None:
+        self.input_queue = AFDAttentionInputQueue(output_queue)
+        self.output_queue = output_queue
 
 
 def _with_ffn_engine_init(native_init: Callable[..., None]) -> Callable[..., None]:

@@ -10,11 +10,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from afd_plugin.v1.fault_tolerance.output_gate import OutputGate
+from afd_plugin.v1.fault_tolerance.attention_output_queue import AFDAttentionOutputQueue
 
 
 @pytest.fixture
-def gate(monkeypatch):
+def output_queue(monkeypatch):
     # Stand in only for the wire records. STOP is zero in vLLM.
     engine = SimpleNamespace(
         EngineCoreOutputs=SimpleNamespace,
@@ -22,7 +22,7 @@ def gate(monkeypatch):
         FinishReason=SimpleNamespace(ABORT="abort"),
     )
     monkeypatch.setitem(sys.modules, "vllm.v1.engine", engine)
-    return OutputGate()
+    return AFDAttentionOutputQueue()
 
 
 def batch(request_id, *, finish=None):
@@ -32,23 +32,25 @@ def batch(request_id, *, finish=None):
     return SimpleNamespace(outputs=[item], finished_requests=None)
 
 
-def test_cutover_preserves_queued_output_and_aborts_only_unfinished_requests(gate):
+def test_cutover_preserves_queued_output_and_aborts_only_unfinished_requests(
+    output_queue,
+):
     for rid in ("done", "stream", "waiting", "client-aborted", "dp-finished"):
-        assert gate.track(rid, 0)
-    gate.discard(["client-aborted"])
+        assert output_queue.track(rid, 0)
+    output_queue.discard(["client-aborted"])
     final = batch("done", finish=0)
     partial = batch("stream")
     partial.finished_requests = {"dp-finished"}
-    gate.put_nowait((0, final))
-    gate.put_nowait((0, partial))
+    output_queue.put_nowait((0, final))
+    output_queue.put_nowait((0, partial))
 
-    gate.close()
-    gate.put_nowait((0, batch("stream", finish=0)))
-    gate.close()
+    output_queue.close()
+    output_queue.put_nowait((0, batch("stream", finish=0)))
+    output_queue.close()
 
-    assert gate.get_nowait() == (0, final)
-    assert gate.get_nowait() == (0, partial)
-    client, marker = gate.get_nowait()
+    assert output_queue.get_nowait() == (0, final)
+    assert output_queue.get_nowait() == (0, partial)
+    client, marker = output_queue.get_nowait()
     assert client == 0
     assert marker.finished_requests == {"stream", "waiting"}
     assert {output.request_id for output in marker.outputs} == marker.finished_requests
@@ -57,47 +59,47 @@ def test_cutover_preserves_queued_output_and_aborts_only_unfinished_requests(gat
         assert output.finish_reason == "abort"
         assert output.new_token_ids == []
     with pytest.raises(Empty):
-        gate.get_nowait()
+        output_queue.get_nowait()
 
 
-def test_paused_engine_rejects_late_add_but_delivers_control_messages(gate):
-    gate.close()
-    assert not gate.track("late", 1)
-    client, marker = gate.get_nowait()
+def test_paused_engine_rejects_late_add_but_delivers_control_messages(output_queue):
+    output_queue.close()
+    assert not output_queue.track("late", 1)
+    client, marker = output_queue.get_nowait()
     assert client == 1 and marker.finished_requests == {"late"}
     control = SimpleNamespace(
         outputs=[], finished_requests=None, utility_output="ready"
     )
-    gate.put_nowait((1, control))
-    assert gate.get_nowait() == (1, control)
-    gate.resume()
-    assert gate.track("fresh", 1)
+    output_queue.put_nowait((1, control))
+    assert output_queue.get_nowait() == (1, control)
+    output_queue.resume()
+    assert output_queue.track("fresh", 1)
     result = batch("fresh", finish=0)
-    gate.put_nowait((1, result))
-    assert gate.get_nowait() == (1, result)
-    gate.close()
-    gate.put_nowait(b"ENGINE_CORE_DEAD")
-    assert gate.get_nowait() == b"ENGINE_CORE_DEAD"
+    output_queue.put_nowait((1, result))
+    assert output_queue.get_nowait() == (1, result)
+    output_queue.close()
+    output_queue.put_nowait(b"ENGINE_CORE_DEAD")
+    assert output_queue.get_nowait() == b"ENGINE_CORE_DEAD"
 
 
-def test_final_result_racing_cutover_has_exactly_one_terminal_output(gate):
+def test_final_result_racing_cutover_has_exactly_one_terminal_output(output_queue):
     start = Barrier(2)
-    assert gate.track("request", 0)
+    assert output_queue.track("request", 0)
 
     def publish():
         start.wait()
-        gate.put_nowait((0, batch("request", finish=0)))
+        output_queue.put_nowait((0, batch("request", finish=0)))
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         final = pool.submit(publish)
         start.wait()
-        gate.close()
+        output_queue.close()
         final.result()
 
-    client, result = gate.get_nowait()
+    client, result = output_queue.get_nowait()
     assert client == 0
     (output,) = result.outputs
     assert output.request_id == "request"
     assert output.finish_reason in (0, "abort")
     with pytest.raises(Empty):
-        gate.get_nowait()
+        output_queue.get_nowait()

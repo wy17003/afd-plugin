@@ -24,28 +24,28 @@ from vllm.v1.request import RequestStatus
 from vllm.v1.serial_utils import UtilityResult
 
 from afd_plugin.v1.fault_tolerance import RECOVER
+from afd_plugin.v1.fault_tolerance.attention_output_queue import AFDAttentionOutputQueue
 from afd_plugin.v1.fault_tolerance.executor import ExecutorControl, RecoverCommand
-from afd_plugin.v1.fault_tolerance.output_gate import OutputGate
 
 if TYPE_CHECKING:
     from vllm.v1.engine.core import EngineCoreProc
 
 
-class AttentionInputQueue(Queue[tuple[EngineCoreRequestType, Any]]):
+class AFDAttentionInputQueue(Queue[tuple[EngineCoreRequestType, Any]]):
     """Track requests at the input thread's final enqueue point."""
 
-    def __init__(self, gate: OutputGate) -> None:
+    def __init__(self, output_queue: AFDAttentionOutputQueue) -> None:
         super().__init__()
-        self.gate = gate
+        self.output_queue = output_queue
 
     def put_nowait(self, item: tuple[EngineCoreRequestType, Any]) -> None:
         kind, request = item
         if kind == EngineCoreRequestType.ADD:
             req, _ = request
-            if not self.gate.track(req.request_id, req.client_index):
+            if not self.output_queue.track(req.request_id, req.client_index):
                 return
         elif kind == EngineCoreRequestType.ABORT:
-            self.gate.discard(request)
+            self.output_queue.discard(request)
         super().put_nowait(item)
 
 
@@ -56,12 +56,12 @@ class AFDEngineCoreSentinel:
         self,
         engine: EngineCoreProc,
         control: ExecutorControl,
-        gate: OutputGate | None,
+        attention_output_queue: AFDAttentionOutputQueue | None,
         replacement_id: str | None,
     ) -> None:
         self.engine = engine
         self.control = control
-        self.gate = gate
+        self.attention_output_queue = attention_output_queue
         self._replacement_id = replacement_id
         self._generation = 0
         self._current: RecoverCommand | None = None
@@ -104,8 +104,8 @@ class AFDEngineCoreSentinel:
             )
             command.remaining()
             self._current = command
-            if self.gate is not None:
-                self.gate.close()
+            if self.attention_output_queue is not None:
+                self.attention_output_queue.close()
 
             self._prepared = self.control.recover(
                 command, partial(self._push_status, command, "ACCEPTED")
@@ -137,7 +137,7 @@ class AFDEngineCoreSentinel:
         command = self._current
         if command is None or self._paused:
             raise RuntimeError("no AFD recovery to pause")
-        if self.gate is not None:
+        if self.attention_output_queue is not None:
             scheduler = self.engine.scheduler
             scheduler.set_pause_state(PauseState.PAUSED_ALL)
             scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
@@ -200,9 +200,9 @@ class AFDEngineCoreSentinel:
         command = self._match(change_id, generation, deadline)
         if not self._rebuilt:
             raise RuntimeError("AFD group is not ready")
-        if self.gate is not None:
+        if self.attention_output_queue is not None:
             self.engine.scheduler.set_pause_state(PauseState.UNPAUSED)
-            self.gate.resume()
+            self.attention_output_queue.resume()
         self._generation += 1
         self._paused = self._rebuilt = False
         self._current = None

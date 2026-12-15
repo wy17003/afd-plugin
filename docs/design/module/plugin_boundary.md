@@ -77,7 +77,7 @@ runtime extension surfaces stable.
 | Recovery HTTP routes | [`api_router.py`](../../../afd_plugin/entrypoints/serve/fault_tolerance/api_router.py) | [`test_api_router.py`](../../../tests/unit/entrypoints/serve/fault_tolerance/test_api_router.py) |
 | Topology and local EngineCore commands | [`manager.py`](../../../afd_plugin/v1/fault_tolerance/manager.py), [`topology.py`](../../../afd_plugin/v1/fault_tolerance/topology.py) | [`test_manager.py`](../../../tests/unit/v1/fault_tolerance/test_manager.py) |
 | Engine recovery control | [EngineCore sentinel](../../../afd_plugin/v1/fault_tolerance/engine_core_sentinel.py) | [EngineCore tests](../../../tests/unit/v1/fault_tolerance/test_engine_core_sentinel.py) |
-| Worker cancellation and Attention output ordering | [Executor channel](../../../afd_plugin/v1/fault_tolerance/executor.py), [output gate](../../../afd_plugin/v1/fault_tolerance/output_gate.py) | [Channel tests](../../../tests/unit/v1/fault_tolerance/test_executor.py), [output tests](../../../tests/unit/v1/fault_tolerance/test_output_gate.py) |
+| Worker cancellation and Attention output ordering | [Executor channel](../../../afd_plugin/v1/fault_tolerance/executor.py), [Attention output queue](../../../afd_plugin/v1/fault_tolerance/attention_output_queue.py) | [Channel tests](../../../tests/unit/v1/fault_tolerance/test_executor.py), [output tests](../../../tests/unit/v1/fault_tolerance/test_attention_output_queue.py) |
 | Runtime wiring validation | [`afd_plugin/validation.py`](../../../afd_plugin/validation.py) | [`test_validation.py`](../../../tests/unit/config/test_validation.py), [`test_runtime_classpaths.py`](../../../tests/unit/v1/worker/test_runtime_classpaths.py) |
 | Environment switches | [`afd_plugin/envs.py`](../../../afd_plugin/envs.py) | [`test_envs.py`](../../../tests/unit/test_envs.py) |
 | Lazy runtime exports | [`afd_plugin/v1/worker/__init__.py`](../../../afd_plugin/v1/worker/__init__.py), [`afd_plugin/v1/worker/npu/__init__.py`](../../../afd_plugin/v1/worker/npu/__init__.py) | [`test_runtime_classpaths.py`](../../../tests/unit/v1/worker/test_runtime_classpaths.py) |
@@ -146,10 +146,12 @@ Missing or mismatched replies stop startup. Only a replacement starts a
 verification round at this point. Native vLLM fault tolerance stays off.
 
 The frontend broadcasts a `recover_afd` instruction with the change ID,
-local generation and original deadline. The input thread closes Attention
-output under the same lock that orders inference batches. It appends native
-ABORT outputs for remaining requests so the existing frontend consumes
-earlier results first. The FFN daemon retains its ordinary queues.
+local generation and original deadline. On Attention, `AFDAttentionInputQueue`
+tracks new requests and client cancellations in `AFDAttentionOutputQueue`.
+The input thread closes the output queue to new inference results under
+the same lock that orders inference batches. It appends native ABORT outputs
+for unfinished requests after any queued results. Control messages continue
+to flow. The FFN daemon retains its ordinary queues.
 
 Each TP1 executor binds one duplex pipe during initialization. The local
 worker receives its endpoint directly. The multiprocessing executor sends
