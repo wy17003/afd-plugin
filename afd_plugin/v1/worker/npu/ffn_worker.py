@@ -42,7 +42,7 @@ from afd_plugin.model_executor.models.model_utils import (
     configure_afd_dspark,
     get_afd_model_config,
 )
-from afd_plugin.v1.fault_tolerance.executor import RecoverCommand
+from afd_plugin.v1.fault_tolerance.worker_control_channel import RecoverCommand
 from afd_plugin.v1.worker.npu import recovery
 from afd_plugin.v1.worker.npu.async_ffn_model_runner import AsyncNPUFFNModelRunner
 from afd_plugin.v1.worker.npu.async_mega_ffn_model_runner import MegaNPUFFNModelRunner

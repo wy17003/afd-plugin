@@ -15,8 +15,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from afd_plugin.v1.fault_tolerance.executor import (
-    ExecutorControl,
+from afd_plugin.v1.fault_tolerance.worker_control_channel import (
+    AFDWorkerControlChannel,
     RecoverCommand,
     WorkerReply,
 )
@@ -85,7 +85,7 @@ def blocked_executor(request):
         assert process.pid is not None
         pid = process.pid
     executor = Executor(worker, parent)
-    control = ExecutorControl.bind(executor, 1, pid)
+    control = AFDWorkerControlChannel.bind(executor, 1, pid)
     with ThreadPoolExecutor(max_workers=1) as pool:
         if process is None:
             pool.submit(
@@ -111,7 +111,7 @@ def test_worker_binding_failure_stops_startup():
 
     worker = SimpleNamespace(bind_afd_recovery=unsupported)
     with pytest.raises(RuntimeError, match="unsupported connector"):
-        ExecutorControl.bind(Executor(worker, None), 0, os.getpid())
+        AFDWorkerControlChannel.bind(Executor(worker, None), 0, os.getpid())
 
 
 def test_blocked_rpc_cannot_delay_recover_or_either_acknowledgement(blocked_executor):
@@ -139,7 +139,7 @@ def test_stale_replies_cannot_mask_the_active_workers_failure():
     with channel, peer:
         pid = os.getpid()
         command = RecoverCommand(str(CHANGE), 2, 1, time.monotonic() + WAIT)
-        control = ExecutorControl(channel, pid)
+        control = AFDWorkerControlChannel(channel, pid)
         result = control.recover(command, Event().set)
         assert peer.poll(WAIT) and peer.recv() == command
         peer.send(WorkerReply(command, pid, "ACCEPTED"))
@@ -165,12 +165,12 @@ def test_accepted_cannot_extend_the_deadline(monkeypatch):
         now = command.deadline
 
     monkeypatch.setattr(
-        "afd_plugin.v1.fault_tolerance.executor.time",
+        "afd_plugin.v1.fault_tolerance.worker_control_channel.time",
         SimpleNamespace(monotonic=lambda: now),
     )
     channel, peer = multiprocessing.Pipe()
     with channel, peer:
-        result = ExecutorControl(channel, pid).recover(command, accepted)
+        result = AFDWorkerControlChannel(channel, pid).recover(command, accepted)
         assert peer.poll(WAIT) and peer.recv() == command
         peer.send(WorkerReply(command, pid, "ACCEPTED"))
         peer.send(WorkerReply(command, pid, "PREPARED"))

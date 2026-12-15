@@ -25,7 +25,10 @@ from vllm.v1.serial_utils import UtilityResult
 
 from afd_plugin.v1.fault_tolerance import RECOVER
 from afd_plugin.v1.fault_tolerance.attention_output_queue import AFDAttentionOutputQueue
-from afd_plugin.v1.fault_tolerance.executor import ExecutorControl, RecoverCommand
+from afd_plugin.v1.fault_tolerance.worker_control_channel import (
+    AFDWorkerControlChannel,
+    RecoverCommand,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.engine.core import EngineCoreProc
@@ -55,12 +58,14 @@ class AFDEngineCoreSentinel:
     def __init__(
         self,
         engine: EngineCoreProc,
-        control: ExecutorControl,
+        worker_pid: int,
         attention_output_queue: AFDAttentionOutputQueue | None,
         replacement_id: str | None,
     ) -> None:
         self.engine = engine
-        self.control = control
+        self.control = AFDWorkerControlChannel.bind(
+            engine.model_executor, engine.engine_index, worker_pid
+        )
         self.attention_output_queue = attention_output_queue
         self._replacement_id = replacement_id
         self._generation = 0
@@ -68,6 +73,10 @@ class AFDEngineCoreSentinel:
         self._prepared: Future[int] | None = None
         self._paused = False
         self._rebuilt = False
+
+    def shutdown(self) -> None:
+        """Release the worker control channel before executor teardown."""
+        self.control.close()
 
     def rank(self) -> int:
         return self.engine.engine_index

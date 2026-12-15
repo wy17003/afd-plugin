@@ -32,7 +32,7 @@ from afd_plugin.model_executor.models.model_utils import (
     configure_afd_dspark,
     get_afd_model_config,
 )
-from afd_plugin.v1.fault_tolerance.executor import RecoverCommand
+from afd_plugin.v1.fault_tolerance.worker_control_channel import RecoverCommand
 from afd_plugin.v1.worker.npu import recovery
 from afd_plugin.v1.worker.npu.attention_model_runner_v2 import (
     AFDNPUAttentionModelRunnerV2,

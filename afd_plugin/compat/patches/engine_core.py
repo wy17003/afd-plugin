@@ -46,15 +46,19 @@ if TYPE_CHECKING:
 # vllm/v1/engine/core.py::EngineCore.shutdown.
 # Patch reason: AFD FFN daemon engines skip scheduler/KV setup, so upstream
 # shutdown can touch attributes that were intentionally not initialized.
-# Patch functionality: stops the connector worker loop and shuts down the model
-# executor for AFD FFN engines while preserving upstream shutdown for non-AFD
-# engines.
+# Patch functionality: shut down the AFD sentinel before its executor, and
+# stop the FFN connector loop without touching uninitialized scheduler state.
 # Signature: matches upstream; no added parameters.
 def shutdown(self):
-    # ### PATCH START: Close the recovery channel before executor teardown
-    if control := getattr(self, "afd_recovery_control", None):
-        control.close()
-    # ### PATCH END: Close the recovery channel before executor teardown
+    # ### PATCH START: Stop only the AFD sentinel before executor teardown
+    if sentinel := getattr(self, "ft_sentinel", None):
+        from afd_plugin.v1.fault_tolerance.engine_core_sentinel import (
+            AFDEngineCoreSentinel,
+        )
+
+        if isinstance(sentinel, AFDEngineCoreSentinel):
+            sentinel.shutdown()
+    # ### PATCH END: Stop only the AFD sentinel before executor teardown
     # ### PATCH START: AFD FFN EngineCore shutdown
     # Stop the connector-driven worker loop before shutting down the executor;
     # scheduler/KV state may not exist for FFN daemon engines.
@@ -542,7 +546,6 @@ def _install_afd_recovery(self) -> None:
         AFDAttentionInputQueue,
         AFDEngineCoreSentinel,
     )
-    from afd_plugin.v1.fault_tolerance.executor import ExecutorControl
 
     validate_recovery_config(afd)
     validate_recovery_runtime(config)
@@ -561,13 +564,16 @@ def _install_afd_recovery(self) -> None:
         pid = os.getpid()
     else:
         raise ValueError("AFD recovery requires a local uni or mp executor")
-    control = ExecutorControl.bind(executor, self.engine_index, pid)
     output_queue = AFDAttentionOutputQueue() if afd.is_attention_server else None
-    sentinel = AFDEngineCoreSentinel(self, control, output_queue, afd.change_id)
+    sentinel = AFDEngineCoreSentinel(
+        self,
+        worker_pid=pid,
+        attention_output_queue=output_queue,
+        replacement_id=afd.change_id,
+    )
     # The pinned input thread always dispatches FT_UTILITY_METHOD to
     # ft_sentinel. Native FT is disabled so vLLM will not override this slot.
     self.ft_sentinel = sentinel
-    self.afd_recovery_control = control
     self.afd_recovery_rank = sentinel.rank
     self.afd_pause = sentinel.pause
     self.afd_barrier = sentinel.barrier

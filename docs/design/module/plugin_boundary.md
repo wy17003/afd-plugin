@@ -77,7 +77,7 @@ runtime extension surfaces stable.
 | Recovery HTTP routes | [`api_router.py`](../../../afd_plugin/entrypoints/serve/fault_tolerance/api_router.py) | [`test_api_router.py`](../../../tests/unit/entrypoints/serve/fault_tolerance/test_api_router.py) |
 | Topology and local EngineCore commands | [`manager.py`](../../../afd_plugin/v1/fault_tolerance/manager.py), [`topology.py`](../../../afd_plugin/v1/fault_tolerance/topology.py) | [`test_manager.py`](../../../tests/unit/v1/fault_tolerance/test_manager.py) |
 | Engine recovery control | [EngineCore sentinel](../../../afd_plugin/v1/fault_tolerance/engine_core_sentinel.py) | [EngineCore tests](../../../tests/unit/v1/fault_tolerance/test_engine_core_sentinel.py) |
-| Worker cancellation and Attention output ordering | [Executor channel](../../../afd_plugin/v1/fault_tolerance/executor.py), [Attention output queue](../../../afd_plugin/v1/fault_tolerance/attention_output_queue.py) | [Channel tests](../../../tests/unit/v1/fault_tolerance/test_executor.py), [output tests](../../../tests/unit/v1/fault_tolerance/test_attention_output_queue.py) |
+| Worker cancellation and Attention output ordering | [Worker control channel](../../../afd_plugin/v1/fault_tolerance/worker_control_channel.py), [Attention output queue](../../../afd_plugin/v1/fault_tolerance/attention_output_queue.py) | [Channel tests](../../../tests/unit/v1/fault_tolerance/test_worker_control_channel.py), [output tests](../../../tests/unit/v1/fault_tolerance/test_attention_output_queue.py) |
 | Runtime wiring validation | [`afd_plugin/validation.py`](../../../afd_plugin/validation.py) | [`test_validation.py`](../../../tests/unit/config/test_validation.py), [`test_runtime_classpaths.py`](../../../tests/unit/v1/worker/test_runtime_classpaths.py) |
 | Environment switches | [`afd_plugin/envs.py`](../../../afd_plugin/envs.py) | [`test_envs.py`](../../../tests/unit/test_envs.py) |
 | Lazy runtime exports | [`afd_plugin/v1/worker/__init__.py`](../../../afd_plugin/v1/worker/__init__.py), [`afd_plugin/v1/worker/npu/__init__.py`](../../../afd_plugin/v1/worker/npu/__init__.py) | [`test_runtime_classpaths.py`](../../../tests/unit/v1/worker/test_runtime_classpaths.py) |
@@ -117,7 +117,7 @@ under the same ID, a reused Store address, a stale predecessor or a new
 command during a pending or failed round causes a conflict.
 
 The manager checks each reply against the ordered local ranks starting at zero.
-The executor filters stale worker PIDs and generations. Preparation completes
+The worker control channel filters stale PIDs and generations. Preparation completes
 after every local rank reports `PREPARED` and the engine loop is available.
 Rebuilding completes after old resource retirement and new group verification.
 A replacement only verifies its startup. All phases share a monotonic deadline.
@@ -153,15 +153,18 @@ the same lock that orders inference batches. It appends native ABORT outputs
 for unfinished requests after any queued results. Control messages continue
 to flow. The FFN daemon retains its ordinary queues.
 
-Each TP1 executor binds one duplex pipe during initialization. The local
-worker receives its endpoint directly. The multiprocessing executor sends
+Each `EngineCoreProc` stores its `AFDEngineCoreSentinel` in `ft_sentinel`.
+The sentinel creates and owns one `AFDWorkerControlChannel` with a duplex
+pipe to the local TP1 worker. The uni executor passes the worker endpoint
+directly. The multiprocessing executor sends
 a one-use `DupFd` capability through the setup RPC after spawning its worker.
 A dedicated thread calls `prepare_afd_recovery(command, accepted)`. The
 worker calls `accepted()` after fencing old submissions and returns only
 when quiescent. The generation also sequences commands because each worker
 can prepare at most once per generation. The receiver checks the PID and
 command, sends progress via vLLM's status channel, and completes the original
-utility once. Closing the executor endpoint releases the idle reader.
+utility once. During engine shutdown, the AFD sentinel closes its end of
+the pipe before the executor stops. This releases the idle worker reader.
 
 An ordinary utility checks that each main loop has paused and drained old
 outputs. Only then does the manager initiate `rebuild_afd_group` through

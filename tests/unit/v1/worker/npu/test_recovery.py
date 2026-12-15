@@ -10,8 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from afd_plugin.v1.fault_tolerance import executor
-from afd_plugin.v1.fault_tolerance.executor import RecoverCommand
+from afd_plugin.v1.fault_tolerance import worker_control_channel
+from afd_plugin.v1.fault_tolerance.worker_control_channel import RecoverCommand
 from afd_plugin.v1.worker.npu.recovery import CAMReceiverStoppedError
 from tests.unit.fakes.async_ffn import (
     HostAsyncOutput,
@@ -366,7 +366,7 @@ def test_failure_seals_the_round_and_retains_original_error(workers, command, fa
 def test_expiry_after_device_sync_prevents_rebuild(monkeypatch, workers, command):
     worker = workers.make()
     clock = SimpleNamespace(monotonic=lambda: command.deadline - 1)
-    monkeypatch.setattr(executor, "time", clock)
+    monkeypatch.setattr(worker_control_channel, "time", clock)
     worker.synchronize_device = lambda: setattr(
         clock, "monotonic", lambda: command.deadline
     )

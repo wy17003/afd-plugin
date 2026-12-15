@@ -85,7 +85,7 @@ def engine(request, monkeypatch):
         yield proc
     finally:
         proc.model_executor.driver_worker.release.set()
-        proc.ft_sentinel.control.close()
+        proc.ft_sentinel.shutdown()
 
 
 def test_offset_alone_leaves_the_native_engine_queues_in_place(monkeypatch):

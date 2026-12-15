@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""One independent RECOVER channel per local TP1 executor."""
+"""The AFD sentinel's independent RECOVER channel to its local TP1 worker."""
 
 from __future__ import annotations
 
@@ -91,7 +91,7 @@ def _run_worker_control(worker: RecoveryWorker, rank: int, channel: Connection) 
                 else:
                     channel.send(WorkerReply(command, pid, "PREPARED"))
         except (EOFError, OSError):
-            # The owning executor closed its only writer.
+            # The sentinel closed its end of the pipe.
             return
 
 
@@ -121,7 +121,7 @@ def _start_worker_control(
     return os.getpid()
 
 
-class ExecutorControl:
+class AFDWorkerControlChannel:
     """Keep cancellation and acknowledgements off both ordinary RPC queues."""
 
     def __init__(self, channel: Connection, pid: int) -> None:
@@ -129,7 +129,9 @@ class ExecutorControl:
         self._pid = pid
 
     @classmethod
-    def bind(cls, executor: Executor, rank: int, worker_pid: int) -> ExecutorControl:
+    def bind(
+        cls, executor: Executor, rank: int, worker_pid: int
+    ) -> AFDWorkerControlChannel:
         """Run a single setup RPC before the engine accepts any traffic.
 
         vLLM MP broadcasts pickled arguments to an already spawned process.

@@ -79,7 +79,7 @@ transport and topology semantics.
 
 ## NPU worker recovery
 
-The [executor control channel](plugin_boundary.md#engine-recovery-control)
+The [worker control channel](plugin_boundary.md#engine-recovery-control)
 binds a separate [recovery state](../../../afd_plugin/v1/worker/npu/recovery.py)
 to each explicitly enabled Async CAM worker before serving. Binding checks the
 local DP rank, session and connector capabilities, and direct device launch.
