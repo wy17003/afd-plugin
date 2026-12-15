@@ -8,7 +8,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
-from afd_plugin.entrypoints.serve.fault_tolerance.api_router import RecoveryEndpoints
+from afd_plugin.entrypoints.serve.fault_tolerance.api_router import AFDTopologyEndpoints
 from tests.unit.fakes.fault_tolerance import (
     CHANGE,
     PausedClient,
@@ -29,7 +29,7 @@ async def client_for(config, *, core=None):
     async def infer():
         return {"result": "generated"}
 
-    endpoints = RecoveryEndpoints()
+    endpoints = AFDTopologyEndpoints()
     endpoints.attach_router(app)
     engine = (
         SimpleNamespace(vllm_config=config, engine_core=core or UtilityClient())

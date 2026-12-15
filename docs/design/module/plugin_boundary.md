@@ -44,7 +44,7 @@ verified_platform_refs:
 related_issues:
   - "#89"
   - "#129"
-last_reviewed: 2026-11-09
+last_reviewed: 2026-12-15
 ---
 
 # Plugin boundary
@@ -75,8 +75,8 @@ runtime extension surfaces stable.
 | Package import and registration | [`afd_plugin/__init__.py`](../../../afd_plugin/__init__.py), [`pyproject.toml`](../../../pyproject.toml) | [`test_package.py`](../../../tests/unit/package/test_package.py) |
 | Configuration schema and parsing | [`afd_plugin/config.py`](../../../afd_plugin/config.py), [`afd_plugin/config_utils.py`](../../../afd_plugin/config_utils.py) | [`test_config.py`](../../../tests/unit/config/test_config.py) |
 | Recovery HTTP routes | [`api_router.py`](../../../afd_plugin/entrypoints/serve/fault_tolerance/api_router.py) | [`test_api_router.py`](../../../tests/unit/entrypoints/serve/fault_tolerance/test_api_router.py) |
-| Fixed-slot recovery coordination | [`manager.py`](../../../afd_plugin/v1/fault_tolerance/manager.py), [`topology.py`](../../../afd_plugin/v1/fault_tolerance/topology.py) | [`test_manager.py`](../../../tests/unit/v1/fault_tolerance/test_manager.py) |
-| Engine recovery control | [Frontend driver](../../../afd_plugin/v1/fault_tolerance/core_client.py), [EngineCore sentinel](../../../afd_plugin/v1/fault_tolerance/engine_core_sentinel.py) | [Driver tests](../../../tests/unit/v1/fault_tolerance/test_core_client.py), [EngineCore tests](../../../tests/unit/v1/fault_tolerance/test_engine_core_sentinel.py) |
+| Topology and local EngineCore commands | [`manager.py`](../../../afd_plugin/v1/fault_tolerance/manager.py), [`topology.py`](../../../afd_plugin/v1/fault_tolerance/topology.py) | [`test_manager.py`](../../../tests/unit/v1/fault_tolerance/test_manager.py) |
+| Engine recovery control | [EngineCore sentinel](../../../afd_plugin/v1/fault_tolerance/engine_core_sentinel.py) | [EngineCore tests](../../../tests/unit/v1/fault_tolerance/test_engine_core_sentinel.py) |
 | Worker cancellation and Attention output ordering | [Executor channel](../../../afd_plugin/v1/fault_tolerance/executor.py), [output gate](../../../afd_plugin/v1/fault_tolerance/output_gate.py) | [Channel tests](../../../tests/unit/v1/fault_tolerance/test_executor.py), [output tests](../../../tests/unit/v1/fault_tolerance/test_output_gate.py) |
 | Runtime wiring validation | [`afd_plugin/validation.py`](../../../afd_plugin/validation.py) | [`test_validation.py`](../../../tests/unit/config/test_validation.py), [`test_runtime_classpaths.py`](../../../tests/unit/v1/worker/test_runtime_classpaths.py) |
 | Environment switches | [`afd_plugin/envs.py`](../../../afd_plugin/envs.py) | [`test_envs.py`](../../../tests/unit/test_envs.py) |
@@ -99,25 +99,28 @@ backend.
 
 ## Recovery endpoint lifecycle
 
-The opt-in `afd_recovery` endpoint plugin attaches routes to the existing
-HTTP server. [Recovery configuration](../../configuration.md#fixed-slot-recovery)
+The opt-in `afd_recovery` plugin loads `AFDTopologyEndpoints` on the existing
+vLLM HTTP server. It handles `POST /afd/topology`, `GET /afd/changes/{change_id}`
+and HTTP admission. [Recovery configuration](../../configuration.md#fixed-slot-recovery)
 describes activation limits and deployment access controls. Ordinary services
 without the plugin retain their existing behavior.
 
-The API loop owns one manager, the latest round, and a history of targets,
-results and Store addresses for the frontend lifetime. Motor sends the ordered
-slots in the topology request. Before pausing admission, the manager checks
+Each service owns one `AFDTopologyManager` on its API event loop. The manager
+tracks topology changes and addresses the local EngineCores directly through
+vLLM's async client. It retains targets, results and Store addresses for the
+frontend lifetime. Motor sends the ordered slots to each surviving service.
+Before pausing admission, the manager checks
 unique IDs, role totals, the local rank interval and the replacement slot.
 Subsequent rounds preserve the last accepted service layout.
 Retrying an identical target returns its existing status. A different target
 under the same ID, a reused Store address, a stale predecessor or a new
 command during a pending or failed round causes a conflict.
 
-The async driver reports local rank indices from zero, filtering stale PID and
-session replies before returning. Preparation completes after every local rank
-reports `PREPARED` and the engine loop is available. Rebuilding completes
-after old resource retirement and new group verification. A replacement
-only verifies its startup. Each phase receives the same monotonic deadline.
+The manager checks each reply against the ordered local ranks starting at zero.
+The executor filters stale worker PIDs and generations. Preparation completes
+after every local rank reports `PREPARED` and the engine loop is available.
+Rebuilding completes after old resource retirement and new group verification.
+A replacement only verifies its startup. All phases share a monotonic deadline.
 Expiration publishes failure even if an RPC cannot immediately be cancelled.
 An incomplete result or failure leaves admission closed. Motor handles
 cluster routing separately and waits for all services in the same round.
@@ -134,11 +137,13 @@ the socket threads start. An opted-in NPU worker binds its
 [recovery state](execution_platforms.md#npu-worker-recovery) during the setup
 RPC and rejects connectors lacking cancellation support. A failed Worker
 binding stops startup.
-vLLM constructs the endpoint with no arguments. In `init_state` the frontend
-awaits `AFDRecoveryDriver.connect(engine_client.engine_core)`.
-An ordinary utility probes all local engines within `control_timeout_s`
-before the manager can send the reserved fault tolerance method. Missing
-or mismatched replies stop startup. Native vLLM fault tolerance stays off.
+
+In `init_state`, `AFDTopologyEndpoints` calls `AFDTopologyManager.connect` with
+the AFD configuration, local rank count and `engine_client.engine_core`.
+The manager probes all local engines with an ordinary utility within
+`control_timeout_s` before sending the reserved fault tolerance method.
+Missing or mismatched replies stop startup. Only a replacement starts a
+verification round at this point. Native vLLM fault tolerance stays off.
 
 The frontend broadcasts a `recover_afd` instruction with the change ID,
 local generation and original deadline. The input thread closes Attention

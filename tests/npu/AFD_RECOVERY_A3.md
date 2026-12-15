@@ -50,6 +50,8 @@ B1 用 `17 + 25 =`、`temperature=0`、`seed=7`、最多 32 个 token。人工�
 
 [脚本](afd_recovery_a3.py)在容器内代行 Motor 的编排职责。四个服务都用 `CAMAsyncAFDConnector`、`async_dp=true`、TP1、eager、单 API、`uni` 执行器和 `TASK_QUEUE_ENABLE=0`。首轮关闭异步调度、DBO、投机解码和 vLLM 原生容错。AsyncPush 与 MegaPull 的选择由四端一致的 `ffn_mega_moe` 决定。
 
+脚本通过 `afd_recovery` 插件加载 [`AFDTopologyEndpoints`](../../afd_plugin/entrypoints/serve/fault_tolerance/api_router.py)。每个服务的 [`AFDTopologyManager`](../../afd_plugin/v1/fault_tolerance/manager.py) 只向本地 EngineCore 下发指令。升级旧镜像时先执行上面的 `build`，让安装包里的入口指向新类。
+
 1. 冷启动不传 `change_id`。A0 的 CAM Rank 0 建立初始 Store，端口为 `12499`。
 2. 记录服务组长和每个 EngineCore 的 PID、Linux 启动时刻。`uni` 下 Worker 与 EngineCore 同进程。核对目标属于本次启动的独立会话后，终止该服务整个进程组。
 3. 并行向三个存活端提交 `POST /afd/topology`。每端都要返回 `202 pending`。存活 A 此时应拒绝新推理并返回 `503 AFD service paused`。框架无需向对端查询成员或转发通知。

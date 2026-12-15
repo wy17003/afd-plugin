@@ -77,8 +77,9 @@ def ft_wire(monkeypatch):
 class UtilityClient:
     engine_ranks_managed = [0, 1]
 
-    def __init__(self, fail_at=None):
+    def __init__(self, fail_at=None, *, failure=None):
         self.fail_at = fail_at
+        self.failure = [0, 0] if failure is None else failure
         self.messages = []
 
     async def call_utility_all_async(self, method, *args):
@@ -86,60 +87,41 @@ class UtilityClient:
             (request,) = args
             args = (request.instruction, request.request_id, request.params)
         self.messages.append((method, *args))
-        return [0, 0] if self.fail_at == method else [0, 1]
+        if self.fail_at == method:
+            if isinstance(self.failure, BaseException):
+                raise self.failure
+            return self.failure
+        return [0, 1]
 
 
 class PausedClient(UtilityClient):
-    """Hold a real driver's recovery RPC until the HTTP test releases it."""
+    """Hold a local engine reply until the frontend test releases it."""
 
-    def __init__(self, fail_at=None):
-        super().__init__(fail_at)
-        self.started = asyncio.Event()
-        self.release = asyncio.Event()
-        self.finished = asyncio.Event()
-
-    async def call_utility_all_async(self, method, *args):
-        if method in ("handle_fault_tolerance", "afd_verify_replacement"):
-            self.started.set()
-            await self.release.wait()
-        result = await super().call_utility_all_async(method, *args)
-        if method in ("afd_resume", "afd_verify_replacement"):
-            self.finished.set()
-        return result
-
-
-class Driver:
-    def __init__(self) -> None:
-        self.messages: list[tuple[str, UUID, float]] = []
+    def __init__(
+        self, fail_at=None, *, failure=None, pause_at="handle_fault_tolerance"
+    ):
+        super().__init__(fail_at, failure=failure)
+        self.pause_at = pause_at
         self.started = asyncio.Event()
         self.cancelled = asyncio.Event()
         self.release = asyncio.Event()
         self.finished = asyncio.Event()
-        self.prepared: list[int] = [1, 0]
-        self.ready: list[int] = [0, 1]
-        self.failure: BaseException | None = None
 
-    async def prepare(self, change_id, deadline):
-        self.messages.append(("prepare", change_id, deadline))
-        self.started.set()
+    async def call_utility_all_async(self, method, *args):
         try:
-            await self.release.wait()
-        except asyncio.CancelledError:
-            # Simulate a transport that cannot cancel the in-flight operation.
-            self.cancelled.set()
-            await self.release.wait()
-        self.finished.set()
-        if self.failure:
-            raise self.failure
-        return self.prepared
-
-    async def rebuild(self, topology, deadline):
-        self.messages.append(("rebuild", topology.change_id, deadline))
-        return self.ready
-
-    async def verify_replacement(self, change_id, deadline):
-        self.messages.append(("startup", change_id, deadline))
-        self.started.set()
-        await self.release.wait()
-        self.finished.set()
-        return self.ready
+            result = await super().call_utility_all_async(method, *args)
+            if method in (self.pause_at, "afd_verify_replacement"):
+                self.started.set()
+                try:
+                    await self.release.wait()
+                except asyncio.CancelledError:
+                    # Model an RPC that delivers a late reply despite cancellation.
+                    self.cancelled.set()
+                    await self.release.wait()
+            return result
+        finally:
+            if (
+                method in ("afd_resume", "afd_verify_replacement", self.fail_at)
+                or self.cancelled.is_set()
+            ):
+                self.finished.set()

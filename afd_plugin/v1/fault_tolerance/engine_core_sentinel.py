@@ -23,7 +23,7 @@ from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 from vllm.v1.serial_utils import UtilityResult
 
-from afd_plugin.v1.fault_tolerance.core_client import RECOVER
+from afd_plugin.v1.fault_tolerance import RECOVER
 from afd_plugin.v1.fault_tolerance.executor import ExecutorControl, RecoverCommand
 from afd_plugin.v1.fault_tolerance.output_gate import OutputGate
 
