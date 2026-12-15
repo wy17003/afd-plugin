@@ -81,8 +81,9 @@ async def test_replacement_needs_worker_verification_before_inference(failure):
         assert (await client.post("/v1/completions")).status_code == 503
         core.release.set()
         await asyncio.wait_for(core.finished.wait(), 5)
-        response = await client.get(f"/afd/changes/{CHANGE}")
-        assert response.json()["status"] == ("failed" if failure else "ready")
+        change = (await client.get(f"/afd/changes/{CHANGE}")).json()
+        assert change["phase"] == "startup"
+        assert change["status"] == ("failed" if failure else "ready")
         assert (await client.post("/v1/completions")).status_code == (
             503 if failure else 200
         )
@@ -97,6 +98,7 @@ async def test_failed_control_probe_rejects_startup(replacement):
     core = UtilityClient(fail_at="afd_recovery_rank")
     with pytest.raises(RuntimeError, match="mismatched"):
         await client_for(service_config(replacement=replacement), core=core)
+    assert core.messages == [("afd_recovery_rank",)]
 
 
 async def test_frontend_must_own_all_configured_engine_ranks():

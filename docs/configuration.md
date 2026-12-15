@@ -62,9 +62,9 @@ count to equal DP × TP. See the
 
 ## Fixed-slot recovery
 
-The control API is experimental and off by default. The API server binds
-its driver to every local EngineCore automatically. An unsupported Worker
-or failed startup probe stops the launch.
+The control API is experimental and off by default. When enabled,
+`AFDTopologyManager` probes every local EngineCore at startup. An
+unsupported Worker or failed probe stops the launch.
 The [native receive path](design/npu/cam_async_routed_ops.md#push-receive-cancellation)
 requires matching rebuilt bindings and kernels. NPU fault-injection
 qualification is pending.

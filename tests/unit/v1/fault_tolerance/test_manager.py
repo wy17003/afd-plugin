@@ -13,7 +13,6 @@ from tests.unit.fakes.fault_tolerance import (
     CHANGE,
     NEXT,
     PausedClient,
-    UtilityClient,
     ft_wire,  # noqa: F401
     service_config,
     target,
@@ -31,13 +30,6 @@ def core():
 @pytest.fixture
 async def manager(core):
     return await AFDTopologyManager.connect(parse_afd_config(service_config()), 2, core)
-
-
-async def test_unconfirmed_rank_cannot_receive_reserved_ft_commands():
-    client = UtilityClient(fail_at="afd_recovery_rank")
-    with pytest.raises(RuntimeError, match="mismatched"):
-        await AFDTopologyManager.connect(parse_afd_config(service_config()), 2, client)
-    assert client.messages == [("afd_recovery_rank",)]
 
 
 def recovery_messages(change, generation, deadline, port):
@@ -63,27 +55,26 @@ async def test_retries_share_one_deadline_and_never_replay_retired_changes(core)
     assert change.status == "pending"
     assert not manager.accepting_requests
     now += 10
+    following = target(
+        change_id=NEXT,
+        previous_change_id=CHANGE,
+        store_endpoint={"host": "a0", "port": 12503},
+    )
     assert manager.on_topology(target()) == change
     with pytest.raises(TopologyConflictError):
         manager.on_topology(target(replacement=11))
-    with pytest.raises(TopologyConflictError):
-        manager.on_topology(target(change_id=NEXT, previous_change_id=CHANGE))
+    with pytest.raises(TopologyConflictError, match="latest ready"):
+        manager.on_topology(following)
     core.release.set()
     await core.finished.wait()
     assert manager.accepting_requests
     assert manager.get_change(CHANGE).status == "ready"
-    with pytest.raises(TopologyConflictError):
-        manager.on_topology(target(change_id=NEXT))
-    with pytest.raises(TopologyConflictError):
+    with pytest.raises(TopologyConflictError, match="latest ready"):
+        manager.on_topology(following.model_copy(update={"previous_change_id": None}))
+    with pytest.raises(TopologyConflictError, match="new Store"):
         manager.on_topology(target(change_id=NEXT, previous_change_id=CHANGE))
     core.finished.clear()
-    manager.on_topology(
-        target(
-            change_id=NEXT,
-            previous_change_id=CHANGE,
-            store_endpoint={"host": "a0", "port": 12503},
-        )
-    )
+    manager.on_topology(following)
     assert manager.on_topology(target()).status == "ready"
     assert not manager.accepting_requests
     await core.finished.wait()
@@ -191,16 +182,14 @@ async def test_prepare_failure_never_rebuilds(failure):
         ("afd_barrier", "prepare"),
         ("afd_rebuild", "rebuild"),
         ("afd_resume", "rebuild"),
-        ("afd_verify_replacement", "startup"),
     ],
 )
 async def test_missing_rank_stops_the_round_and_keeps_service_paused(fail_at, phase):
     core = PausedClient(fail_at=fail_at)
-    config = parse_afd_config(service_config(replacement=phase == "startup"))
+    config = parse_afd_config(service_config())
     manager = await AFDTopologyManager.connect(config, 2, core)
     core.release.set()
-    if phase != "startup":
-        manager.on_topology(target())
+    manager.on_topology(target())
     await core.finished.wait()
     result = manager.get_change(CHANGE)
     assert result.status == "failed" and result.phase == phase

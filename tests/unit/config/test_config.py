@@ -94,20 +94,23 @@ def test_reject_invalid_service_offset(fields):
 
 
 @pytest.mark.parametrize(
-    "fields",
+    ("fields", "message"),
     [
-        {"control_timeout_s": 0},
-        {"control_timeout_s": False},
-        {"control_timeout_s": 1.5},
-        {"change_id": "not-a-uuid"},
-        {"change_id": 1},
-        {"peer_control_addrs": []},
-        {"addr": "a0"},
-        {"change_id": "4ff3de0f-c22f-495e-9470-432cf18bf696"},
+        ({"control_timeout_s": 0}, "control_timeout_s must be positive"),
+        ({"control_timeout_s": False}, "control_timeout_s must be an integer"),
+        ({"control_timeout_s": 1.5}, "control_timeout_s must be an integer"),
+        ({"change_id": "not-a-uuid"}, "change_id must be a UUID"),
+        ({"change_id": 1}, "change_id must be a UUID"),
+        ({"peer_control_addrs": []}, "peer_control_addrs is obsolete"),
+        ({"addr": "a0"}, "addr is obsolete"),
+        (
+            {"change_id": "4ff3de0f-c22f-495e-9470-432cf18bf696"},
+            "requires Async CAM with a rank offset",
+        ),
     ],
 )
-def test_reject_invalid_recovery_config(fields):
-    with pytest.raises((ValueError, TypeError)):
+def test_reject_invalid_recovery_config(fields, message):
+    with pytest.raises((ValueError, TypeError), match=message):
         afd_config_from_mapping(fields)
 
 
