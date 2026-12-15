@@ -4,6 +4,29 @@
 
 这是待执行的 A3 验证方案。[已有四服务记录](../../docs/support.md#tested-runtime-matrix)只覆盖冷启动。先跑 AsyncPush，再用独立容器跑 MegaPull。每次 `run` 都会建立自己的基线，结束后退出容器，保留宿主机上的结果。
 
+## 0. 先采集 A3 宿主机环境
+
+首次拉取时，在 A3 宿主机的工作目录执行以下命令。已有该分支的最新代码可直接进入仓库根目录。
+
+```bash
+git clone --single-branch -b codex/afd-recovery-and-scaling \
+    https://github.com/wy17003/afd-plugin.git afd-plugin-recovery
+cd afd-plugin-recovery
+```
+
+把 `MODEL` 改成宿主机上包含 `config.json` 的实际目录。只做环境采集时，执行完这一组命令即可。
+
+```bash
+MODEL=/data/models/DeepSeek-V4-Flash-W4A8
+mkdir -p afd-results
+python3 -u tests/npu/afd_a3_collect.py --model "$MODEL" \
+    2>&1 | tee afd-results/afd_a3_env.txt
+```
+
+[采集脚本](afd_a3_collect.py)只依赖 Python 标准库，不拉取镜像、不启动容器、不加载权重。模型还没准备好时可去掉 `--model "$MODEL"`。要核对已有基础镜像，在同一行追加 `--image 镜像名或ID`。
+
+查看 `afd-results/afd_a3_env.txt`，确认可用 DIE、驱动挂载路径、Docker 和本地镜像。权重索引中的 `missing/empty/unreadable` 和 `outside-model` 应为 0。指向模型目录外的分片可能在挂载后无法访问。只有使用 `--network host` 时才需要检查宿主机端口冲突。分享报告前请检查路径、进程和镜像名称中是否有敏感信息。
+
 ## 1. 首次执行
 
 在独占的 A3 Linux 主机上准备 Docker、Python 3.9+、Git、可用的 `npu-smi` 和本地 **DeepSeek-V4-Flash W4A8** 权重。建议首轮使用两种传输都能加载的 **per-channel W4A8**。脚本启用 `--trust-remote-code`，只挂载可信模型目录。下列命令在该分支的仓库根目录执行，先改 `MODEL`。
