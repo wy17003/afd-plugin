@@ -9,6 +9,7 @@ The host and --dry-run paths only need the Python standard library.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import http.client
 import json
 import os
@@ -39,6 +40,9 @@ INITIAL_STORE_PORT = 12499
 DP_PORT_OFFSET = 10000
 SLOTS = ("A0", "A1", "F0", "F1")
 CASES = SLOTS + tuple(f"stream-{name}" for name in SLOTS)
+FAILURE_CASES = ("timeout-F1", "kill-F1")
+FAILURE_GRACE_SECONDS = 60
+FAILURE_CONTROL_SECONDS = 60
 REQUEST = {
     "model": "dsv4",
     "prompt": "17 + 25 =",
@@ -150,7 +154,9 @@ def launch_command(
             "attn_ranks_per_dp": 1,
             "ffn_mega_moe": args.mode == "pull",
         },
-        "control_timeout_s": args.timeout,
+        "control_timeout_s": FAILURE_CONTROL_SECONDS
+        if args.cases[0] in FAILURE_CASES
+        else args.timeout,
     }
     if change:
         afd["change_id"] = change
@@ -215,6 +221,8 @@ def build(args: argparse.Namespace) -> None:
         "--build-arg",
         f"AFD_REV={rev}",
         "--build-arg",
+        f"AFD_PUSH_ONLY={int(args.push_only)}",
+        "--build-arg",
         f"VLLM_EXPECTED_REV={pins['VLLM']}",
         "--build-arg",
         f"VLLM_ASCEND_EXPECTED_REV={pins['VLLM_ASCEND']}",
@@ -255,6 +263,8 @@ def docker_run(args: argparse.Namespace) -> None:
         "--network",
         args.network,
         "--shm-size=16g",
+        "--env",
+        f"AFD_DRIVER_SHA256={hashlib.sha256((ROOT / SCRIPT).read_bytes()).hexdigest()}",
     ]
     for device in [
         *(f"davinci{i}" for i in args.devices),
@@ -345,8 +355,11 @@ def preview(args: argparse.Namespace) -> None:
                     "POST /afd/topology",
                     json.dumps(targets[name]),
                 )
+        if case == "timeout-F1":
+            print("withhold F1; expect failed and retained windows")
+            continue
         print(
-            "restart",
+            "restart and kill" if case == "kill-F1" else "restart",
             victim,
             shlex.join(launch_command(args, slots[victim], ip, port, change)),
         )
@@ -684,6 +697,87 @@ def notify(slot: Slot, payload: dict, path: Path, deadline: float) -> None:
             )
 
 
+def verify_failure(
+    survivors: list[Slot],
+    processes: dict[str, subprocess.Popen],
+    before: dict,
+    targets: dict,
+    path: Path,
+    deadline: float,
+) -> None:
+    """Observe the service failure, even when the replacement never answers."""
+    change = targets[survivors[0].name]["change_id"]
+    failed = {"change_id": change, "status": "failed"}
+    expected_ranks: set[int] = set()
+    for slot in survivors:
+        first = slot.offset
+        if slot.name.startswith("F"):
+            first += targets[slot.name]["target"]["num_attention_ranks"]
+        expected_ranks.update(range(first, first + len(slot.devices)))
+    marker = re.compile(
+        rf"AFD retirement change={change} rank=(\d+) epoch=(\d+) stage=(\w+)"
+    )
+    terminal: set[str] = set()
+    confirmed = False
+    while time.monotonic() < deadline:
+        statuses = {}
+        paused = {}
+        after = {}
+        stages: dict[int, list[str]] = {}
+        epochs = set()
+        for slot in survivors:
+            name = slot.name
+            after[name] = identity(processes[name], slot)
+            if after[name] != before[name]:
+                raise RuntimeError(f"Survivor restarted: {name}")
+            code, data = request(slot, f"/afd/changes/{change}")
+            statuses[name] = data
+            if code != 200 or data not in (
+                failed,
+                {"change_id": change, "status": "pending"},
+            ):
+                raise RuntimeError(f"Unexpected {name} change: HTTP {code} {data}")
+            if data == failed:
+                terminal.add(name)
+            elif name in terminal:
+                raise RuntimeError(f"{name} left failed state")
+            if name.startswith("A"):
+                code, body = request(slot, "/v1/completions", REQUEST)
+                paused[name] = code
+                if code != 503 or error_detail(body) != "AFD service paused":
+                    raise RuntimeError(f"{name} did not stay paused: HTTP {code}")
+            log = RESULTS / "00-cold" / f"{name}.log"
+            for rank, epoch, stage in marker.findall(log.read_text(errors="replace")):
+                epochs.add(epoch)
+                stages.setdefault(int(rank), []).append(stage)
+        save(path / "status.json", statuses)
+        save(path / "processes.json", after)
+        save(
+            path / "retirement.json",
+            {"epochs": sorted(epochs), "stages": stages, "paused": paused},
+        )
+        if any(
+            stage in ("destroying", "released")
+            for seq in stages.values()
+            for stage in seq
+        ):
+            raise RuntimeError("Unsafe retirement without replacement")
+        if (
+            time.monotonic() >= deadline - FAILURE_GRACE_SECONDS
+            and len(terminal) == len(survivors)
+            and stages == {rank: ["prepared", "retained"] for rank in expected_ranks}
+            and len(epochs) == 1
+        ):
+            if confirmed:
+                return
+            for slot in survivors:
+                if request(slot, "/afd/topology", targets[slot.name]) != (200, failed):
+                    raise RuntimeError(f"{slot.name} failed terminal replay")
+            confirmed = True
+        time.sleep(1)
+    raise TimeoutError("Missing failed status or retained-window evidence")
+
+
 def recover(
     args: argparse.Namespace,
     case: str,
@@ -736,9 +830,37 @@ def recover(
         for task in pending:
             task.result()
         store = targets[victim]["target"]
-        processes[victim] = launch(
-            args, slots[victim], store["host"], path, store["port"], change
-        )
+        if case != "timeout-F1":
+            processes[victim] = launch(
+                args, slots[victim], store["host"], path, store["port"], change
+            )
+        if case in FAILURE_CASES:
+            if case == "kill-F1":
+                replacement = processes[victim]
+                pid = replacement.pid
+                if (
+                    replacement.poll() is not None
+                    or pid <= 1
+                    or os.getsid(pid) != pid
+                    or os.getpgid(pid) != pid
+                ):
+                    raise RuntimeError("Replacement lost its private process group")
+                os.killpg(pid, signal.SIGKILL)
+                if replacement.wait(timeout=30) != -signal.SIGKILL:
+                    raise RuntimeError("Replacement did not exit by SIGKILL")
+                save(
+                    path / "injection.json",
+                    {"pid": pid, "exit": replacement.returncode},
+                )
+            verify_failure(
+                survivors,
+                processes,
+                before,
+                targets,
+                path,
+                time.monotonic() + FAILURE_CONTROL_SECONDS + FAILURE_GRACE_SECONDS,
+            )
+            return before
         readiness = pool.submit(await_ready, slots, processes, path, deadline, change)
         for name, (_, future) in streams.items():
             reason = future.result(timeout=120)
@@ -759,6 +881,11 @@ def recover(
 
 
 def inside(args: argparse.Namespace) -> None:
+    digest = hashlib.sha256((ROOT / SCRIPT).read_bytes()).hexdigest()
+    if digest != os.environ.get("AFD_DRIVER_SHA256"):
+        raise RuntimeError("A3 driver differs from host; rebuild the image")
+    if args.mode == "pull" and os.environ.get("AFD_PUSH_ONLY") == "1":
+        raise RuntimeError("MegaPull needs a full build without --push-only")
     if not RESULTS.is_dir() or not Path("/model/config.json").is_file():
         raise RuntimeError("Use the run subcommand on the A3 Docker host")
     ip = config_environment(args.interface, args.devices)
@@ -766,6 +893,11 @@ def inside(args: argparse.Namespace) -> None:
     processes: dict[str, subprocess.Popen] = {}
     passed: list[str] = []
     report: dict[str, Any] = {
+        "driver_sha256": digest,
+        "push_only": os.environ.get("AFD_PUSH_ONLY") == "1",
+        "control_timeout_s": FAILURE_CONTROL_SECONDS
+        if args.cases[0] in FAILURE_CASES
+        else args.timeout,
         "mode": args.mode,
         "ip": ip,
         "cases": args.cases,
@@ -790,7 +922,8 @@ def inside(args: argparse.Namespace) -> None:
         for name, slot in slots.items():
             target = slot.target(ip, INITIAL_STORE_PORT + 1, len(args.devices))
             invalid: dict[str, tuple[dict, int]] = {
-                "missing": ({}, 422),
+                "missing": ({}, 400),
+                "empty": ({"target": {}}, 400),
                 "remove": ({"target": None}, 409),
                 "resize": ({"target": {**target, "num_ffn_ranks": 2}}, 409),
             }
@@ -816,7 +949,7 @@ def inside(args: argparse.Namespace) -> None:
             path.mkdir()
             targets = topology(slots, ip, INITIAL_STORE_PORT + i)
             before = recover(args, case, slots, processes, before, targets, path)
-            if answers(slots, path, "after") != baseline:
+            if case not in FAILURE_CASES and answers(slots, path, "after") != baseline:
                 raise RuntimeError(f"Output differs from cold baseline after {case}")
             passed.append(case)
             save(summary, report)
@@ -854,6 +987,9 @@ def main() -> None:
     )
     image.add_argument(
         "--base-image", help="Defaults to the digest in docs/installation.md"
+    )
+    image.add_argument(
+        "--push-only", action="store_true", help="Exclude A3 MegaPull kernels"
     )
     host = commands.add_parser(
         "run", help="Start one fresh container and run the selected cases"
@@ -893,15 +1029,18 @@ def main() -> None:
         sub.add_argument(
             "--cases",
             nargs="+",
-            choices=("cold", *CASES),
+            choices=("cold", *CASES, *FAILURE_CASES),
             default=["F1", "A1"],
             help="Stop one service per case. Use cold alone for startup only.",
         )
     args = parser.parse_args()
     if args.action == "build":
         build(args)
-    elif args.timeout <= 0 or ("cold" in args.cases and len(args.cases) > 1):
-        parser.error("Use a positive timeout and specify cold only on its own")
+    elif args.timeout <= 0 or (
+        len(args.cases) > 1
+        and any(case in ("cold", *FAILURE_CASES) for case in args.cases)
+    ):
+        parser.error("Use a positive timeout and run cold or a failed round on its own")
     elif args.action == "run":
         docker_run(args)
     else:

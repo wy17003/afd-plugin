@@ -2,12 +2,19 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
+ARG BASE_IMAGE
 
 SHELL ["/bin/bash", "-c"]
 WORKDIR /opt/afd-plugin
 # Keep native compilation cached across changes to the Python runtime or tests.
 COPY LICENSE README.md MANIFEST.in pyproject.toml setup.py ./
 COPY csrc/npu/ ./csrc/npu/
+ARG AFD_PUSH_ONLY=0
+ENV AFD_PUSH_ONLY=${AFD_PUSH_ONLY}
+LABEL afd.recovery.push-only=${AFD_PUSH_ONLY} afd.recovery.base=${BASE_IMAGE}
+RUN if [[ "$AFD_PUSH_ONLY" == 1 ]]; then \
+        python -c 'import json, pathlib; p = pathlib.Path("csrc/npu/ascend_kernels/operator_registry.json"); registry = json.loads(p.read_text()); ops = registry["soc_versions"]["ascend910_93"]; ops.remove("afd_mega_moe_pull_native"); ops.remove("afd_mega_moe_comm"); p.write_text(json.dumps(registry))'; \
+    fi
 COPY afd_plugin/__init__.py ./afd_plugin/
 RUN set -e; \
     for env in /usr/local/Ascend/{cann,ascend-toolkit}/set_env.sh; do \

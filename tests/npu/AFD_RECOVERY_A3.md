@@ -230,7 +230,7 @@ PY
 3. 三个健康端并行接收 POST，检查 `*.topology.json` 和 `*.accepted.json`。首次受理和原样重试均为 `202 pending`，GET 为 `200 pending`，同 ID 不同目标为 409。存活 A 的 `*.paused.json` 应记录 `503 AFD service paused`。
 4. 目标旧进程组退出后立即在原槽位、原端口拉起替换端，携带新 Store 和本轮 UUID。替换端不接收本轮 POST。不能在启动替换端之前等待其余三端就绪。
 5. 四端 GET 结果仅含本轮 `change_id` 和 `status`。所有实例就绪后，存活端原样重试返回 `200 ready`。核对 `status.json`、`processes.json`，比较 `00-cold/*.first.json` 与本轮 `*.after.json`。
-6. 检查 `00-cold/rejections.json`：缺少目标返回 422，显式移出和变更 F 总数均返回 409，随后查询这些 UUID 均为 404。脚本在基线推理前执行这些检查。
+6. 检查 `00-cold/rejections.json`：缺少目标和空对象由 vLLM 返回 400，显式移出和变更 F 总数均返回 409，随后查询这些 UUID 均为 404。脚本在基线推理前执行这些检查。
 
 [AFDTopologyEndpoints](../../afd_plugin/entrypoints/serve/fault_tolerance/api_router.py)复用各自的 vLLM HTTP 端口。[AFDTopologyManager](../../afd_plugin/v1/fault_tolerance/manager.py)只控制本地 EngineCore。服务间无需转发拓扑。四端均使用 `CAMAsyncAFDConnector`、`async_dp=true`、TP1、eager、单 API、`TASK_QUEUE_ENABLE=0`，关闭异步调度、DBO、投机解码和 vLLM 原生容错。
 
@@ -266,6 +266,31 @@ A3 的 Pull 仍使用 `CAMAsyncAFDConnector`，四端一致设置 `ffn_mega_moe=
 | `F0` 或重复 `F1` | 不同专家分片正确，上一轮替换端能作为下一轮的健康端参与恢复 |
 
 流式用例证明故障发生在请求期间。若要确认命中了 `dispatch_send` 或 `combine_send` 的实际写入，还需要设备事件和 DMA 时间线。固定问答只检查输出稳定性。验收旧窗口安全时，对照设备时间线确认所有存活 rank 的最后一次旧写入完成，之后才能销毁旧通信组。另做一次隔离实验：在确认故障组退出后不启动替代实例，让存活端超过时限，检查 GET 为 `failed`、A 推理持续返回 503，且没有释放旧窗口。单凭 PID 和 HTTP 结果不能证明设备安全，也不能证明模型权重和原生并行组复用；需结合加载日志和通信组创建记录核对。
+
+### 6.1 Step 2.1 故障退出与复现
+
+已有 A3 记录覆盖同槽替换和流式中止。原实验使用带本地修改的镜像、挂载的驱动和独立的 B2 结果；替换端退出时驱动也随即停止，未观测到存活服务的失败终态。以下实验单独验收该路径，不将旧结果算作当前提交的复测。
+
+在干净的 Linux 检出上执行。沿用第 2 节变量，确认设备空闲、模型和已核实源码提交的基础镜像可用。若 CANN 的 Mega 激活头编译失败，用以下 Push 专用构建。它仅在镜像内排除两个 Mega 算子，无法运行 Pull。保留基础镜像 ID、构建日志、驱动摘要和各次运行的结果目录，勿挂载其他驱动。宿主与镜像内脚本 SHA-256 不一致时验证会中止。
+
+```bash
+set -euo pipefail
+test -z "$(git status --porcelain)"
+git rev-parse HEAD | tee "$OUT/commit.txt"
+docker image inspect "$BASE" --format '{{.Id}}' | tee "$OUT/base-image.txt"
+IMAGE="afd-a3:push-$(git rev-parse --short HEAD)"
+python3 "$A3" build --push-only --base-image "$BASE" --image "$IMAGE" 2>&1 | tee "$OUT/build-push.log"
+run=(python3 -u "$A3" run --image "$IMAGE" --model "$MODEL" --devices "$DEVICES" --mode push)
+"${run[@]}" --cases F1 A1 --out "$OUT/recheck"
+"${run[@]}" --skip-b2 --cases stream-F1 stream-A1 --out "$OUT/recheck-stream"
+for case in timeout-F1 kill-F1; do
+    "${run[@]}" --skip-b2 --cases "$case" --out "$OUT/$case"
+done
+```
+
+每个负向用例独占容器。前者不启动替代 F1，后者启动后立即终止其独立进程组并记录 `injection.json`。只对存活端验收：60 秒控制时限后，在额外 60 秒内，三个实例均应返回同一 UUID 的 `failed`，原样重试返回 200 和相同结果。脚本再次查询，核对存活进程身份、两个 A 持续返回 503，以及所有存活 rank 在同一旧 epoch 下仅出现 `prepared`、`retained`。查看 `01-*/status.json`、`processes.json`、`retirement.json` 和 `00-cold/*.log`。负向用例只有在上述条件满足后才将驱动的 `summary.json` 标为 `passed`。
+
+设备侧还需采集各 rank 的 CANN/HCCL 时间线，关联同一 UUID、旧 epoch 和设备。核对旧 dispatch/combine 最后一次远端写入已完成，再发生旧组销毁。若只能看到主机调用或缺少远端完成事件，记录为未确认。环境变更时重跑第 1 节采集并附带 profiler 版本、驱动与固件版本、DIE 拓扑及采集配置。
 
 ## 7. 快速定位和重跑
 
