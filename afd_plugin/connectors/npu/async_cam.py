@@ -465,6 +465,15 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         )
         signature = self._session.signature_prefix + signature
         startup.initialize(store, signature)
+        if startup.deadline is not None:
+            # Survivors reach rebuild only after all local workers synchronized.
+            # A new process has no old window; its predecessor has exited.
+            previous = (
+                None
+                if startup is self.graph_startup
+                else self.graph_startup.session_epoch
+            )
+            startup.confirm_retirement(previous, startup.deadline)
         if startup.mode == "full":
             if self.max_num_batched_tokens // self.tp_size > CAM_MAX_SOURCE_ROWS:
                 raise ValueError(

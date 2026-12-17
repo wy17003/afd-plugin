@@ -108,13 +108,15 @@ without the plugin retain their existing behavior.
 Each service owns one `AFDTopologyManager` on its API event loop. The manager
 tracks topology changes and addresses the local EngineCores directly through
 vLLM's async client. It retains targets, results and Store addresses for the
-frontend lifetime. Motor sends the ordered slots to each surviving service.
-Before pausing admission, the manager checks
-unique IDs, role totals, the local rank interval and the replacement slot.
-Subsequent rounds preserve the last accepted service layout.
-Retrying an identical target returns its existing status. A different target
-under the same ID, a reused Store address, a stale predecessor or a new
-command during a pending or failed round causes a conflict.
+frontend lifetime. The launcher persists group assignments, confirms failed
+process exit and owns traffic and retries. The manager accepts only an
+unchanged local assignment and a fresh Store. It compares the role-specific
+offset and both worker counts against the validated startup layout. It never
+requests peer identities or orders UUIDs. Removal and resizing are conflicts.
+An identical retry returns the recorded result, including for a replacement
+initialized from startup arguments. A different target under the same ID or
+a competing change while pending or failed returns 409. Phase and error
+details remain local.
 
 The manager checks each reply against the ordered local ranks starting at zero.
 The worker control channel filters stale PIDs and generations. Preparation completes

@@ -9,6 +9,7 @@ from afd_plugin.v1.fault_tolerance.manager import (
     AFDTopologyManager,
     TopologyConflictError,
 )
+from afd_plugin.v1.fault_tolerance.topology import FFNTarget, TargetTopology
 from tests.unit.fakes.fault_tolerance import (
     CHANGE,
     NEXT,
@@ -55,24 +56,18 @@ async def test_retries_share_one_deadline_and_never_replay_retired_changes(core)
     assert change.status == "pending"
     assert not manager.accepting_requests
     now += 10
-    following = target(
-        change_id=NEXT,
-        previous_change_id=CHANGE,
-        store_endpoint={"host": "a0", "port": 12503},
-    )
+    following = target(change_id=NEXT, port=12503)
     assert manager.on_topology(target()) == change
     with pytest.raises(TopologyConflictError):
-        manager.on_topology(target(replacement=11))
-    with pytest.raises(TopologyConflictError, match="latest ready"):
+        manager.on_topology(target(port=12503))
+    with pytest.raises(TopologyConflictError, match="not ready"):
         manager.on_topology(following)
     core.release.set()
     await core.finished.wait()
     assert manager.accepting_requests
     assert manager.get_change(CHANGE).status == "ready"
-    with pytest.raises(TopologyConflictError, match="latest ready"):
-        manager.on_topology(following.model_copy(update={"previous_change_id": None}))
     with pytest.raises(TopologyConflictError, match="new Store"):
-        manager.on_topology(target(change_id=NEXT, previous_change_id=CHANGE))
+        manager.on_topology(target(change_id=NEXT))
     core.finished.clear()
     manager.on_topology(following)
     assert manager.on_topology(target()).status == "ready"
@@ -88,18 +83,10 @@ async def test_retries_share_one_deadline_and_never_replay_retired_changes(core)
 @pytest.mark.parametrize(
     "fields",
     [
-        {"replacement": 10},
-        {"replacement": 42},
-        {"afd": {"role": "attention", "dp_rank_offset": 2}},
-        {"ffn": [{"instance_id": 16, "ranks": 2}, {"instance_id": 17, "ranks": 2}]},
-        {"ffn": [{"instance_id": 10, "ranks": 1}, {"instance_id": 17, "ranks": 2}]},
-        {
-            "attention": [
-                {"instance_id": 11, "ranks": 1},
-                {"instance_id": 10, "ranks": 2},
-            ]
-        },
-        {"store_endpoint": {"host": "a0", "port": 12501}},
+        {"num_attention_ranks": 4},
+        {"num_ffn_ranks": 2},
+        {"dp_rank_offset": 1},
+        {"port": 12501},
     ],
 )
 async def test_conflicts_leave_admission_open(manager, fields):
@@ -109,20 +96,25 @@ async def test_conflicts_leave_admission_open(manager, fields):
     assert manager.get_change(CHANGE) is None
 
 
-async def test_motor_supplies_remote_slots_on_first_recovery(manager, core):
+async def test_replacement_can_survive_the_next_change(core):
+    config = parse_afd_config(service_config(replacement=True))
+    manager = await AFDTopologyManager.connect(config, 2, core)
     core.release.set()
-    remote = [{"instance_id": 30, "ranks": 2}, {"instance_id": 31, "ranks": 1}]
-    manager.on_topology(target(ffn=remote, replacement=31))
     await core.finished.wait()
-    assert manager.get_change(CHANGE).status == "ready"
-    with pytest.raises(TopologyConflictError, match="service slots"):
-        manager.on_topology(
-            target(
-                change_id=NEXT,
-                previous_change_id=CHANGE,
-                store_endpoint={"host": "a0", "port": 12503},
-            )
-        )
+    assignment = {
+        "host": "a0",
+        "port": 12502,
+        "num_attention_ranks": 3,
+        "num_ffn_ranks": 3,
+        "ep_rank_offset": 1,
+    }
+    startup = TargetTopology(change_id=CHANGE, target=FFNTarget(**assignment))
+    assert manager.on_topology(startup).status == "ready"
+    core.finished.clear()
+    assignment["port"] = 12503
+    manager.on_topology(TargetTopology(change_id=NEXT, target=FFNTarget(**assignment)))
+    await core.finished.wait()
+    assert manager.get_change(NEXT).status == "ready"
     assert manager.accepting_requests
 
 

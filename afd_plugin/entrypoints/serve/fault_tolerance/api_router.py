@@ -5,10 +5,11 @@
 from __future__ import annotations
 
 from argparse import Namespace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
+from pydantic import BaseModel
 from starlette._utils import get_route_path
 from starlette.datastructures import State
 from starlette.responses import JSONResponse
@@ -17,7 +18,6 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from afd_plugin.config import parse_optional_afd_config, validate_recovery_runtime
 from afd_plugin.v1.fault_tolerance.manager import (
     AFDTopologyManager,
-    Change,
     TopologyConflictError,
 )
 from afd_plugin.v1.fault_tolerance.topology import TargetTopology
@@ -26,6 +26,11 @@ if TYPE_CHECKING:
     from vllm.engine.protocol import EngineClient
     from vllm.tasks import SupportedTask
     from vllm.v1.engine.async_llm import AsyncLLM
+
+
+class ChangeResult(BaseModel):
+    change_id: UUID
+    status: Literal["pending", "ready", "failed"]
 
 
 class _Admission:
@@ -82,23 +87,23 @@ class AFDTopologyEndpoints:
             target: TargetTopology,
             response: Response,
             manager: AFDTopologyManager = manager_dep,
-        ) -> Change:
+        ) -> ChangeResult:
             try:
                 change = manager.on_topology(target)
             except TopologyConflictError as exc:
                 raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
             if change.status != "pending":
                 response.status_code = status.HTTP_200_OK
-            return change
+            return ChangeResult(change_id=change.change_id, status=change.status)
 
         @app.get("/afd/changes/{change_id}")
         async def query(
             change_id: UUID, manager: AFDTopologyManager = manager_dep
-        ) -> Change:
+        ) -> ChangeResult:
             change = manager.get_change(change_id)
             if change is None:
                 raise HTTPException(status.HTTP_404_NOT_FOUND, "Unknown AFD change")
-            return change
+            return ChangeResult(change_id=change.change_id, status=change.status)
 
     async def init_state(
         self, engine_client: EngineClient | None, state: State, args: Namespace

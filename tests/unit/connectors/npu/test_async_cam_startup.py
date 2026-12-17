@@ -127,6 +127,20 @@ def test_shared_failure_survives_compatibility_write_failure(monkeypatch):
         owners[-1].check_failure()
 
 
+def test_retirement_rejects_survivors_from_different_sessions():
+    owners = startup_world(1, 1)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        tasks = [
+            pool.submit(
+                owner.confirm_retirement, epoch, startup_module.time.monotonic() + 3
+            )
+            for epoch, owner in enumerate(owners, start=1)
+        ]
+        for task in tasks:
+            with pytest.raises(RuntimeError, match="retired session"):
+                task.result(timeout=4)
+
+
 def test_mixed_requested_modes_are_not_silently_downgraded():
     with pytest.raises(ValueError, match="same execution mode"):
         resolve_ffn_mode([full_plan(), FFNGraphPlan()])

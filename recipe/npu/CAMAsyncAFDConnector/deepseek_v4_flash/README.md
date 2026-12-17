@@ -177,6 +177,12 @@ and leave `afd_recovery` out of the plugin list for these commands.
 Run the [native receive cancellation check](../../../../tests/npu/README.md#push-receive-cancellation)
 in a separate launch.
 
+For a recovery run, enable the endpoint on all services from cold start.
+After the failed process tree exits, keep its model and rank interval and
+start only that slot with the new round UUID and Store. Send the
+[local target](../../../../docs/configuration.md#fixed-slot-recovery) to
+each survivor. No role changes its worker count or reloads surviving weights.
+
 ## Prefill/Decode deployment
 
 P uses the upstream worker, complete DSpark model and upstream KV transfer

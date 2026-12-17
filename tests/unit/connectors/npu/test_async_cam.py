@@ -432,6 +432,8 @@ def test_survivors_retire_once_and_verify_with_a_replacement(push_world, replace
     store = world.stores[f"afd_async_cam_{change_id}"]
     nonce = store.get("ffn_graph/nonce").decode()
     for rank in range(4):
+        marker = store.get(f"ffn_graph/{nonce}/quiescent/{rank}")
+        assert (marker == b"replacement") == (rank == replacement)
         assert store.get(f"ffn_graph/{nonce}/probe/{rank}") == b"ready"
     assert world.torch.routes == [[0, 4]] * 4
     assert sorted(name for name, _ in world.torch.ops.afd_ascend.calls) == [
@@ -534,6 +536,20 @@ def test_probe_transfer_error_fails_all_ranks(push_world, monkeypatch, op):
 
     push_world.run(verify)
     assert len(push_world.torch.destroyed) == 4
+
+
+def test_disagreeing_old_sessions_keep_all_windows(push_world):
+    members = push_world.members
+    sessions = [member.ffn_session() for member in members]
+    members[0].graph_startup.session_epoch += 1
+    with pytest.raises(RuntimeError, match="retired session"):
+        push_world.rebuild(str(uuid4()))
+    assert not push_world.torch.destroyed
+    for member, session in zip(members, sessions, strict=True):
+        assert member.ffn_session() is session
+        assert session.comm_args is not None
+        with pytest.raises(RuntimeError, match="Retain"):
+            member.close()
 
 
 @pytest.mark.parametrize("failure", ["group", "overlap", "destroy", "late"])

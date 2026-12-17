@@ -153,6 +153,22 @@ class AsyncCAMGraphStartup:
             self.check_failure()
             remaining_seconds(deadline)
 
+    def confirm_retirement(self, previous_epoch: int | None, deadline: float) -> None:
+        """Account for every potential writer before destroying any old window."""
+        assert self._store is not None
+        remaining_seconds(deadline)
+        self._publish(
+            "quiescent",
+            "replacement" if previous_epoch is None else str(previous_epoch),
+        )
+        keys = self._keys("quiescent", range(self.world_size))
+        self._wait(keys, deadline)
+        epochs = {self._store.get(key) for key in keys} - {b"replacement"}
+        if len(epochs) != 1 or b"0" in epochs:
+            raise RuntimeError("CAM survivors disagree on the retired session")
+        self.check_failure()
+        remaining_seconds(deadline)
+
     def _negotiate(self, plan: FFNGraphPlan | None, transport_signature: str) -> None:
         assert self._store is not None
         try:

@@ -7,16 +7,21 @@ from __future__ import annotations
 import logging
 import math
 import os
+import sys
 import time
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass
 from functools import partial
 from multiprocessing import Pipe
-from multiprocessing.connection import Connection
-from multiprocessing.reduction import DupFd
+from multiprocessing.reduction import ForkingPickler
 from threading import Thread
 from typing import TYPE_CHECKING, Literal, Protocol
+
+if sys.platform == "win32":
+    from multiprocessing.connection import PipeConnection as Connection
+else:
+    from multiprocessing.connection import Connection
 
 if TYPE_CHECKING:
     from vllm.v1.executor import Executor
@@ -95,15 +100,11 @@ def _run_worker_control(worker: RecoveryWorker, rank: int, channel: Connection) 
             return
 
 
-class _TransferredFD(Protocol):
-    def detach(self) -> int: ...
-
-
 def _start_worker_control(
-    worker: RecoveryWorker, rank: int, endpoint: _TransferredFD | Connection
+    worker: RecoveryWorker, rank: int, endpoint: bytes | Connection
 ) -> int:
     channel = (
-        endpoint if isinstance(endpoint, Connection) else Connection(endpoint.detach())
+        ForkingPickler.loads(endpoint) if isinstance(endpoint, bytes) else endpoint
     )
     # A successful startup probe must imply that the worker can receive
     # RECOVER. Bind its runner before the control thread or FFN loop starts.
@@ -135,14 +136,14 @@ class AFDWorkerControlChannel:
         """Run a single setup RPC before the engine accepts any traffic.
 
         vLLM MP broadcasts pickled arguments to an already spawned process.
-        DupFd transfers an authenticated, one-use descriptor handle, unlike
-        pickling a Connection's process-local file descriptor as an integer.
+        Use the multiprocessing pipe reducer to transfer a one-use handle
+        (DupFd on Linux) instead of pickling a process-local descriptor.
         The uni executor hands the endpoint to its own worker directly.
         """
         parent, child = Pipe()
         local = worker_pid == os.getpid()
         try:
-            endpoint = child if local else DupFd(child.fileno())
+            endpoint = child if local else bytes(ForkingPickler.dumps(child))
             pids = executor.collective_rpc(_start_worker_control, args=(rank, endpoint))
             if pids != [worker_pid]:
                 raise RuntimeError("unexpected AFD worker identity")

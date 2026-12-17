@@ -325,7 +325,9 @@ actual vendor library path. Missing source operators fail startup.
   experimental HTTP endpoints for TP1 eager AsyncPush and MegaPull.
   Rebuild both native components before following the
   [single-container recovery procedure](../../tests/npu/AFD_RECOVERY_A3.md).
-  Live CAM group recovery has not been qualified on A3.
+  Keep rank totals and offsets fixed. Each survivor receives its own target;
+  the replacement starts with the round UUID and new Store. The updated
+  retirement handshake still needs A3 qualification.
 - Attention is eager except for the DeepSeek-V4 native decode graph profile above.
   FFN FULL targets homogeneous W4A8 or W8A8 layers on A3/910C;
   see [supported configuration](../design/npu/async_ffn_runtime.md#selection-and-startup)

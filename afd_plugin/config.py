@@ -213,6 +213,12 @@ def afd_config_from_mapping(
             f"AFD config must be a mapping, got {type(raw).__name__}",
         )
     normalized, connector_extra_config = _normalize_mapping(raw)
+    change_id = normalized.get("change_id")
+    if isinstance(change_id, str):
+        try:
+            normalized["change_id"] = str(UUID(change_id))
+        except ValueError as exc:
+            raise ValueError("change_id must be a UUID string") from exc
     config = AFDConfig(**normalized, connector_extra_config=connector_extra_config)
 
     if validate:

@@ -44,7 +44,7 @@ Independent Async CAM service numbering for DeepSeek-V4 is experimental.
 The [recovery probe](design/module/connector_contracts.md#cam-session-recovery)
 checks HCCL round-trip completion and finite output. The
 [A3 procedure](../tests/npu/AFD_RECOVERY_A3.md) covers one Attention or one FFN
-failure per round for AsyncPush and MegaPull. Both still need hardware validation.
+failure per round for AsyncPush and MegaPull. The unified per-service protocol still needs hardware validation.
 
 Four-service A3 qualification on a CANN 9.3.0.P257 host with the W4A8 MTP
 checkpoint, TP1, eager execution, no speculative decoding: token-identical
@@ -54,7 +54,8 @@ tensor digests) with the EP weight filter on and off, and negative launch
 checks. DSpark, Attention TP2 and FULL are not covered.
 These results cover cold starts. The experimental
 [fixed-slot recovery path](configuration.md#fixed-slot-recovery) supports
-opt-in frontend and engine binding. NPU fault injection remains unverified.
+same-slot A or F replacement only. Healthy workers keep their weights and
+native groups. Resizing and expert redistribution are unsupported.
 The [unmatched receive test](../tests/npu/README.md#push-receive-cancellation)
 covers local polling only.
 

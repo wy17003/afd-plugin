@@ -120,8 +120,9 @@ def test_recovery_metadata_does_not_change_model_graph(mega):
     raw["connector_extra_config"] = {"ffn_mega_moe": mega, "dynamicQuant": 1}
     original = afd_config_from_mapping(raw)
     assert original.change_id is None and original.control_timeout_s == 30
-    raw.update(change_id="4ff3de0f-c22f-495e-9470-432cf18bf696", control_timeout_s="42")
+    raw.update(change_id="4FF3DE0F-C22F-495E-9470-432CF18BF696", control_timeout_s="42")
     replacement = afd_config_from_mapping(raw)
+    assert replacement.change_id == "4ff3de0f-c22f-495e-9470-432cf18bf696"
     assert replacement.control_timeout_s == 42
     assert replacement.compute_hash() == original.compute_hash()
 

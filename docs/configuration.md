@@ -77,7 +77,7 @@ existing service HTTP port. The intended deployment uses `--api-server-count 1`,
 two Attention and two FFN services with TP1, eager execution, local `uni`
 or `mp` executors, native vLLM fault tolerance disabled,
 and no DBO or ubatching. Use the existing AFD rank offsets and role totals.
-Motor supplies the ordered service slots with each topology request.
+The launcher owns membership, validates full rank coverage and serializes rounds.
 
 Restrict access to `/afd/topology` and `/afd/changes/` to Motor at the
 network or proxy boundary. The plugin does not authenticate these routes
@@ -93,32 +93,43 @@ traffic, each Attention rank must complete a round trip through every FFN
 rank with finite results within the recovery deadline. See the
 [A3 validation procedure](../tests/npu/AFD_RECOVERY_A3.md).
 
-Motor sends `POST /afd/topology` to each
-survivor. The following example targets the first Attention service.
+For a single failed service, pause group traffic and confirm termination of
+the entire failed process tree before starting its replacement. Allocate a
+fresh Store address and UUID. Send `POST /afd/topology` concurrently to each
+survivor with **only its own assignment**, for example:
 
 ```json
 {
   "change_id": "4ff3de0f-c22f-495e-9470-432cf18bf696",
-  "previous_change_id": null,
-  "attention": [{"instance_id": 10, "ranks": 2}, {"instance_id": 11, "ranks": 1}],
-  "ffn": [{"instance_id": 16, "ranks": 1}, {"instance_id": 17, "ranks": 2}],
-  "replacement": 17,
-  "store_endpoint": {"host": "a0", "port": 12502},
-  "afd": {"role": "attention", "dp_rank_offset": 0}
+  "target": {
+    "host": "a0",
+    "port": 12502,
+    "num_attention_ranks": 3,
+    "num_ffn_ranks": 3,
+    "dp_rank_offset": 0
+  }
 }
 ```
 
-Keep the ordered membership and rank counts fixed. Supply the receiver's
-role and offset, the ID of a different member being replaced, a fresh
-Store address and the last ready change ID (null for the first round).
-Launch the replacement with the same `change_id` and Store `host` and `port`
-in its own `afd` settings. It uses its original slot and skips cancellation.
+Counts are global worker totals. Include exactly one offset, even at zero:
+Attention uses `dp_rank_offset` (DP replicas), FFN uses `ep_rank_offset`
+(EP shards). The counts and offset must match startup. A missing or malformed
+target returns 422. Explicit `null` means removal and returns 409, as do
+changes to the assignment. These rejections do not pause inference.
 
-An accepted round returns HTTP 202. Retrying the same payload returns the
-current result. A conflict returns 409. Query `GET /afd/changes/{change_id}`
-for `pending`, `ready` or `failed`. Unknown IDs return 404. A service blocks
-new inference while pending or failed. Only restart routing after all four
-services report ready for the same change.
+Start the replacement in its original slot with the same new `host`, `port`
+and `change_id` in `afd`. Do not POST to it. Poll all services via
+`GET /afd/changes/{change_id}` as their HTTP endpoints become available.
+Both routes return only `change_id` and `status` on success. POST returns
+202 while pending, 200 on a terminal replay. Retry uncertain delivery with
+the identical body. A conflicting UUID assignment, reused Store or competing
+round returns 409. Unknown GET IDs return 404; retry transient unavailability
+within the deadline. UUIDs have no ordering.
+
+Resume routing only after every submission is confirmed and every target
+reports `ready` for this UUID. Keep traffic paused on `failed`, timeout or
+unresolved submission. Reconcile before retrying interrupted requests:
+already streamed tokens cannot be withdrawn.
 
 ## Compatibility aliases
 

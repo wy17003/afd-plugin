@@ -432,6 +432,16 @@ Survivors use the original deadline for a fresh Store, startup negotiation,
 process group and verification. The group name includes the change UUID.
 The HCCL backend supplies the communicator name for operators and for the
 [local window query](../../../afd_plugin/connectors/npu/async_cam_runtime/async_cam_window.py).
+Before creating the new group, each rank publishes a quiescence record on
+the new Store under the change UUID and session nonce. A survivor can enter
+this handshake only through rebuild after device synchronization and local
+engine preparation. It reports its old session epoch. A replacement reports
+no old session; the launcher has already confirmed its predecessor exited.
+With unchanged numbering this accounts for every old writer. Missing records,
+inconsistent survivor epochs or timeout prevent retirement. This assumes
+device synchronization drains prior remote writes; validate that guarantee
+on the target transport, including failure during dispatch or combine.
+
 Each survivor holds both groups until it has two valid disjoint ranges.
 It then destroys its own old group once and releases the old session after
 successful retirement. A replacement only joins the new group. A failed or

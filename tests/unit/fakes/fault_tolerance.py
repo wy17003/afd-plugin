@@ -9,17 +9,11 @@ from uuid import UUID
 
 import pytest
 
-from afd_plugin.v1.fault_tolerance.topology import Membership, TargetTopology
+from afd_plugin.v1.fault_tolerance.topology import TargetTopology
 from tests.unit.fakes.vllm_config import npu_vllm_config
 
 CHANGE = UUID("4ff3de0f-c22f-495e-9470-432cf18bf696")
 NEXT = UUID("bcfd1ced-2d6d-431a-9284-a49214cd9740")
-MEMBERS = Membership.model_validate(
-    {
-        "attention": [{"instance_id": 10, "ranks": 2}, {"instance_id": 11, "ranks": 1}],
-        "ffn": [{"instance_id": 16, "ranks": 1}, {"instance_id": 17, "ranks": 2}],
-    }
-)
 
 
 @pytest.fixture
@@ -47,16 +41,19 @@ def service_config(*, replacement=False):
     return config
 
 
-def target(**fields):
+def target(*, change_id=CHANGE, **fields):
     return TargetTopology.model_validate(
-        MEMBERS.model_dump()
-        | {
-            "change_id": CHANGE,
-            "replacement": 17,
-            "store_endpoint": {"host": "a0", "port": 12502},
-            "afd": {"role": "attention", "dp_rank_offset": 0},
+        {
+            "change_id": change_id,
+            "target": {
+                "host": "a0",
+                "port": 12502,
+                "num_attention_ranks": 3,
+                "num_ffn_ranks": 3,
+                "dp_rank_offset": 0,
+            }
+            | fields,
         }
-        | fields
     )
 
 

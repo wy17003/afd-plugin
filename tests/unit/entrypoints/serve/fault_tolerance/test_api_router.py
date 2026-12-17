@@ -51,17 +51,20 @@ async def test_survivor_gates_inference_while_control_routes_remain_available():
         ).status_code == 422
         response = await client.post("/afd/topology", json=body)
         assert response.status_code == 202
-        assert response.json()["status"] == "pending"
+        assert response.json() == {"change_id": str(CHANGE), "status": "pending"}
         await asyncio.wait_for(core.started.wait(), 5)
         assert (await client.post("/v1/completions")).status_code == 503
         assert (await client.get(path)).json() == response.json()
-        conflict = await client.post("/afd/topology", json=body | {"replacement": 11})
+        conflict = await client.post(
+            "/afd/topology", json=target(port=12503).model_dump(mode="json")
+        )
         assert conflict.status_code == 409
         core.release.set()
         await asyncio.wait_for(core.finished.wait(), 5)
         ready = (await client.get(path)).json()
-        assert ready["status"] == "ready"
-        assert (await client.post("/afd/topology", json=body)).json() == ready
+        assert ready == {"change_id": str(CHANGE), "status": "ready"}
+        replay = await client.post("/afd/topology", json=body)
+        assert replay.status_code == 200 and replay.json() == ready
         assert (await client.post("/v1/completions")).status_code == 200
 
     assert [msg[0] for msg in core.messages] == [
@@ -73,6 +76,33 @@ async def test_survivor_gates_inference_while_control_routes_remain_available():
     ]
 
 
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        ({}, 422),
+        ({"target": {}}, 422),
+        ({"target": None}, 409),
+        ({"ep_rank_offset": None}, 422),
+        ({"ep_rank_offset": 0}, 422),
+        ({"dp_rank_offset": False}, 422),
+        ({"port": 65536}, 422),
+        ({"num_ffn_ranks": 0}, 422),
+        ({"num_attention_ranks": 4}, 409),
+        ({"dp_rank_offset": 1}, 409),
+    ],
+)
+async def test_rejected_topology_does_not_pause_or_record_a_change(fields, expected):
+    body = {"change_id": str(CHANGE)}
+    if fields and "target" not in fields:
+        body["target"] = target().model_dump(mode="json")["target"] | fields
+    else:
+        body.update(fields)
+    async with await client_for(service_config()) as client:
+        assert (await client.post("/afd/topology", json=body)).status_code == expected
+        assert (await client.get(f"/afd/changes/{CHANGE}")).status_code == 404
+        assert (await client.post("/v1/completions")).status_code == 200
+
+
 @pytest.mark.parametrize("failure", [None, "afd_verify_replacement"])
 async def test_replacement_needs_worker_verification_before_inference(failure):
     core = PausedClient(fail_at=failure)
@@ -82,7 +112,7 @@ async def test_replacement_needs_worker_verification_before_inference(failure):
         core.release.set()
         await asyncio.wait_for(core.finished.wait(), 5)
         change = (await client.get(f"/afd/changes/{CHANGE}")).json()
-        assert change["phase"] == "startup"
+        assert set(change) == {"change_id", "status"}
         assert change["status"] == ("failed" if failure else "ready")
         assert (await client.post("/v1/completions")).status_code == (
             503 if failure else 200

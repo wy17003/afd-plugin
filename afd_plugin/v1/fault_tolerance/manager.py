@@ -14,8 +14,8 @@ from uuid import UUID
 from afd_plugin.config import AFDConfig, validate_recovery_config
 from afd_plugin.v1.fault_tolerance import RECOVER
 from afd_plugin.v1.fault_tolerance.topology import (
-    Assignment,
-    StoreEndpoint,
+    AttentionTarget,
+    FFNTarget,
     TargetTopology,
 )
 
@@ -48,16 +48,11 @@ class AFDTopologyManager:
         self._client = client
         self._generation = 0
         self._local_ranks = list(client.engine_ranks_managed)
-        self._assignment = Assignment(
-            role=config.role,
-            dp_rank_offset=config.dp_rank_offset,
-            ep_rank_offset=config.ep_rank_offset,
-        )
         self._config = config
-        self._stores = {StoreEndpoint(host=config.host, port=config.port)}
+        self._stores = {(config.host, config.port)}
         self._clock = clock
         self._timeout = config.control_timeout_s
-        self._targets: dict[UUID, TargetTopology] = {}
+        self._targets: dict[UUID, AttentionTarget | FFNTarget] = {}
         self._changes: dict[UUID, Change] = {}
         self._current = UUID(config.change_id) if config.change_id else None
         self._task: asyncio.Task[None] | None = None
@@ -85,6 +80,9 @@ class AFDTopologyManager:
             ranks = await client.call_utility_all_async("afd_recovery_rank")
         manager._check_ranks("afd_recovery_rank", ranks)
         if manager._current is not None:
+            manager._targets[manager._current] = manager._local_target(
+                config.host, config.port
+            )
             manager._start(Change(manager._current, "pending", "startup"))
         return manager
 
@@ -100,34 +98,46 @@ class AFDTopologyManager:
             self._expire(change_id)
         return self._changes.get(change_id)
 
-    def on_topology(self, target: TargetTopology) -> Change:
+    def _local_target(self, host: str, port: int) -> AttentionTarget | FFNTarget:
+        config = self._config
+        if config.is_attention_server:
+            assert config.dp_rank_offset is not None
+            return AttentionTarget(
+                host=host,
+                port=port,
+                num_attention_ranks=config.num_attention_ranks,
+                num_ffn_ranks=config.num_ffn_ranks,
+                dp_rank_offset=config.dp_rank_offset,
+            )
+        assert config.ep_rank_offset is not None
+        return FFNTarget(
+            host=host,
+            port=port,
+            num_attention_ranks=config.num_attention_ranks,
+            num_ffn_ranks=config.num_ffn_ranks,
+            ep_rank_offset=config.ep_rank_offset,
+        )
+
+    def on_topology(self, request: TargetTopology) -> Change:
         # No await between deduplication, closing admission and scheduling work.
-        change_id = target.change_id
+        change_id, target = request.change_id, request.target
         previous = self.get_change(change_id)
         if previous is not None:
-            if self._targets.get(change_id) != target:
+            if self._targets[change_id] != target:
                 raise TopologyConflictError("change_id already used for another target")
             return previous
-        if not self.accepting_requests or target.previous_change_id != self._current:
-            raise TopologyConflictError("previous change is not the latest ready round")
-        if target.afd != self._assignment:
-            raise TopologyConflictError("target changes the local slot assignment")
-        try:
-            local = target.local_member(self._config, len(self._local_ranks))
-        except ValueError as exc:
-            raise TopologyConflictError(str(exc)) from exc
-        # Cold starts and replacements know only their own rank interval.
-        # Once a round has succeeded, keep its ordered slots fixed.
-        if self._current is not None and self._current in self._targets:
-            current = self._targets[self._current]
-            if target.attention != current.attention or target.ffn != current.ffn:
-                raise TopologyConflictError("target changes the existing service slots")
-        peers = target.attention + target.ffn
-        if target.replacement not in {m.instance_id for m in peers if m != local}:
-            raise TopologyConflictError("replacement must identify a different member")
-        if target.store_endpoint in self._stores:
+        if not self.accepting_requests:
+            raise TopologyConflictError("current change is not ready")
+        if target is None:
+            raise TopologyConflictError("service removal is not supported")
+        endpoint = (target.host, target.port)
+        if target != self._local_target(*endpoint):
+            raise TopologyConflictError(
+                "recovery requires unchanged role counts and offset"
+            )
+        if endpoint in self._stores:
             raise TopologyConflictError("a new Store endpoint is required")
-        self._stores.add(target.store_endpoint)
+        self._stores.add(endpoint)
         self._targets[change_id] = target
         self._current = change_id
         return self._start(Change(change_id, "pending", "prepare"))
@@ -199,7 +209,7 @@ class AFDTopologyManager:
                 await self._prepare(change_id)
                 change = replace(change, phase="rebuild")
                 self._changes[change_id] = change
-                store = self._targets[change_id].store_endpoint
+                store = self._targets[change_id]
                 await self._call_all("afd_rebuild", *args, store.host, store.port)
                 await self._call_all("afd_resume", *args)
                 self._generation += 1
