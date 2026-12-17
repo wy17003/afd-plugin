@@ -9,10 +9,10 @@ The host and --dry-run paths only need the Python standard library.
 from __future__ import annotations
 
 import argparse
-import fcntl
 import http.client
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -28,6 +28,9 @@ from pathlib import Path
 from threading import Event
 from typing import Any
 from uuid import uuid4
+
+if sys.platform == "linux":
+    import fcntl
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = "tests/npu/afd_recovery_a3.py"
@@ -49,7 +52,12 @@ CANN_ENV = """for env in /usr/local/Ascend/{cann,ascend-toolkit}/set_env.sh; do
 done
 """
 PREFLIGHT = """
+import os
 from importlib import metadata
+from importlib.util import find_spec
+from pathlib import Path
+import json
+import subprocess
 import acl
 import setproctitle
 import torch
@@ -58,6 +66,19 @@ from afd_plugin.compat.npu.ops import ensure_afd_async_ops_available
 from afd_plugin.v1.worker.npu.recovery_streams import ensure_host_queue_drained
 for name in ("vllm", "vllm-ascend", "torch", "torch-npu", "vllm-afd-plugin"):
     print(name, metadata.version(name))
+for package in ("vllm", "vllm-ascend"):
+    dist = metadata.distribution(package)
+    direct = json.loads(dist.read_text("direct_url.json") or "{}")
+    revision = direct.get("vcs_info", {}).get("commit_id")
+    source = Path(find_spec(package.replace("-", "_")).origin).resolve().parent
+    if (source.parent / ".git").exists():
+        revision = subprocess.check_output(
+            ["git", "-C", str(source.parent), "rev-parse", "HEAD"], text=True
+        ).strip()
+    print(package, source, "revision", revision or "unknown", flush=True)
+    expected = os.environ[package.upper().replace("-", "_") + "_EXPECTED_REV"]
+    if revision and revision != expected:
+        raise RuntimeError(f"{package}: expected {expected}, found {revision}")
 print("Visible DIEs", torch.npu.device_count())
 assert torch.npu.is_available()
 assert callable(acl.rt.stream_abort)
@@ -69,20 +90,19 @@ ensure_afd_async_ops_available()
 @dataclass(frozen=True)
 class Slot:
     name: str
-    instance: int
     port: int
     offset: int
     devices: tuple[int, ...]
 
-    @property
-    def assignment(self) -> dict:
-        if self.name.startswith("A"):
-            return {"role": "attention", "dp_rank_offset": self.offset}
-        return {"role": "ffn", "ep_rank_offset": self.offset}
-
-    @property
-    def member(self) -> dict:
-        return {"instance_id": self.instance, "ranks": len(self.devices)}
+    def target(self, ip: str, port: int, device_count: int) -> dict:
+        offset = "dp_rank_offset" if self.name.startswith("A") else "ep_rank_offset"
+        return {
+            "host": ip,
+            "port": port,
+            "num_attention_ranks": device_count - 4,
+            "num_ffn_ranks": 4,
+            offset: self.offset,
+        }
 
     @property
     def visible(self) -> str:
@@ -95,24 +115,20 @@ def layout(devices: tuple[int, ...]) -> dict[str, Slot]:
     return {
         slot.name: slot
         for slot in (
-            Slot("A0", 10, 7100, 0, devices[:width]),
-            Slot("A1", 11, 7102, width, devices[width : 2 * width]),
-            Slot("F0", 16, 7101, 0, devices[-4:-2]),
-            Slot("F1", 17, 7103, 2, devices[-2:]),
+            Slot("A0", 7100, 0, devices[:width]),
+            Slot("A1", 7102, width, devices[width : 2 * width]),
+            Slot("F0", 7101, 0, devices[-4:-2]),
+            Slot("F1", 7103, 2, devices[-2:]),
         )
     }
 
 
-def topology(
-    slots: dict[str, Slot], victim: str, previous: str | None, ip: str, port: int
-) -> dict:
+def topology(slots: dict[str, Slot], ip: str, port: int) -> dict:
+    count = sum(len(slot.devices) for slot in slots.values())
+    change = str(uuid4())
     return {
-        "change_id": str(uuid4()),
-        "previous_change_id": previous,
-        "attention": [slots[name].member for name in ("A0", "A1")],
-        "ffn": [slots[name].member for name in ("F0", "F1")],
-        "replacement": slots[victim].instance,
-        "store_endpoint": {"host": ip, "port": port},
+        name: {"change_id": change, "target": slot.target(ip, port, count)}
+        for name, slot in slots.items()
     }
 
 
@@ -124,13 +140,10 @@ def launch_command(
     change: str | None = None,
 ) -> list[str]:
     afd = {
-        **slot.assignment,
+        **slot.target(ip, port, len(args.devices)),
+        "role": "attention" if slot.name.startswith("A") else "ffn",
         "connector": "CAMAsyncAFDConnector",
         "async_dp": True,
-        "host": ip,
-        "port": port,
-        "num_attention_ranks": len(args.devices) - 4,
-        "num_ffn_ranks": 4,
         "compute_gate_on_attention": True,
         "connector_extra_config": {
             "dynamicQuant": 1,
@@ -170,9 +183,21 @@ def launch_command(
 
 
 def build(args: argparse.Namespace) -> None:
+    installation = (
+        (ROOT / "docs/installation.md").read_text(encoding="utf-8").splitlines()
+    )
+    pins = {}
+    for name in ("vLLM", "vLLM-Ascend"):
+        row = next(
+            line
+            for line in installation
+            if line.startswith(f"| {name} |") and "commit" in line
+        )
+        (revision,) = re.findall(r"[0-9a-f]{40}", row)
+        pins[name.upper().replace("-", "_")] = revision
     base = args.base_image or next(
         line
-        for line in (ROOT / "docs/installation.md").read_text().splitlines()
+        for line in installation
         if line.startswith("quay.io/ascend/vllm-ascend@sha256:")
     )
     rev = subprocess.check_output(
@@ -189,6 +214,10 @@ def build(args: argparse.Namespace) -> None:
         f"BASE_IMAGE={base}",
         "--build-arg",
         f"AFD_REV={rev}",
+        "--build-arg",
+        f"VLLM_EXPECTED_REV={pins['VLLM']}",
+        "--build-arg",
+        f"VLLM_ASCEND_EXPECTED_REV={pins['VLLM_ASCEND']}",
         "-t",
         args.image,
         ".",
@@ -301,26 +330,25 @@ def preview(args: argparse.Namespace) -> None:
             f"ASCEND_RT_VISIBLE_DEVICES={slot.visible}",
             shlex.join(launch_command(args, slot, ip)),
         )
-    previous = None
     for i, case in enumerate(args.cases, 1):
         if case == "cold":
             return
         victim = case.split("-")[-1]
         port = INITIAL_STORE_PORT + i
-        target = topology(slots, victim, previous, ip, port)
-        previous = target["change_id"]
+        targets = topology(slots, ip, port)
+        change = targets[victim]["change_id"]
         print(f"{case}: stop {victim}")
-        for name, slot in slots.items():
+        for name in slots:
             if name != victim:
                 print(
                     name,
                     "POST /afd/topology",
-                    json.dumps({**target, "afd": slot.assignment}),
+                    json.dumps(targets[name]),
                 )
         print(
             "restart",
             victim,
-            shlex.join(launch_command(args, slots[victim], ip, port, previous)),
+            shlex.join(launch_command(args, slots[victim], ip, port, change)),
         )
 
 
@@ -328,11 +356,18 @@ def save(path: Path, value: Any) -> None:
     path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n")
 
 
+def interface_address(interface: str) -> str:
+    if sys.platform == "linux":
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            # Linux SIOCGIFADDR. All services share this network namespace.
+            addr = fcntl.ioctl(sock, 0x8915, struct.pack("256s", interface.encode()))
+            return socket.inet_ntoa(addr[20:24])
+    else:
+        raise RuntimeError("A3 execution requires a Linux container")
+
+
 def config_environment(interface: str, devices: tuple[int, ...]) -> str:
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        # Linux SIOCGIFADDR. All services live in this one network namespace.
-        addr = fcntl.ioctl(sock, 0x8915, struct.pack("256s", interface.encode()))
-        ip = socket.inet_ntoa(addr[20:24])
+    ip = interface_address(interface)
     vendor = ROOT / "afd_plugin/_cann_ops_custom/vendors/afd-plugin"
     lib = vendor / "op_api/lib"
     os.environ.update(
@@ -477,6 +512,8 @@ def group_members(leader: int) -> dict[int, tuple[int, str]]:
 
 
 def identity(process: subprocess.Popen, slot: Slot) -> dict:
+    if sys.platform != "linux":
+        raise RuntimeError("Process group tracking requires Linux")
     pid = process.pid
     if (
         process.poll() is not None
@@ -534,7 +571,6 @@ def await_ready(
     path: Path,
     deadline: float,
     change: str | None = None,
-    victim: str | None = None,
 ) -> dict:
     query = f"/afd/changes/{change or uuid4()}"
     pending = set(slots)
@@ -565,17 +601,20 @@ def await_ready(
                 if code != 404 or error_detail(data) != "Unknown AFD change":
                     raise RuntimeError(f"{name} recovery endpoint unavailable")
             else:
+                if code in (404, 503):
+                    continue
                 if (
                     code != 200
-                    or data.get("change_id") != change
-                    or data["status"] == "failed"
+                    or set(data) != {"change_id", "status"}
+                    or data["change_id"] != change
                 ):
-                    raise RuntimeError(f"{name} failed recovery: HTTP {code} {data}")
+                    raise RuntimeError(
+                        f"{name} invalid recovery response: HTTP {code} {data}"
+                    )
                 if data["status"] == "pending":
                     continue
-                phase = "startup" if name == victim else "rebuild"
-                if data["status"] != "ready" or data["phase"] != phase:
-                    raise RuntimeError(f"Unexpected {name} change: {data}")
+                if data["status"] != "ready":
+                    raise RuntimeError(f"{name} failed recovery: {data}")
             pending.remove(name)
         if pending:
             time.sleep(1)
@@ -606,17 +645,36 @@ def answers(slots: dict[str, Slot], path: Path, label: str) -> dict:
     return outputs
 
 
-def notify(slot: Slot, target: dict, path: Path) -> None:
-    payload = {**target, "afd": slot.assignment}
+def notify(slot: Slot, payload: dict, path: Path, deadline: float) -> None:
     save(path / f"{slot.name}.topology.json", payload)
-    code, data = request(slot, "/afd/topology", payload)
+    expected = {"change_id": payload["change_id"], "status": "pending"}
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"Unconfirmed submission to {slot.name}")
+        try:
+            code, data = request(
+                slot, "/afd/topology", payload, timeout=min(5, remaining)
+            )
+        except (OSError, http.client.HTTPException):
+            time.sleep(0.5)
+            continue
+        if code != 503:
+            break
+        time.sleep(0.5)
     save(path / f"{slot.name}.accepted.json", {"http": code, "body": data})
-    if (
-        code != 202
-        or data.get("change_id") != target["change_id"]
-        or data["status"] != "pending"
-    ):
+    if (code, data) != (202, expected):
         raise RuntimeError(f"{slot.name} rejected topology: HTTP {code} {data}")
+    if request(slot, "/afd/topology", payload) != (202, expected):
+        raise RuntimeError(f"{slot.name} failed pending replay")
+    if request(slot, f"/afd/changes/{payload['change_id']}") != (200, expected):
+        raise RuntimeError(f"{slot.name} not pending before replacement")
+    conflicting = {
+        **payload,
+        "target": {**payload["target"], "port": INITIAL_STORE_PORT},
+    }
+    if request(slot, "/afd/topology", conflicting)[0] != 409:
+        raise RuntimeError(f"{slot.name} accepted a conflicting assignment")
     if slot.name.startswith("A"):
         code, data = request(slot, "/v1/completions", REQUEST)
         save(path / f"{slot.name}.paused.json", {"http": code, "body": data})
@@ -632,13 +690,16 @@ def recover(
     slots: dict[str, Slot],
     processes: dict[str, subprocess.Popen],
     before: dict,
-    target: dict,
+    targets: dict,
     path: Path,
 ) -> dict:
     victim = case.split("-")[-1]
     lost = processes[victim]
+    if sys.platform != "linux":
+        raise RuntimeError("Fault injection requires a Linux container")
     survivors = [slot for name, slot in slots.items() if name != victim]
-    save(path / "target.json", target)
+    change = targets[victim]["change_id"]
+    save(path / "target.json", targets)
     current = {name: identity(processes[name], slot) for name, slot in slots.items()}
     save(path / "before.json", current)
     if current != before:
@@ -660,29 +721,36 @@ def recover(
             raise RuntimeError("Target changed before injection")
         if any(future.done() for _, future in streams.values()):
             raise RuntimeError("Generation ended before fault injection")
-        print(f"SIGKILL {victim} pgid={lost.pid}, change_id={target['change_id']}")
+        print(f"SIGKILL {victim} pgid={lost.pid}, change_id={change}")
         os.killpg(lost.pid, signal.SIGKILL)
         deadline = time.monotonic() + args.timeout
-        pending = [pool.submit(notify, slot, target, path) for slot in survivors]
-        for task in pending:
-            task.result()
         lost.wait(timeout=30)
         while group_members(lost.pid):
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"Old {victim} group still present")
             time.sleep(0.5)
-        store = target["store_endpoint"]
+        pending = [
+            pool.submit(notify, slot, targets[slot.name], path, deadline)
+            for slot in survivors
+        ]
+        for task in pending:
+            task.result()
+        store = targets[victim]["target"]
         processes[victim] = launch(
-            args, slots[victim], store["host"], path, store["port"], target["change_id"]
+            args, slots[victim], store["host"], path, store["port"], change
         )
+        readiness = pool.submit(await_ready, slots, processes, path, deadline, change)
         for name, (_, future) in streams.items():
             reason = future.result(timeout=120)
             print(name, "old stream", reason)
             expected = "disconnected" if name == victim else "abort"
             if reason != expected:
                 raise RuntimeError(f"{name} expected {expected}, got {reason}")
-    after = await_ready(slots, processes, path, deadline, target["change_id"], victim)
+        after = readiness.result()
     for slot in survivors:
+        reply = request(slot, "/afd/topology", targets[slot.name])
+        if reply != (200, {"change_id": change, "status": "ready"}):
+            raise RuntimeError(f"{slot.name} failed terminal replay: {reply}")
         if before[slot.name] != after[slot.name]:
             raise RuntimeError(f"Survivor restarted: {slot.name}")
     if before[victim]["leader"] == after[victim]["leader"]:
@@ -718,24 +786,38 @@ def inside(args: argparse.Namespace) -> None:
         for slot in slots.values():
             processes[slot.name] = launch(args, slot, ip, cold)
         before = await_ready(slots, processes, cold, time.monotonic() + args.timeout)
+        rejections = {}
+        for name, slot in slots.items():
+            target = slot.target(ip, INITIAL_STORE_PORT + 1, len(args.devices))
+            invalid: dict[str, tuple[dict, int]] = {
+                "missing": ({}, 422),
+                "remove": ({"target": None}, 409),
+                "resize": ({"target": {**target, "num_ffn_ranks": 2}}, 409),
+            }
+            for label, (body, expected) in invalid.items():
+                change = str(uuid4())
+                code, _ = request(slot, "/afd/topology", {"change_id": change, **body})
+                rejections[f"{name}.{label}"] = code
+                if (
+                    code != expected
+                    or request(slot, f"/afd/changes/{change}")[0] != 404
+                ):
+                    raise RuntimeError(f"{name} failed {label} check: HTTP {code}")
+        save(cold / "rejections.json", rejections)
         baseline = answers(slots, cold, "first")
         if answers(slots, cold, "repeat") != baseline:
             raise RuntimeError("Unstable cold baseline, stopped before fault injection")
         passed.append("B1")
         save(summary, report)
-        previous = None
         for i, case in enumerate(args.cases, 1):
             if case == "cold":
                 break
             path = RESULTS / f"{i:02d}-{case}"
             path.mkdir()
-            target = topology(
-                slots, case.split("-")[-1], previous, ip, INITIAL_STORE_PORT + i
-            )
-            before = recover(args, case, slots, processes, before, target, path)
+            targets = topology(slots, ip, INITIAL_STORE_PORT + i)
+            before = recover(args, case, slots, processes, before, targets, path)
             if answers(slots, path, "after") != baseline:
                 raise RuntimeError(f"Output differs from cold baseline after {case}")
-            previous = target["change_id"]
             passed.append(case)
             save(summary, report)
         report["status"] = "passed"

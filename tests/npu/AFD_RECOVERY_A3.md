@@ -70,12 +70,12 @@ npu-smi info -t topo
 
 先确认本次分配的 **6 个 DIE** 空闲。按 A3 每卡两个 DIE 计，以下示例使用 **3 张物理卡**。核对 `Phy-ID` 和 `/dev/davinciN` 的对应关系，优先选同卡成对的 DIE。设备状态会变化，不要根据旧报告停掉别人的进程。若需要换设备，按表中顺序修改 `DEVICES`，后续命令会复用它。
 
-| 服务 | 实例 ID | DIE 示例 | 本地 DP | 角色内偏移 | CAM Rank | HTTP / DP RPC |
-| --- | ---: | --- | ---: | --- | --- | --- |
-| A0 | 10 | 0 | 1 | `dp_rank_offset=0` | 0 | 7100 / 17100 |
-| A1 | 11 | 1 | 1 | `dp_rank_offset=1` | 1 | 7102 / 17102 |
-| F0 | 16 | 2,3 | 2 | `ep_rank_offset=0` | 2,3 | 7101 / 17101 |
-| F1 | 17 | 4,5 | 2 | `ep_rank_offset=2` | 4,5 | 7103 / 17103 |
+| 服务 | DIE 示例 | 本地 DP | 角色内偏移 | CAM Rank | HTTP / DP RPC |
+| --- | --- | ---: | --- | --- | --- |
+| A0 | 0 | 1 | `dp_rank_offset=0` | 0 | 7100 / 17100 |
+| A1 | 1 | 1 | `dp_rank_offset=1` | 1 | 7102 / 17102 |
+| F0 | 2,3 | 2 | `ep_rank_offset=0` | 2,3 | 7101 / 17101 |
+| F1 | 4,5 | 2 | `ep_rank_offset=2` | 4,5 | 7103 / 17103 |
 
 按[模型结构](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/raw/main/config.json)，43 层、256 个路由专家的三块 4 bit 矩阵约占 `43 × 256 × 3 × 4096 × 2048 × 0.5 B = 129 GiB`。每个 FFN DIE 分一半约 64.5 GiB，超过 64 GiB 级设备容量。EP4 下每个 DIE 约 32.25 GiB，另需量化参数、工作区和通信窗口。6 DIE 是估算的最小尝试，实际峰值待测。
 
@@ -130,7 +130,7 @@ done
 SH
 ```
 
-对照[运行栈与镜像来源](../../docs/installation.md#ascend-npu-installation)检查架构、Python、vLLM、vLLM-Ascend、torch-npu 和 CANN。宿主机驱动版本无法代替镜像内的 CANN 版本。仅凭包版本无法确认源码提交完全一致。已决定使用本地候选时跳过下面两行。要复现仓库基线，或本地候选无法满足要求时，执行这两行。
+对照[运行栈与镜像来源](../../docs/installation.md#ascend-npu-installation)检查架构、Python、vLLM、vLLM-Ascend、torch-npu 和 CANN。宿主机驱动版本无法代替镜像内的 CANN 版本。仅凭包版本无法确认源码提交完全一致。驱动从安装指南提取两个源码提交并写入实验镜像。预检会检查可识别的 Git 工作树或安装元数据，发现不一致即停止。若记录为 `unknown`，需保留上游镜像构建记录佐证，不能凭版本号认定已对齐。已决定使用本地候选时跳过下面两行。要复现仓库基线，或本地候选无法满足要求时，执行这两行。
 
 ```bash
 BASE="$PINNED"
@@ -196,26 +196,28 @@ summary = read(root / "summary.json")
 if summary["status"] != "passed" or summary["passed"] != ["B2", "B1", "F1", "A1"]:
     raise SystemExit("Check summary.json before accepting this run")
 previous = read(root / "00-cold/processes.json")
-change_id = None
+seen_ids, seen_ports = set(), {12499}
 for case in ("01-F1", "02-A1"):
     folder = root / case
     before = read(folder / "before.json")
     after = read(folder / "processes.json")
     target = read(folder / "target.json")
     status = read(folder / "status.json")
-    if target["previous_change_id"] != change_id:
-        raise SystemExit("Broken change history")
-    change_id = target["change_id"]
+    ids = {entry["change_id"] for entry in target.values()}
+    ports = {entry["target"]["port"] for entry in target.values()}
+    if len(ids) != 1 or len(ports) != 1 or ids & seen_ids or ports & seen_ports:
+        raise SystemExit("Missing or reused UUID / Store")
+    seen_ids.update(ids)
+    seen_ports.update(ports)
+    change_id = ids.pop()
     changed = [name for name in before if before[name] != after[name]]
-    print(case, "changed", changed, "store", target["store_endpoint"]["port"])
+    print(case, "changed", changed, "store", ports.pop())
     if before != previous or changed != [case.split("-")[1]]:
         raise SystemExit("Unexpected process change")
     for name in ("A0", "A1", "F0", "F1"):
         item = status[name]
-        print(name, before[name]["leader"], "->", after[name]["leader"],
-              item["phase"], item["status"])
-        phase = "startup" if name in changed else "rebuild"
-        if (item["change_id"], item["phase"], item["status"]) != (change_id, phase, "ready"):
+        print(name, before[name]["leader"], "->", after[name]["leader"], item)
+        if item != {"change_id": change_id, "status": "ready"}:
             raise SystemExit("Incomplete topology change")
     previous = after
 PY
@@ -224,10 +226,11 @@ PY
 预期先看到 `01-F1 changed ['F1'] store 12500`，再看到 `02-A1 changed ['A1'] store 12501`。三端是 `rebuild ready`，替换端是 `startup ready`。如果需要逐条核对控制面，按以下顺序看每轮目录。
 
 1. 冷启动不传 `change_id`，由 A0 的 CAM Rank 0 在 `12499` 创建初始 Store。每轮脚本代行 Motor，记录 `before.json`，只向本次启动的目标进程组发送 `SIGKILL`。
-2. `target.json` 包含本轮 UUID、前驱 UUID、替换实例和新 Store。首轮替换实例 17，次轮替换实例 11，次轮 `previous_change_id` 等于首轮 `change_id`。
-3. 三个健康端各收到一次 `POST /afd/topology`。查看 `*.topology.json` 和 `*.accepted.json`，接收端偏移应与表中一致，返回 `202 pending`。存活 A 的 `*.paused.json` 应记录 `503 AFD service paused`。
+2. 确认故障进程组已退出。`target.json` 按服务名记录四份本地配置，同一轮共用新 UUID 和新 Store。每份请求只有 `change_id` 和 `target`，后者只含地址、端口、两个全局 Worker 总数及接收方的唯一偏移。
+3. 三个健康端并行接收 POST，检查 `*.topology.json` 和 `*.accepted.json`。首次受理和原样重试均为 `202 pending`，GET 为 `200 pending`，同 ID 不同目标为 409。存活 A 的 `*.paused.json` 应记录 `503 AFD service paused`。
 4. 目标旧进程组退出后立即在原槽位、原端口拉起替换端，携带新 Store 和本轮 UUID。替换端不接收本轮 POST。不能在启动替换端之前等待其余三端就绪。
-5. 四端各自响应 `GET /afd/changes/{change_id}`。`status.json` 记录最近结果，`processes.json` 记录恢复后的身份。对照 `00-cold/*.first.json` 和本轮 `*.after.json` 检查推理。
+5. 四端 GET 结果仅含本轮 `change_id` 和 `status`。所有实例就绪后，存活端原样重试返回 `200 ready`。核对 `status.json`、`processes.json`，比较 `00-cold/*.first.json` 与本轮 `*.after.json`。
+6. 检查 `00-cold/rejections.json`：缺少目标返回 422，显式移出和变更 F 总数均返回 409，随后查询这些 UUID 均为 404。脚本在基线推理前执行这些检查。
 
 [AFDTopologyEndpoints](../../afd_plugin/entrypoints/serve/fault_tolerance/api_router.py)复用各自的 vLLM HTTP 端口。[AFDTopologyManager](../../afd_plugin/v1/fault_tolerance/manager.py)只控制本地 EngineCore。服务间无需转发拓扑。四端均使用 `CAMAsyncAFDConnector`、`async_dp=true`、TP1、eager、单 API、`TASK_QUEUE_ENABLE=0`，关闭异步调度、DBO、投机解码和 vLLM 原生容错。
 
@@ -262,7 +265,7 @@ A3 的 Pull 仍使用 `CAMAsyncAFDConnector`，四端一致设置 `ffn_mega_moe=
 | `A0` | 原 Store 随 A0 消失，新 A0 在本轮新端口创建 Store，另外三端存活 |
 | `F0` 或重复 `F1` | 不同专家分片正确，上一轮替换端能作为下一轮的健康端参与恢复 |
 
-流式用例证明故障发生在请求期间。若要确认命中了 `dispatch_send` 或 `combine_send` 的实际写入，还需要设备事件和 DMA 时间线。固定问答只检查输出稳定性。
+流式用例证明故障发生在请求期间。若要确认命中了 `dispatch_send` 或 `combine_send` 的实际写入，还需要设备事件和 DMA 时间线。固定问答只检查输出稳定性。验收旧窗口安全时，对照设备时间线确认所有存活 rank 的最后一次旧写入完成，之后才能销毁旧通信组。另做一次隔离实验：在确认故障组退出后不启动替代实例，让存活端超过时限，检查 GET 为 `failed`、A 推理持续返回 503，且没有释放旧窗口。单凭 PID 和 HTTP 结果不能证明设备安全，也不能证明模型权重和原生并行组复用；需结合加载日志和通信组创建记录核对。
 
 ## 7. 快速定位和重跑
 
@@ -280,7 +283,7 @@ find "$RESULT" -name '*.log' -exec grep -inHE 'Traceback|RuntimeError|TimeoutErr
 | 还没有 `summary.json` | `build.log`、`push.log`、`docker.txt`、`image.txt`。检查镜像、设备映射、驱动挂载和容器网卡 |
 | 预检或 B2 失败 | `devices.log`、`preflight.log`、`cancel.log`。检查 CANN、`stream_abort`、可见 DIE 和原生算子 |
 | B1 失败 | `00-cold/*.launch.json`、`*.log`、`status.json`。通用 `404 Not Found` 表示路由未加载，已注册接口对未知 UUID 返回 `404 Unknown AFD change` |
-| POST 返回 409 | 本轮前驱 UUID、接收方偏移、实例顺序、Store 端口和 `*.accepted.json` |
+| POST 返回 409 | 本轮 UUID 是否冲突、接收方偏移、全局规模、Store 端口和 `*.accepted.json` |
 | 停在 `prepare` | 存活端日志中的接收取消、StreamAbort、设备同步和 Worker 异常 |
 | 停在 `rebuild` 或 `startup` | 存活端和替换端日志中的新 Store、加载耗时、窗口显存、旧组销毁和收发探测 |
 | 进程或结果不符 | 按第 5 节比对进程、拓扑结果和推理输出，再看流式请求的 `*.sse` |
