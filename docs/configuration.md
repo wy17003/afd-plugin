@@ -114,7 +114,8 @@ survivor with **only its own assignment**, for example:
 Counts are global worker totals. Include exactly one offset, even at zero:
 Attention uses `dp_rank_offset` (DP replicas), FFN uses `ep_rank_offset`
 (EP shards). The counts and offset must match startup. A missing or malformed
-target returns 422. Explicit `null` means removal and returns 409, as do
+target or malformed UUID returns 400 via vLLM's request validation handler.
+A valid but unknown GET UUID returns 404. Explicit `null` means removal and returns 409, as do
 changes to the assignment. These rejections do not pause inference.
 
 Start the replacement in its original slot with the same new `host`, `port`

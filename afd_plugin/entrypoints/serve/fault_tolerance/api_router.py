@@ -82,7 +82,23 @@ class AFDTopologyEndpoints:
         app.add_middleware(_Admission)
         manager_dep = Depends(self._manager)
 
-        @app.post("/afd/topology", status_code=status.HTTP_202_ACCEPTED)
+        # vLLM owns request validation. Document its 400 instead of FastAPI's
+        # automatic 422 without changing exception handling on other routes.
+        errors = {
+            "400": {"description": "Invalid request"},
+            "4XX": {"description": "Client error"},
+            "503": {"description": "Recovery unavailable"},
+        }
+
+        @app.post(
+            "/afd/topology",
+            status_code=status.HTTP_202_ACCEPTED,
+            responses={
+                **errors,
+                "200": {"model": ChangeResult, "description": "Terminal replay"},
+                "409": {"description": "Conflicting or unsupported topology"},
+            },
+        )
         async def submit(
             target: TargetTopology,
             response: Response,
@@ -96,7 +112,10 @@ class AFDTopologyEndpoints:
                 response.status_code = status.HTTP_200_OK
             return ChangeResult(change_id=change.change_id, status=change.status)
 
-        @app.get("/afd/changes/{change_id}")
+        @app.get(
+            "/afd/changes/{change_id}",
+            responses={**errors, "404": {"description": "Unknown change"}},
+        )
         async def query(
             change_id: UUID, manager: AFDTopologyManager = manager_dep
         ) -> ChangeResult:

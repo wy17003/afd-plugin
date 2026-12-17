@@ -611,6 +611,12 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         recovery.candidate_session = session
         try:
             old_window = query_hccl_window(self.group_name, self.world_rank)
+            logger.info(
+                "AFD retirement change=%s rank=%d epoch=%d stage=prepared",
+                change_id,
+                self.world_rank,
+                self.graph_startup.session_epoch,
+            )
             group = self._create_group(startup, host, port, change_id)
             recovery.candidate_pg = group
             remaining_seconds(deadline)
@@ -624,6 +630,13 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             # No further queries or submissions to the old communicator.
             # Never retry an ambiguous HCCL shutdown, including from close().
             recovery.stage = "retiring old group"
+            logger.info(
+                "AFD retirement change=%s rank=%d epoch=%d stage=destroying",
+                change_id,
+                self.world_rank,
+                self.graph_startup.session_epoch,
+            )
+            remaining_seconds(deadline)
             torch.distributed.destroy_process_group(self.cam_pg)
             self.cam_pg = None
             self._initialized = False
@@ -631,6 +644,12 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             remaining_seconds(deadline)
             recovery.stage = "releasing old session"
             old_session.release()
+            logger.info(
+                "AFD retirement change=%s rank=%d epoch=%d stage=released",
+                change_id,
+                self.world_rank,
+                self.graph_startup.session_epoch,
+            )
             self.cam_pg, self.group_name = group, name
             self.graph_startup, self._session = startup, session
             recovery.candidate_pg = recovery.candidate_session = None
@@ -640,6 +659,13 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             recovery.stage = "awaiting probe"
             return True
         except Exception as exc:
+            if self.cam_pg is not None and recovery.stage == "joining":
+                logger.warning(
+                    "AFD retirement change=%s rank=%d epoch=%d stage=retained",
+                    change_id,
+                    self.world_rank,
+                    self.graph_startup.session_epoch,
+                )
             startup.fail(exc)
             raise
 

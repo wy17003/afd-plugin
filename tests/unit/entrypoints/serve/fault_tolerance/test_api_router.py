@@ -6,6 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from httpx import ASGITransport, AsyncClient
 
 from afd_plugin.entrypoints.serve.fault_tolerance.api_router import AFDTopologyEndpoints
@@ -24,6 +26,12 @@ pytestmark = pytest.mark.anyio
 
 async def client_for(config, *, core=None):
     app = FastAPI()
+
+    # Model only vLLM's HTTP mapping. FastAPI still validates the actual AFD
+    # request schema; the A3 driver checks the native server's response.
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(request, exc):
+        return JSONResponse({"error": {"message": str(exc)}}, status_code=400)
 
     @app.post("/v1/completions")
     async def infer():
@@ -48,7 +56,7 @@ async def test_survivor_gates_inference_while_control_routes_remain_available():
         assert (await client.get(path)).status_code == 404
         assert (
             await client.post("/afd/topology", json=body | {"old": 1})
-        ).status_code == 422
+        ).status_code == 400
         response = await client.post("/afd/topology", json=body)
         assert response.status_code == 202
         assert response.json() == {"change_id": str(CHANGE), "status": "pending"}
@@ -79,14 +87,14 @@ async def test_survivor_gates_inference_while_control_routes_remain_available():
 @pytest.mark.parametrize(
     ("fields", "expected"),
     [
-        ({}, 422),
-        ({"target": {}}, 422),
+        ({}, 400),
+        ({"target": {}}, 400),
         ({"target": None}, 409),
-        ({"ep_rank_offset": None}, 422),
-        ({"ep_rank_offset": 0}, 422),
-        ({"dp_rank_offset": False}, 422),
-        ({"port": 65536}, 422),
-        ({"num_ffn_ranks": 0}, 422),
+        ({"ep_rank_offset": None}, 400),
+        ({"ep_rank_offset": 0}, 400),
+        ({"dp_rank_offset": False}, 400),
+        ({"port": 65536}, 400),
+        ({"num_ffn_ranks": 0}, 400),
         ({"num_attention_ranks": 4}, 409),
         ({"dp_rank_offset": 1}, 409),
     ],
@@ -101,6 +109,17 @@ async def test_rejected_topology_does_not_pause_or_record_a_change(fields, expec
         assert (await client.post("/afd/topology", json=body)).status_code == expected
         assert (await client.get(f"/afd/changes/{CHANGE}")).status_code == 404
         assert (await client.post("/v1/completions")).status_code == 200
+
+
+async def test_control_schema_distinguishes_invalid_requests_from_conflicts():
+    async with await client_for(service_config()) as client:
+        paths = (await client.get("/openapi.json")).json()["paths"]
+        post = paths["/afd/topology"]["post"]["responses"]
+        get = paths["/afd/changes/{change_id}"]["get"]["responses"]
+        assert {"200", "202", "400", "409", "503"} <= post.keys()
+        assert {"200", "400", "404", "503"} <= get.keys()
+        assert "422" not in post and "422" not in get
+        assert (await client.get("/afd/changes/not-a-uuid")).status_code == 400
 
 
 @pytest.mark.parametrize("failure", [None, "afd_verify_replacement"])

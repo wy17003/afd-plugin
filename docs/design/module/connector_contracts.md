@@ -442,6 +442,13 @@ inconsistent survivor epochs or timeout prevent retirement. This assumes
 device synchronization drains prior remote writes; validate that guarantee
 on the target transport, including failure during dispatch or combine.
 
+Survivor logs identify the change UUID, CAM rank and old session epoch.
+`prepared` follows local synchronization and a valid old window query.
+`destroying` records the attempted retirement after the handshake, and
+`released` follows successful destruction and session release. A join failure
+before retirement emits `retained`. These markers describe host control flow;
+they do not establish the completion time of remote device writes.
+
 Each survivor holds both groups until it has two valid disjoint ranges.
 It then destroys its own old group once and releases the old session after
 successful retirement. A replacement only joins the new group. A failed or

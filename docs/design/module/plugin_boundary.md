@@ -116,7 +116,9 @@ requests peer identities or orders UUIDs. Removal and resizing are conflicts.
 An identical retry returns the recorded result, including for a replacement
 initialized from startup arguments. A different target under the same ID or
 a competing change while pending or failed returns 409. Phase and error
-details remain local.
+details remain local. The server's native request validation handler maps
+malformed bodies and UUIDs to HTTP 400. A valid unknown change ID returns
+404. Neither rejection creates a change or closes admission.
 
 The manager checks each reply against the ordered local ranks starting at zero.
 The worker control channel filters stale PIDs and generations. Preparation completes
