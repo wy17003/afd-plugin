@@ -220,6 +220,9 @@ def docker_run(args: argparse.Namespace) -> None:
         "run",
         "--rm",
         "--init",
+        # Hosts without the Ascend Docker runtime permission setup reject
+        # non-privileged containers: npu-smi exits 172 during preflight.
+        "--privileged",
         "--network",
         args.network,
         "--shm-size=16g",
@@ -407,6 +410,14 @@ def request(
         conn.close()
 
 
+def error_detail(data: dict) -> str:
+    # vLLM wraps HTTPException bodies in the OpenAI error envelope; the pause
+    # middleware answers with the plain FastAPI detail format. Accept both.
+    if isinstance(data.get("error"), dict):
+        return data["error"].get("message", "")
+    return data.get("detail", "")
+
+
 def stream(slot: Slot, first: Event, path: Path) -> str:
     payload = dict(REQUEST, stream=True, ignore_eos=True, max_tokens=2048)
     conn = http.client.HTTPConnection("127.0.0.1", slot.port, timeout=120)
@@ -551,7 +562,7 @@ def await_ready(
                 save(path / "status.json", statuses)
                 print(f"{name} HTTP {code} {data}")
             if not change:
-                if code != 404 or data.get("detail") != "Unknown AFD change":
+                if code != 404 or error_detail(data) != "Unknown AFD change":
                     raise RuntimeError(f"{name} recovery endpoint unavailable")
             else:
                 if (
@@ -609,7 +620,7 @@ def notify(slot: Slot, target: dict, path: Path) -> None:
     if slot.name.startswith("A"):
         code, data = request(slot, "/v1/completions", REQUEST)
         save(path / f"{slot.name}.paused.json", {"http": code, "body": data})
-        if code != 503 or data.get("detail") != "AFD service paused":
+        if code != 503 or error_detail(data) != "AFD service paused":
             raise RuntimeError(
                 f"{slot.name} failed admission check: HTTP {code} {data}"
             )
