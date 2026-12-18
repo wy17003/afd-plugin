@@ -384,6 +384,108 @@ done
 
 每个 Pull 用例都检查两组 Mega ACLNN 符号、五个 PyTorch 入口及 ModelSlim 路由专家 W4A8 per-channel 配置。四端均使用 `ffn_mega_moe=true`；不执行 Push 专用 B2。检查每份 `summary.json` 的 `mode=pull`、`push_only=false`、`status=passed` 和 `passed=["B1", "<用例>"]`。正向使用各自的 Pull 冷启动基线；流式要求故障前两端均已出 token，健康端中止旧流，随后新请求恢复；负向沿用第 6.2 节对应条件。流式证据仅证明请求在途，不能定位到具体 Mega 融合算子的执行时刻。Push 与 Pull 分别归档。
 
+### 6.4 Step 2.1-C：同轮双实例故障重启
+
+本节可独立执行。沿用已核实的 A3 环境，先同步本批两笔提交。在 **A3 宿主机** 的同一个 Bash 终端执行以下命令。驱动自动启动容器。Push 和 Pull 共用新构建的完整镜像，不能沿用旧版驱动或 Push-only 镜像。每例独占容器，四个服务重新冷启动后只下发一轮变更。
+
+**准备与构建（不占用 DIE）。** 首先核对当前提交号和输出目录。第 6.3 节的 MC2 预检及构建验收标准同样适用。
+
+```bash
+cd /home/cyz/afd-plugin-a3-step21
+set -euo pipefail
+umask 077
+test -z "$(git status --porcelain)"
+A3=tests/npu/afd_recovery_a3.py
+MODEL=/home/cyz/DeepSeek-V4-Flash-w4a8-mtp
+BASE=afd-a3:recovery-pinned
+DEVICES=0,1,2,3,8,9
+IMAGE=afd-a3:pairs-$(git rev-parse --short HEAD)
+mkdir -p afd-results
+OUT=$(mktemp -d "$PWD/afd-results/pairs.XXXXXXXX")
+echo "OUT=$OUT"
+git rev-parse HEAD | tee "$OUT/commit.txt"
+docker image inspect "$BASE" --format '{{.Id}}' | tee "$OUT/base-image.txt"
+python3 "$A3" check-pull --base-image "$BASE" 2>&1 | tee "$OUT/check-pull.log"
+python3 -u "$A3" build --base-image "$BASE" --image "$IMAGE" 2>&1 | tee "$OUT/build.log"
+docker image inspect "$IMAGE" --format '{{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}}' \
+    | tee "$OUT/image.txt"
+test "$(awk '{print $2}' "$OUT/image.txt")" = "$(cat "$OUT/commit.txt")"
+npu-smi info
+```
+
+**核对分配与预演。** 先确认这 6 个 DIE 仍空闲。需要调整时先重设 `DEVICES`，再执行下列命令。`A1+F1` 是同一轮两个故障，`F1 A1` 是依次发生的两轮单故障。双实例用例不能与其他用例合并到同一次 `run`。
+
+```bash
+cases=(A1+F1 A0+F1 A1+F0 A0+F0 A0+A1 F0+F1 stream-A1+F1 stream-F0+F1 timeout-A1+F1 joined-A1+F1)
+run=(python3 -u "$A3" run --image "$IMAGE" --model "$MODEL" --devices "$DEVICES")
+"${run[@]}" --mode push --cases A1+F1 --dry-run > "$OUT/plan.txt"
+grep -E '^(A1\+F1:|[AF][01] POST|restart )' "$OUT/plan.txt" | cut -d' ' -f1-3
+```
+
+预期停止 A1、F1，只有 A0、F0 收到 POST，随后启动新 A1、新 F1。两个旧进程组连续收到信号，均确认退出后才提交变更。各替代端异步启动，不等第一个就绪才启动第二个。这里验证同一轮的故障集合，不要求信号同一时刻送达。
+
+**实机执行。** 按顺序运行 20 个独立容器。首例 Push 运行 B2，其余 Push 复用同一镜像的 B2 结果；Pull 跳过 B2。任一命令失败即停止，保留整个 `OUT`。若新开终端，先恢复变量和结果目录；重跑时使用新目录，避免混入旧证据。
+
+```bash
+for mode in push pull; do
+    for c in "${cases[@]}"; do
+        extra=()
+        if [[ "$mode" == push && "$c" != A1+F1 ]]; then extra+=(--skip-b2); fi
+        "${run[@]}" --mode "$mode" --cases "$c" "${extra[@]}" --out "$OUT/$mode-$c" \
+            2>&1 | tee "$OUT/$mode-$c.log"
+    done
+done
+```
+
+| 编号 | 用例 | 原存活实例 | 6 DIE 存活 rank 数 | 检查重点 |
+| --- | --- | --- | ---: | --- |
+| C01 | `A1+F1` | A0、F0 | 3 | 两个非零偏移同时替换 |
+| C02 | `A0+F1` | A1、F0 | 3 | 新 A0 提供 Store |
+| C03 | `A1+F0` | A0、F1 | 3 | 首段专家分片替换 |
+| C04 | `A0+F0` | A1、F1 | 3 | 两个零偏移同时替换 |
+| C05 | `A0+A1` | F0、F1 | 4 | 两个新 A 启动，旧 F 均保留；无存活 A 可采样 |
+| C06 | `F0+F1` | A0、A1 | 2 | 两个新 F 加载原分片，旧 A 均保留 |
+| C07 | `stream-A1+F1` | A0、F0 | 3 | A0 旧流 abort，A1 连接断开 |
+| C08 | `stream-F0+F1` | A0、A1 | 2 | 两个 A 旧流均 abort |
+| C09 | `timeout-A1+F1` | A0、F0 | 3 | 仅新 A1 接入 Store，故意不启动 F1 |
+| C10 | `joined-A1+F1` | A0、F0 | 3 | 新 A1、F1 都启动，新 F1 两个 Worker 均进入候选确认前被杀 |
+
+**逐轮验收。** 每例查看 `$OUT/<模式>-<用例>/01-<用例>/`。每个变更只有一个 UUID、一个新 Store，规模、偏移及设备分配不变。核对 `before.json`、`stopped.json`、`target.json` 和各端启动记录。两组旧进程退出码均为 -9，`sent` 和 `empty` 是本容器单调时钟秒数。只向两个原存活服务分发目标，首次受理为 202；两端 API 和全部 EngineCore 身份保持不变。
+
+- C01–C08：四端以本轮 UUID 返回 ready，两个目标的 API 和全部 Worker 都换代。每个存活 rank 的 `retirement.json` 阶段为 `prepared → destroying → released`，同轮旧 epoch 一致且非零。A0、A1 恢复后的文本、token ID 和结束原因均匹配各自冷启动基线。C07、C08 还需两端在故障前已出 token，存活端旧流以 abort 和 `[DONE]` 结束。
+- C09、C10：控制时限 240 秒，另留最多 60 秒采集终态。A0、F0 均为 failed，原样重放返回 200 failed，A0 保持 503，存活 rank 均为 `prepared → retained`。检查 `failure-checks.json` 中的 `replacement_a1_store_ranks`（6 DIE 为 `[1]`）和 `replacements.json` 中的启动、HTTP 与退出观测；`http: null` 表示未取得响应，不推断为 failed。新 A1 的 Store 接入仅证明到达握手入口，不能替代 ready。C09 的 F1 标记为 withheld；C10 的 `injection.json` 必须包含新 F1 两个不同 Worker 在该 UUID 的候选事件及进程组退出码 -9。普通启动失败不能代替指定注入。
+
+**整批核对。** 以下命令检查 20 份独立汇总及镜像身份，不跨容器比较 PID。此批不覆盖恢复中追加故障、全组退出、连续压力、设备远端写入时序、扩缩容或重分片。
+
+```bash
+python3 - "$OUT" "${cases[@]}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+image, revision = (root / "image.txt").read_text().split()
+changes = set()
+for mode in ("push", "pull"):
+    for case in sys.argv[2:]:
+        folder = root / f"{mode}-{case}"
+        report = json.loads((folder / "summary.json").read_text())
+        built = (folder / "image.txt").read_text()
+        result = json.loads((folder / f"01-{case}/retirement.json").read_text())
+        want = ["B1", case]
+        if mode == "push" and case == "A1+F1":
+            want.insert(0, "B2")
+        if (report["status"] != "passed" or report["mode"] != mode or report["push_only"]
+                or report["passed"] != want or result["errors"] or image not in built
+                or revision not in built or result["change_id"] in changes):
+            raise SystemExit(f"Check {folder}")
+        changes.add(result["change_id"])
+        print(mode, case, result["change_id"], "passed")
+if len(changes) != 20:
+    raise SystemExit("Incomplete pair matrix")
+PY
+```
+
 ## 7. 快速定位和重跑
 
 `OUT` 是本次检查的宿主机目录。容器里的 `/results` 对应单次 `--out`，例如 `$OUT/push`。如果换了终端，请用第 2 节打印的绝对路径恢复 `OUT`。日志一直写在服务**最近一次启动**时的目录中，第 2 轮存活的 F1 仍向 `01-F1/F1.log` 写日志。

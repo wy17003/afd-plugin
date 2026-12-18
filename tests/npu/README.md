@@ -7,12 +7,13 @@ device, a multi-rank launch, or only a host Python environment.
 
 See the [A3 Docker validation guide (中文)](AFD_RECOVERY_A3.md) for a
 DeepSeek-V4-Flash W4A8 walkthrough covering AsyncPush followed by MegaPull.
-Each fault replaces one Attention or one FFN service while the other three
-keep their original processes.
+Each round targets one service or a pair. In section 6.4, `A1+F1` stops both
+before rebuilding one world; `F1 A1` still means two successive rounds.
+The other services keep their original processes.
 
 | File | Needs | Purpose |
 | --- | --- | --- |
-| [`afd_recovery_a3.py`](afd_recovery_a3.py) | Docker for `check-pull` and `build`; A3 and W4A8 model for `run` | Check MC2 adaptation, verify full builds and inject one service fault per round. Use `--dry-run` for host planning. |
+| [`afd_recovery_a3.py`](afd_recovery_a3.py) | Docker for `check-pull` and `build`; A3 and W4A8 model for `run` | Verify MC2 and full builds, then exercise single or paired service recovery. Use `--dry-run` for host planning. |
 | [`afd_recovery_inject.py`](afd_recovery_inject.py) | A3 validation image only | Hold or fail a selected recovery boundary in one service tree. The driver verifies rank and round evidence. |
 | `afd_async_precision.py` | torchrun, 4 ranks | Independent dispatch and weighted-combine reference |
 | `afd_async_performance.py` | torchrun, 4 ranks | Per-operator and complete-round measurements |

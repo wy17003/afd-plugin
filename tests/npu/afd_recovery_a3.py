@@ -40,14 +40,25 @@ RESULTS = Path("/results")
 INITIAL_STORE_PORT = 12499
 DP_PORT_OFFSET = 10000
 SLOTS = ("A0", "A1", "F0", "F1")
-CASES = SLOTS + tuple(f"stream-{name}" for name in SLOTS)
+PAIR_CASES = (
+    "A1+F1",
+    "A0+F1",
+    "A1+F0",
+    "A0+F0",
+    "A0+A1",
+    "F0+F1",
+    "stream-A1+F1",
+    "stream-F0+F1",
+)
+CASES = SLOTS + tuple(f"stream-{name}" for name in SLOTS) + PAIR_CASES
 STAGED_EVENTS = {
     "joined-F1": "afd.cam.candidate",
+    "joined-A1+F1": "afd.cam.candidate",
     "window-F1": "afd.cam.window",
     "warmup-F1": "afd.cam.warmup",
     "cancel-F1": "afd.worker.cancel",
 }
-FAILURE_CASES = ("timeout-F1", "kill-F1", *STAGED_EVENTS)
+FAILURE_CASES = ("timeout-F1", "timeout-A1+F1", "kill-F1", *STAGED_EVENTS)
 FAILURE_GRACE_SECONDS = 60
 FAILURE_CONTROL_SECONDS = 60
 STAGED_CONTROL_SECONDS = 240
@@ -117,10 +128,23 @@ if os.environ["AFD_A3_MODE"] == "pull":
 
 def control_timeout(args: argparse.Namespace) -> int:
     case = args.cases[0]
-    if case in STAGED_EVENTS:
+    if case in STAGED_EVENTS or case == "timeout-A1+F1":
         # Allow real replacement loading and HCCL initialization before injection.
         return STAGED_CONTROL_SECONDS
     return FAILURE_CONTROL_SECONDS if case in FAILURE_CASES else args.timeout
+
+
+def failed_slots(case: str) -> tuple[str, ...]:
+    """A plus joins slots within one round; separate CLI arguments start new rounds."""
+    return tuple(case.rsplit("-", 1)[-1].split("+"))
+
+
+def replacement_slots(case: str) -> tuple[str, ...]:
+    return tuple(
+        name
+        for name in failed_slots(case)
+        if not (case.startswith("timeout-") and name == "F1")
+    )
 
 
 def check_pull(image: str, *, built: bool, dry_run: bool) -> None:
@@ -462,28 +486,28 @@ def preview(args: argparse.Namespace) -> None:
     for i, case in enumerate(args.cases, 1):
         if case == "cold":
             return
-        victim = case.split("-")[-1]
+        victims = failed_slots(case)
         port = INITIAL_STORE_PORT + i
         targets = topology(slots, ip, port)
-        change = targets[victim]["change_id"]
-        print(f"{case}: stop {victim}")
+        change = targets[victims[0]]["change_id"]
+        print(f"{case}: stop {'+'.join(victims)}")
         for name in slots:
-            if name != victim:
+            if name not in victims:
                 print(
                     name,
                     "POST /afd/topology",
                     json.dumps(targets[name]),
                 )
-        if case == "timeout-F1":
+        if case.startswith("timeout-"):
             print("withhold F1; expect failed and retained windows")
-            continue
         if case in STAGED_EVENTS:
             print("inject", STAGED_EVENTS[case], "deadline", control_timeout(args))
-        print(
-            "restart and kill" if case == "kill-F1" else "restart",
-            victim,
-            shlex.join(launch_command(args, slots[victim], ip, port, change)),
-        )
+        for name in replacement_slots(case):
+            print(
+                "restart and kill" if case == "kill-F1" else "restart",
+                name,
+                shlex.join(launch_command(args, slots[name], ip, port, change)),
+            )
 
 
 def save(path: Path, value: Any) -> None:
@@ -680,14 +704,13 @@ def launch(
     env = {**os.environ, "ASCEND_RT_VISIBLE_DEVICES": slot.visible}
     case = args.cases[0]
     event = STAGED_EVENTS.get(case)
+    joined = case.startswith("joined-")
     if event and (
-        (case == "joined-F1" and slot.name == "F1" and change is not None)
-        or (case != "joined-F1" and slot.name == "A1" and change is None)
+        (joined and slot.name == "F1" and change is not None)
+        or (not joined and slot.name == "A1" and change is None)
     ):
         # RECOVER uses local DP rank; connector events use global CAM rank.
-        rank = (
-            None if case == "joined-F1" else (0 if case == "cancel-F1" else slot.offset)
-        )
+        rank = None if joined else (0 if case == "cancel-F1" else slot.offset)
         env["AFD_A3_INJECTION"] = json.dumps([event, rank])
         env["PYTHONPATH"] = os.pathsep.join(
             filter(None, [str(INJECTOR.parent), env.get("PYTHONPATH")])
@@ -902,7 +925,7 @@ def stage_evidence(
     case: str, processes: dict[str, subprocess.Popen], targets: dict, before: dict
 ) -> dict | None:
     """Only count a fault at the requested boundary in this round's worker."""
-    joined = case == "joined-F1"
+    joined = case.startswith("joined-")
     name = "F1" if joined else "A1"
     target = targets[name]["target"]
     if joined:
@@ -938,9 +961,55 @@ def stage_evidence(
     return record
 
 
+def observe_replacements(
+    case: str,
+    victims: list[Slot],
+    processes: dict[str, subprocess.Popen],
+    change: str,
+    path: Path,
+    history: dict[str, list[dict]],
+) -> list[str]:
+    """Record partial starts separately from the old survivors' terminal replies."""
+    errors = []
+    for slot in victims:
+        name = slot.name
+        events = history.setdefault(name, [])
+        if name not in replacement_slots(case):
+            if not events:
+                events.append({"withheld": True})
+            continue
+        proc = processes[name]
+        state: dict = {"pid": proc.pid, "exit": proc.poll()}
+        if state["exit"] is None:
+            try:
+                code, data = request(slot, f"/afd/changes/{change}", timeout=1)
+            except (OSError, http.client.HTTPException):
+                state["http"] = None  # Model loading or rendezvous can precede HTTP.
+            else:
+                state.update(http=code, body=data)
+                if code == 200:
+                    if data not in (
+                        {"change_id": change, "status": "pending"},
+                        {"change_id": change, "status": "failed"},
+                    ):
+                        errors.append(f"{name} unexpected replacement state: {data}")
+                    elif name.startswith("A"):
+                        status, body = request(slot, "/v1/completions", REQUEST)
+                        state["admission"] = status
+                        if status != 503 or error_detail(body) != "AFD service paused":
+                            errors.append(f"{name} replacement did not stay paused")
+                elif code not in (404, 503):
+                    errors.append(f"{name} replacement HTTP {code}: {data}")
+        if not events or events[-1] != state:
+            events.append(state)
+    save(path / "replacements.json", {"change_id": change, "events": history})
+    return errors
+
+
 def verify_failure(
     case: str,
     survivors: list[Slot],
+    victims: list[Slot],
     processes: dict[str, subprocess.Popen],
     before: dict,
     targets: dict,
@@ -955,9 +1024,16 @@ def verify_failure(
     paused_samples = {slot.name: 0 for slot in survivors if slot.name.startswith("A")}
     confirmed = False
     injected = case not in STAGED_EVENTS
+    history: dict[str, list[dict]] = {}
+    connected: set[int] = set()
+    a1 = targets["A1"]["target"]["dp_rank_offset"]
+    expected_a1 = set(range(a1, a1 + len(before["A1"]["workers"])))
+    store_marker = re.compile(
+        rf"AFD replacement change={change} rank=(\d+) stage=store_connected"
+    )
     while True:
         if not injected:
-            if case == "joined-F1" and (
+            if case.startswith("joined-") and (
                 replays or time.monotonic() >= deadline - FAILURE_GRACE_SECONDS
             ):
                 raise RuntimeError("F1 did not reach the join boundary before failure")
@@ -969,6 +1045,27 @@ def verify_failure(
         paused = {}
         after = {}
         errors = []
+        if len(victims) > 1:
+            errors.extend(
+                observe_replacements(case, victims, processes, change, path, history)
+            )
+            # C09 must actually reach the new Store without F1. A launcher
+            # failure or an unrelated timeout is not partial-join evidence.
+            if connected != expected_a1:
+                log = (path / "A1.log").read_text(errors="replace")
+                connected = {int(rank) for rank in store_marker.findall(log)}
+                if connected != expected_a1 and (
+                    replays or time.monotonic() >= deadline - FAILURE_GRACE_SECONDS
+                ):
+                    errors.append(f"A1 did not reach the Store: ranks={connected}")
+            if processes["A1"].poll() is not None and (
+                not injected
+                or (
+                    case == "timeout-A1+F1"
+                    and time.monotonic() < deadline - FAILURE_GRACE_SECONDS
+                )
+            ):
+                errors.append("Replacement A1 exited before the intended failure")
         for slot in survivors:
             name = slot.name
             after[name] = identity(processes[name], slot)
@@ -1032,6 +1129,7 @@ def verify_failure(
                 "change_id": change,
                 "paused_samples": paused_samples,
                 "terminal_replays": replays,
+                "replacement_a1_store_ranks": sorted(connected),
                 "errors": errors,
             },
         )
@@ -1057,12 +1155,12 @@ def recover(
     targets: dict,
     path: Path,
 ) -> dict:
-    victim = case.split("-")[-1]
-    lost = processes[victim]
     if sys.platform != "linux":
         raise RuntimeError("Fault injection requires a Linux container")
-    survivors = [slot for name, slot in slots.items() if name != victim]
-    change = targets[victim]["change_id"]
+    victims = failed_slots(case)
+    lost = {name: processes[name] for name in victims}
+    survivors = [slot for name, slot in slots.items() if name not in lost]
+    change = targets[victims[0]]["change_id"]
     save(path / "target.json", targets)
     current = {name: identity(processes[name], slot) for name, slot in slots.items()}
     save(path / "before.json", current)
@@ -1080,19 +1178,27 @@ def recover(
             for event, _ in streams.values():
                 if not event.wait(120):
                     raise RuntimeError("No token before fault injection")
-        # Only a private session created by this invocation can be signalled.
-        if identity(lost, slots[victim]) != before[victim]:
-            raise RuntimeError("Target changed before injection")
+        # Validate the entire set before signalling any private process group.
+        for name, proc in lost.items():
+            if identity(proc, slots[name]) != before[name]:
+                raise RuntimeError(f"{name} changed before injection")
         if any(future.done() for _, future in streams.values()):
             raise RuntimeError("Generation ended before fault injection")
-        print(f"SIGKILL {victim} pgid={lost.pid}, change_id={change}")
-        os.killpg(lost.pid, signal.SIGKILL)
         deadline = time.monotonic() + args.timeout
-        lost.wait(timeout=30)
-        while group_members(lost.pid):
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"Old {victim} group still present")
-            time.sleep(0.5)
+        stopped = {}
+        for name, proc in lost.items():
+            print(f"SIGKILL {name} pgid={proc.pid}, change_id={change}")
+            stopped[name] = {"pgid": proc.pid, "sent": time.monotonic()}
+            os.killpg(proc.pid, signal.SIGKILL)
+        for name, proc in lost.items():
+            if proc.wait(timeout=30) != -signal.SIGKILL:
+                raise RuntimeError(f"Old {name} did not exit by SIGKILL")
+            while group_members(proc.pid):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Old {name} group still present")
+                time.sleep(0.5)
+            stopped[name].update(exit=proc.returncode, empty=time.monotonic())
+        save(path / "stopped.json", {"change_id": change, "groups": stopped})
         failure_deadline = (
             time.monotonic() + control_timeout(args) + FAILURE_GRACE_SECONDS
         )
@@ -1102,17 +1208,20 @@ def recover(
         ]
         for task in pending:
             task.result()
-        store = targets[victim]["target"]
-        if case != "timeout-F1":
-            processes[victim] = launch(
-                args, slots[victim], store["host"], path, store["port"], change
+        # Popen starts each service asynchronously. No wait for readiness until
+        # all replacements (including a possible Store owner) have launched.
+        for name in replacement_slots(case):
+            store = targets[name]["target"]
+            processes[name] = launch(
+                args, slots[name], store["host"], path, store["port"], change
             )
         if case in FAILURE_CASES:
             if case == "kill-F1":
-                save(path / "injection.json", kill_replacement(processes[victim]))
+                save(path / "injection.json", kill_replacement(processes["F1"]))
             verify_failure(
                 case,
                 survivors,
+                [slots[name] for name in victims],
                 processes,
                 before,
                 targets,
@@ -1124,7 +1233,7 @@ def recover(
         for name, (_, future) in streams.items():
             reason = future.result(timeout=120)
             print(name, "old stream", reason)
-            expected = "disconnected" if name == victim else "abort"
+            expected = "disconnected" if name in lost else "abort"
             if reason != expected:
                 raise RuntimeError(f"{name} expected {expected}, got {reason}")
         after = readiness.result()
@@ -1134,8 +1243,12 @@ def recover(
             raise RuntimeError(f"{slot.name} failed terminal replay: {reply}")
         if before[slot.name] != after[slot.name]:
             raise RuntimeError(f"Survivor restarted: {slot.name}")
-    if before[victim]["leader"] == after[victim]["leader"]:
-        raise RuntimeError(f"Missing replacement for {victim}")
+    for name in victims:
+        old, new = before[name], after[name]
+        if old["leader"] == new["leader"] or (
+            old["workers"].items() & new["workers"].items()
+        ):
+            raise RuntimeError(f"Incomplete replacement for {name}")
     return after
 
 
@@ -1215,8 +1328,8 @@ def inside(args: argparse.Namespace) -> None:
             if case not in FAILURE_CASES and answers(slots, path, "after") != baseline:
                 raise RuntimeError(f"Output differs from cold baseline after {case}")
             if case not in FAILURE_CASES:
-                victim = case.split("-")[-1]
-                survivors = [slot for name, slot in slots.items() if name != victim]
+                victims = failed_slots(case)
+                survivors = [s for s in slots.values() if s.name not in victims]
                 evidence = retirement_evidence(
                     path, targets, survivors, ["prepared", "destroying", "released"]
                 )
@@ -1308,7 +1421,7 @@ def main() -> None:
             nargs="+",
             choices=("cold", *CASES, *FAILURE_CASES),
             default=["F1", "A1"],
-            help="Stop one service per case. Use cold alone for startup only.",
+            help="A1+F1 stops both in one round. Run pairs, failures or cold alone.",
         )
     args = parser.parse_args()
     if args.action == "check-pull":
@@ -1321,9 +1434,9 @@ def main() -> None:
         build(args)
     elif args.timeout <= 0 or (
         len(args.cases) > 1
-        and any(case in ("cold", *FAILURE_CASES) for case in args.cases)
+        and any(case in ("cold", *FAILURE_CASES, *PAIR_CASES) for case in args.cases)
     ):
-        parser.error("Use a positive timeout and run cold or a failed round on its own")
+        parser.error("Use a positive timeout and run cold, failures or pairs alone")
     elif args.action == "run":
         docker_run(args)
     else:
