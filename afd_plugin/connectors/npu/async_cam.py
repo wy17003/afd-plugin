@@ -79,7 +79,9 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.model_executor.layers.fused_moe import FusedMoERouter
 
-logger = init_logger(__name__)
+# vLLM configures handlers on the "vllm" hierarchy. The root logger can
+# discard INFO in EngineCore workers even when vLLM itself logs at INFO.
+logger = init_logger(f"vllm.{__name__}")
 
 AFD_ASYNC_CAM_GROUP_NAME = "afd_async_cam"
 ATTN_RANKS_PER_DP_CONFIG_KEY = "attn_ranks_per_dp"

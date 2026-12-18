@@ -443,6 +443,9 @@ device synchronization drains prior remote writes; validate that guarantee
 on the target transport, including failure during dispatch or combine.
 
 Survivor logs identify the change UUID, CAM rank and old session epoch.
+The connector uses the vLLM logger hierarchy so the normal INFO events and
+the retained-window WARNING reach the same worker log. Capture at INFO for
+retirement validation; a missing event is incomplete evidence.
 `prepared` follows local synchronization and a valid old window query.
 `destroying` records the attempted retirement after the handshake, and
 `released` follows successful destruction and session release. A join failure
