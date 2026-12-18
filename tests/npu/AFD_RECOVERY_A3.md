@@ -486,6 +486,60 @@ if len(changes) != 20:
 PY
 ```
 
+### 6.5 TP2 Eager
+
+本节是独立的[算子级探针](afd_tp_recovery_a3.py)。**等第 6.4 节整批实验结束、容器退出且设备空闲后，再由操作者手动启动。** 复用那一批的完整镜像和其中的 AsyncPush、恢复函数及测试框架。只读挂载新脚本，不重建镜像，不加载模型，不启动服务。不要给第 6.4 节的服务命令追加 TP 参数。
+
+目标是验证：存活 A 的两个 rank 都在，执行 CAM Cancel 和忙执行流 Abort 后，能否在原进程、原 TP 组、原执行流上继续正确通信。每例四个进程，按 `--devices` 顺序将前两个 DIE 分给 A TP2，后两个分给 F 的两个专家分片（各 TP1）。四端先做一次 BF16、动态量化的 Push 收发，对照 CPU 参考值；随后 F 不再发送，只等 CPU 汇总。A 另建独立的双 rank HCCL 组并预热，用 Gloo 协调注入。这里不模拟完整 vLLM 的原生并行组、Worker 控制、CAM 换代或推理恢复，也不覆盖 MegaPull、FULL、扩缩容。
+
+**准备。** 在 A3 宿主机同步本次测试提交，另开 Bash 终端。将 `PAIRS` 换成第 6.4 节的**批次根目录**（含 `commit.txt`、`image.txt`），不要选某个用例子目录。按旧记录中的不可变 ID 核对本地镜像；新测试提交号只标识宿主机脚本。下例只复用原来六个 DIE 中的前四个。
+
+```bash
+cd /home/cyz/afd-plugin-a3-step21
+set -euo pipefail
+umask 077
+PAIRS="$PWD/afd-results/pairs.XXXXXXXX"
+TP=tests/npu/afd_tp_recovery_a3.py
+TP_DEVICES=0,1,2,3
+read -r IMAGE_ID IMAGE_REV < "$PAIRS/image.txt"
+test "$IMAGE_REV" = "$(cat "$PAIRS/commit.txt")"
+test "$(docker image inspect "$IMAGE_ID" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$IMAGE_REV"
+test "$(docker image inspect "$IMAGE_ID" --format '{{index .Config.Labels "afd.recovery.push-only"}}')" = 0
+docker ps
+npu-smi info
+TP_OUT=$(mktemp -d "$PWD/afd-results/tp2.XXXXXXXX")
+echo "TP_OUT=$TP_OUT"
+git rev-parse HEAD > "$TP_OUT/commit.txt"
+cp "$PAIRS/image.txt" "$TP_OUT/image.txt"
+probe=(python3 -u "$TP" run --image-record "$TP_OUT/image.txt" --devices "$TP_DEVICES")
+"${probe[@]}" --case cam --out "$TP_OUT/cam" --dry-run
+```
+
+预演只读镜像记录、校验参数并打印命令，不调用 Docker、不创建用例目录。确认镜像 ID、四个设备、只读脚本和独立结果路径正确。实机每条命令启动一个新容器，按下表顺序**逐条执行并检查**，不要并行。最后两例可能因 HCCL 等待而超时。上一例未释放设备时停止，不能直接继续。
+
+| 用例 | TP0 | TP1 | 要验证的边界 |
+| --- | --- | --- | --- |
+| `cam` | 等 Combine | 等 Combine | TP 空闲，观察 Cancel 与 Abort 的竞争 |
+| `matched` | 提交 AllReduce | 提交同一 AllReduce | 两端通信都已提交且采样时均未完成 |
+| `event` | 等 Combine，后排 AllReduce | 同 TP0 | 两端 TP 都依赖被阻塞的执行流，观察依赖能否解除 |
+| `asymmetric` | 只提交 AllReduce | 只等 Combine | TP1 不补发旧 collective，观察 TP0 能否退出 |
+
+```bash
+"${probe[@]}" --case cam --out "$TP_OUT/cam"
+"${probe[@]}" --case matched --out "$TP_OUT/matched"
+"${probe[@]}" --case event --out "$TP_OUT/event"
+"${probe[@]}" --case asymmetric --out "$TP_OUT/asymmetric"
+```
+
+**判定。** 查看每例的 `summary.json`、`torchrun.log`、`rank-{0,1,2,3}.jsonl`，正常退出另有 `evidence.json`。只有 `passed` 返回 0。每次重跑换新目录；不要覆盖上一次的记录。
+
+- `passed`：CAM 和 TP 基线通过；两个 A rank 在 `cancel_begin` 的适用项均为待完成（未提交项为 `null`），且实际中止集合均包含本地执行流。取消走专用拷贝流，未向 HCCL 内部流发 Abort。两端设备同步、流空闲及已提交的旧 Work 完成与成功检查通过后，才允许新 TP 操作。每端的 PID、ProcessGroup 对象、通信名与句柄、通信流 ID、执行流句柄在原进程内保持一致，连续 8 轮 AllReduce 求和与 AllGather 按 rank 排列的数值全部正确，容器正常退出。仅在最终清理时销毁原组。
+- `inconclusive`：后续通信正确，但至少一端未命中目标，例如 Cancel 已唤醒 Combine、忙流被跳过，或匹配通信提前完成。查看 `pending` 和 `aborted`。可在显存允许时给 `matched` 增加 `--payload-mb 512`（默认 256，最大 1024），用新目录重跑。未命中不能算通过。
+- `failed`：查看各 rank 最后阶段和异常；区分基线失败、提交失败、旧 Work 异常、同步失败及复用数值错误。若某端停在 `tp_submitted` 而未到 `armed`，先排查 `Work.wait()` 是否在主机阻塞，此时未证明执行过 Abort。
+- `timeout` / `interrupted`：默认宿主机从启动容器起计时 240 秒（`--timeout` 可调），超时或 Ctrl+C 只对本例随机容器名执行强制清理。检查 `cleanup.log`、`docker ps` 和 `npu-smi info`。若停在 `device_sync_begin`，对照另一端及 HCCL 日志定位；不能把容器被杀当作旧任务安全退出。
+
+`rank-*.jsonl` 的 `ns` 是主机单调时钟。Combine 后的 Event、Work 和执行流查询只说明采样时未完成；`event` 构造了前置依赖，不能仅凭这些记录断言某个 HCCL 内核已开始或正停在特定 Event。即使四例全部通过，也只说明本次算子级实验满足条件，不能据此宣称已支持 TP2 服务恢复。
+
 ## 7. 快速定位和重跑
 
 `OUT` 是本次检查的宿主机目录。容器里的 `/results` 对应单次 `--out`，例如 `$OUT/push`。如果换了终端，请用第 2 节打印的绝对路径恢复 `OUT`。日志一直写在服务**最近一次启动**时的目录中，第 2 轮存活的 F1 仍向 `01-F1/F1.log` 写日志。
