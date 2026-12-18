@@ -10,6 +10,7 @@
 !tests/npu/afd_async_common.py
 !tests/npu/afd_async_precision.py
 !tests/npu/afd_recovery_a3.py
+!tests/npu/afd_recovery_inject.py
 **/__pycache__
 **/*.pyc
 **/*.so

@@ -2,7 +2,7 @@
 
 **首轮目标是用一个容器连续验证两次单服务故障。** 先停 F1，恢复推理后再停 A1。每轮只有目标服务换进程，其余三个服务接收新拓扑、重建 CAMWorld，保持原 API 和 EngineCore 进程。
 
-在 **A3 宿主机的同一个 Bash 终端** 按第 1 至 5 节执行。第 6 节再测生成中故障和 MegaPull。命令失败时先看第 7 节，避免用旧镜像或上一轮结果继续验收。[已有四服务记录](../../docs/support.md#tested-runtime-matrix)只覆盖冷启动，本文的恢复流程仍待实机验证。
+在 **A3 宿主机的同一个 Bash 终端** 按第 1 至 5 节执行。第 6 节再测生成中故障和 MegaPull。命令失败时先看第 7 节，避免用旧镜像或上一轮结果继续验收。[历史记录](../../docs/support.md#tested-runtime-matrix)中的 `8fb1914` 已覆盖 Push 的 F1/A1 恢复和两种早期故障。新版本增加全员候选窗口确认，需要重新构建并验证。沿用已核实的实验环境时可直接执行 **6.2（A+）和 6.3（B）**。
 
 | 步骤 | 在哪里做 | 何时继续 |
 | --- | --- | --- |
@@ -245,9 +245,9 @@ python3 -u "$A3" run --image "$IMAGE" --model "$MODEL" --devices "$DEVICES" \
 ```
 
 ```bash
-# 可选，覆盖初始 Store 所在的 A0、不同专家分片和重复故障
+# 可选，单独验证初始 Store 所在的 A0
 python3 -u "$A3" run --image "$IMAGE" --model "$MODEL" --devices "$DEVICES" \
-    --mode push --skip-b2 --cases F1 A1 A0 F0 F1 --out "$OUT/push-slots"
+    --mode push --skip-b2 --cases A0 --out "$OUT/push-A0"
 ```
 
 ```bash
@@ -269,7 +269,7 @@ A3 的 Pull 仍使用 `CAMAsyncAFDConnector`，四端一致设置 `ffn_mega_moe=
 
 ### 6.1 Step 2.1 故障退出与复现
 
-已有 A3 记录覆盖同槽替换和流式中止。原实验使用带本地修改的镜像、挂载的驱动和独立的 B2 结果；替换端退出时驱动也随即停止，未观测到存活服务的失败终态。以下实验单独验收该路径，不将旧结果算作当前提交的复测。
+以下命令复测同槽替换、流式中止和两个早期失败场景。需要本批全槽位和分阶段验证时，直接使用第 6.2 节，不要求先执行本节。
 
 在干净的 Linux 检出上执行。沿用第 2 节变量，确认设备空闲、模型和已核实源码提交的基础镜像可用。若 CANN 的 Mega 激活头编译失败，用以下 Push 专用构建。它仅在镜像内排除两个 Mega 算子，无法运行 Pull。保留基础镜像 ID、构建日志、驱动摘要和各次运行的结果目录，勿挂载其他驱动。宿主与镜像内脚本 SHA-256 不一致时验证会中止。
 
@@ -297,6 +297,70 @@ done
 - `retirement.json` 中每个存活 rank 仅有 `prepared → retained`，旧 epoch 相同且非零。出现销毁或释放事件立即判失败。
 
 设备侧还需采集各 rank 的 CANN/HCCL 时间线，关联同一 UUID、旧 epoch 和设备。核对旧 dispatch/combine 最后一次远端写入已完成，再发生旧组销毁。若只能看到主机调用或缺少远端完成事件，记录为未确认。环境变更时重跑第 1 节采集并附带 profiler 版本、驱动与固件版本、DIE 拓扑及采集配置。
+
+### 6.2 Step 2.1-A+：全槽位与分阶段注入
+
+所有命令均在 **A3 宿主机** 仓库根目录执行，驱动自动建立一次性容器。先同步本批两笔提交。以下沿用上次的路径、基础镜像和 DIE 分配；用 `npu-smi info` 确认设备当前仍空闲。如换机或换权重，先按第 1–2 节重新核实。每个用例从独立冷启动开始，只注入一轮故障，不跨容器比较 PID。
+
+```bash
+cd /home/cyz/afd-plugin-a3-step21
+set -euo pipefail
+umask 077
+test -z "$(git status --porcelain)"
+A3=tests/npu/afd_recovery_a3.py
+MODEL=/home/cyz/DeepSeek-V4-Flash-w4a8-mtp
+BASE=afd-a3:recovery-pinned
+DEVICES=0,1,2,3,8,9
+npu-smi info
+mkdir -p afd-results
+OUT=$(mktemp -d "$PWD/afd-results/check.XXXXXXXX")
+echo "OUT=$OUT"
+git rev-parse HEAD | tee "$OUT/commit.txt"
+docker image inspect "$BASE" --format '{{.Id}}' | tee "$OUT/base-image.txt"
+PUSH=afd-a3:push-$(git rev-parse --short HEAD)
+python3 "$A3" build --push-only --base-image "$BASE" --image "$PUSH" \
+    2>&1 | tee "$OUT/build-push.log"
+run=(python3 -u "$A3" run --model "$MODEL" --devices "$DEVICES")
+push=("${run[@]}" --image "$PUSH" --mode push)
+"${push[@]}" --cases A0 --out "$OUT/push-A0"
+for c in A1 F0 F1 stream-F1 stream-A1 timeout-F1 kill-F1 joined-F1 window-F1 warmup-F1 cancel-F1; do
+    "${push[@]}" --skip-b2 --cases "$c" --out "$OUT/push-$c"
+done
+```
+
+首个 A0 用例包含 B2。四个槽位分别复测 Store 所有者、非零 A 偏移和两个专家分片；两条流式用例验证在途请求中止。每轮要求 B1 稳定、仅故障槽位换进程、四端同 UUID 就绪、存活 rank 的旧 epoch 一致且退组顺序完整、两个 A 输出分别匹配本轮冷启动。A0 被杀后，新 A0 在新端口提供 Store。固定问答不等于专家权重摘要校验。
+
+以下负向用例都先终止原 F1。前两项沿用 60 秒控制时限，后四项预留 240 秒以覆盖替换端模型加载，另有最多 60 秒收集终态。每轮都核实三个存活实例的进程身份、`failed` 终态、同 UUID 重试 200、重试后再次查询、两个 A 在采样期间持续返回 503。
+
+| 用例 | 注入位置 | 存活 rank 预期 |
+| --- | --- | --- |
+| `timeout-F1` | 不启动新 F1 | 全部 `prepared → retained` |
+| `kill-F1` | 新 F1 启动后立即被杀 | 全部 `prepared → retained` |
+| `joined-F1` | 新 F1 的两个 Worker 均已建组、完成窗口检查，在发布候选确认前停住；驱动核实后杀掉整个新 F1 | 全部 `prepared → retained`，新 F1 退出码 -9 |
+| `window-F1` | A1 首个 CAM rank 在获取新窗口前抛错，模拟窗口查询失败 | 全部 `prepared → retained`，不得开始销毁 |
+| `warmup-F1` | A1 首个 CAM rank 在真实通信预热返回后、全员 probe 确认前拒绝结果 | 全部 `prepared → destroying → released`，验证失败后不得恢复服务；不要求回滚已退组资源 |
+| `cancel-F1` | A1 本地 Worker 0 已接受命令，在发起取消拷贝前阻塞至原截止时间 | A1 不得进入重建，其他存活 rank 均为 `prepared → retained` |
+
+后四项通过测试镜像中的 [注入器](afd_recovery_inject.py) 监听 Python 审计事件，只对指定进程树设置加载路径。宿主脚本和注入器摘要必须分别与镜像一致。每轮查看 `summary.json` 及 `01-<用例>/` 下的 `injection.json`、`retirement.json`、`failure-checks.json`。命中记录需匹配变更 UUID、事件、rank 和进程身份；缺少记录的普通超时不能算通过。上述注入是主机侧阶段故障，未模拟实际硬件损坏，也未验证设备侧远端写入时序。
+
+### 6.3 Step 2.1-B：MegaPull TP1 Eager
+
+在第 6.2 节同一宿主机终端执行。先用**未剔除 Mega 算子**的基础镜像检查 MC2 头文件。该检查不传入 DIE 和模型，临时容器只读挂载仓库现有的激活适配脚本，按 CMake 的布局执行。检查通过不等于原生编译成功。
+
+```bash
+python3 "$A3" check-pull --base-image "$BASE" 2>&1 | tee "$OUT/check-pull.log"
+PULL=afd-a3:pull-$(git rev-parse --short HEAD)
+python3 "$A3" build --base-image "$BASE" --image "$PULL" \
+    2>&1 | tee "$OUT/build-pull.log"
+pull=("${run[@]}" --image "$PULL" --mode pull)
+for c in F1 A1 stream-F1 stream-A1 timeout-F1 kill-F1; do
+    "${pull[@]}" --cases "$c" --out "$OUT/pull-$c"
+done
+```
+
+若 CANN 激活适配失败，保留 `check-pull.log`（SDK 路径、版本、头文件摘要和相关行）、基础镜像 ID 和可用的完整构建日志。此时 B 记为**构建阻塞**，不要用 Push-only 镜像替代。若摘要和片段不足以定位，请另提供该镜像中对应的 MC2 激活函数及其依赖的量化片段。
+
+每个 Pull 用例都检查两组 Mega ACLNN 符号、五个 PyTorch 入口及 ModelSlim 路由专家 W4A8 per-channel 配置。四端均使用 `ffn_mega_moe=true`；不执行 Push 专用 B2。检查每份 `summary.json` 的 `mode=pull`、`push_only=false`、`status=passed` 和 `passed=["B1", "<用例>"]`。正向使用各自的 Pull 冷启动基线；流式要求故障前两端均已出 token，健康端中止旧流，随后新请求恢复；负向沿用第 6.2 节对应条件。流式证据仅证明请求在途，不能定位到具体 Mega 融合算子的执行时刻。Push 与 Pull 分别归档。
 
 ## 7. 快速定位和重跑
 
@@ -334,6 +398,6 @@ python3 -u "$A3" run --image "$IMAGE" --model "$MODEL" --devices "$DEVICES" \
     --mode push --cases A1 --timeout 1800
 ```
 
-只改 Python 通常可复用原生编译层。修改 `csrc/npu` 后需重建并重跑 B2。默认冷启动和每轮恢复各有 1200 秒预算，`--timeout` 也会传给四端的 `control_timeout_s`。恢复预算包括替换端加载权重的时间。超时即失败，不会重启健康服务补救。
+只改 Python 通常可复用原生编译层。修改 `csrc/npu` 后需重建并重跑 Push B2。默认冷启动和正向恢复各有 1200 秒预算；负向控制时限按第 6.2 节固定。恢复预算包括替换端加载权重的时间。超时即失败，不会重启健康服务补救。
 
 协议详见[恢复配置](../../docs/configuration.md#fixed-slot-recovery)、[Worker 取消顺序](../../docs/design/module/execution_platforms.md#npu-worker-recovery)和[通信组切换](../../docs/design/module/connector_contracts.md#cam-session-recovery)。

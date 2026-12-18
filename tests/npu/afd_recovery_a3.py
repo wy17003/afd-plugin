@@ -35,14 +35,22 @@ if sys.platform == "linux":
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = "tests/npu/afd_recovery_a3.py"
+INJECTOR = Path("/opt/afd-inject/sitecustomize.py")
 RESULTS = Path("/results")
 INITIAL_STORE_PORT = 12499
 DP_PORT_OFFSET = 10000
 SLOTS = ("A0", "A1", "F0", "F1")
 CASES = SLOTS + tuple(f"stream-{name}" for name in SLOTS)
-FAILURE_CASES = ("timeout-F1", "kill-F1")
+STAGED_EVENTS = {
+    "joined-F1": "afd.cam.candidate",
+    "window-F1": "afd.cam.window",
+    "warmup-F1": "afd.cam.warmup",
+    "cancel-F1": "afd.worker.cancel",
+}
+FAILURE_CASES = ("timeout-F1", "kill-F1", *STAGED_EVENTS)
 FAILURE_GRACE_SECONDS = 60
 FAILURE_CONTROL_SECONDS = 60
+STAGED_CONTROL_SECONDS = 240
 REQUEST = {
     "model": "dsv4",
     "prompt": "17 + 25 =",
@@ -56,6 +64,7 @@ CANN_ENV = """for env in /usr/local/Ascend/{cann,ascend-toolkit}/set_env.sh; do
 done
 """
 PREFLIGHT = """
+import ctypes
 import os
 from importlib import metadata
 from importlib.util import find_spec
@@ -88,7 +97,84 @@ assert torch.npu.is_available()
 assert callable(acl.rt.stream_abort)
 ensure_host_queue_drained()
 ensure_afd_async_ops_available()
+if os.environ["AFD_A3_MODE"] == "pull":
+    library = ctypes.CDLL(os.environ["AFD_CUST_OPAPI_LIB_PATH"])
+    for op in ("aclnnAfdMegaMoeComm", "aclnnAfdMegaMoePullNative"):
+        for symbol in (op, op + "GetWorkspaceSize"):
+            library[symbol]
+    for op in ("afd_mega_pull_init", "afd_mega_dispatch_send", "afd_mega_combine_recv",
+               "afd_mega_moe_pull_workspace_size", "afd_mega_moe_pull_native"):
+        print("Pull operator", getattr(torch.ops.afd_ascend, op))
+    weights = json.loads(Path("/model/quant_model_description.json").read_bytes())
+    types = {v for k, v in weights.items()
+             if ".experts." in k and k.endswith(".weight")}
+    group_size = weights.get("group_size", 0)  # ModelSlim per-channel default
+    print("Pull expert weights", types, "group_size", group_size)
+    if types != {"W4A8_DYNAMIC"} or str(group_size) != "0":
+        raise RuntimeError("A3 Pull requires per-channel W4A8_DYNAMIC experts")
 """
+
+
+def control_timeout(args: argparse.Namespace) -> int:
+    case = args.cases[0]
+    if case in STAGED_EVENTS:
+        # Allow real replacement loading and HCCL initialization before injection.
+        return STAGED_CONTROL_SECONDS
+    return FAILURE_CONTROL_SECONDS if case in FAILURE_CASES else args.timeout
+
+
+def check_pull(args: argparse.Namespace) -> None:
+    """Exercise the repository's MC2 adapter in the base image without a DIE."""
+    adapter = (
+        ROOT
+        / "csrc/npu/ascend_kernels/afd_mega_moe_pull_native/op_kernel"
+        / "afd_mega_moe_patch_activation.py"
+    )
+    # Mirror the two MC2 include layouts in cmake_files/op_kernel/CMakeLists.txt.
+    probe = (
+        CANN_ENV
+        + r"""
+set -eu
+sdk=${ASCEND_CANN_PACKAGE_PATH:-${ASCEND_HOME_PATH:?missing CANN environment}}
+root=$sdk/opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc
+mc2=$root/mega_moe/arch22
+if [[ ! -f "$mc2/template_linear_algebra_v2/catlass.hpp" ||
+      ! -f "$mc2/utils/block_mmad_w4a4.hpp" ]]; then
+    mc2=$root/mega_moe/op_kernel/arch22
+    sha256sum "$root/common/catlass/include/catlass/catlass.hpp"
+fi
+header=$mc2/utils/block_epilogue_w4a8post_pertoken_swiglu.hpp
+echo "CANN=$sdk MC2=$mc2"
+for info in "$sdk"/version.{cfg,info}; do
+    if [[ -f "$info" ]]; then head -n 5 "$info"; break; fi
+done
+sha256sum "$mc2/utils/block_mmad_w4a4.hpp" "$header" /tmp/adapter.py
+if ! python3 /tmp/adapter.py "$header" /tmp/activation.h; then
+    pattern='127\.|rowAbsMax|GMubDequantScale|ubQuant|SetDeqScale|CAST_RINT'
+    grep -nE "$pattern|swiglu_epilogue" "$header" | head -n 80
+    exit 1
+fi
+sha256sum /tmp/activation.h
+"""
+    )
+    cmd = [
+        "docker",
+        "run",
+        "--rm",
+        "--pull=never",
+        "--network",
+        "none",
+        "-v",
+        f"{adapter}:/tmp/adapter.py:ro",
+        "--entrypoint",
+        "/bin/bash",
+        args.base_image,
+        "-c",
+        probe,
+    ]
+    print(shlex.join(cmd), flush=True)
+    if not args.dry_run:
+        subprocess.run(cmd, check=True)
 
 
 @dataclass(frozen=True)
@@ -154,9 +240,7 @@ def launch_command(
             "attn_ranks_per_dp": 1,
             "ffn_mega_moe": args.mode == "pull",
         },
-        "control_timeout_s": FAILURE_CONTROL_SECONDS
-        if args.cases[0] in FAILURE_CASES
-        else args.timeout,
+        "control_timeout_s": control_timeout(args),
     }
     if change:
         afd["change_id"] = change
@@ -252,6 +336,7 @@ def docker_run(args: argparse.Namespace) -> None:
         or Path("afd-results") / datetime.now().strftime(f"%Y%m%d-%H%M%S-{args.mode}")
     ).resolve()
     model = args.model.resolve()
+    injector = Path(__file__).with_name("afd_recovery_inject.py")
     cmd = [
         "docker",
         "run",
@@ -265,6 +350,8 @@ def docker_run(args: argparse.Namespace) -> None:
         "--shm-size=16g",
         "--env",
         f"AFD_DRIVER_SHA256={hashlib.sha256((ROOT / SCRIPT).read_bytes()).hexdigest()}",
+        "--env",
+        f"AFD_INJECTOR_SHA256={hashlib.sha256(injector.read_bytes()).hexdigest()}",
     ]
     for device in [
         *(f"davinci{i}" for i in args.devices),
@@ -358,6 +445,8 @@ def preview(args: argparse.Namespace) -> None:
         if case == "timeout-F1":
             print("withhold F1; expect failed and retained windows")
             continue
+        if case in STAGED_EVENTS:
+            print("inject", STAGED_EVENTS[case], "deadline", control_timeout(args))
         print(
             "restart and kill" if case == "kill-F1" else "restart",
             victim,
@@ -556,6 +645,21 @@ def launch(
     change: str | None = None,
 ) -> subprocess.Popen:
     command = launch_command(args, slot, ip, port, change)
+    env = {**os.environ, "ASCEND_RT_VISIBLE_DEVICES": slot.visible}
+    case = args.cases[0]
+    event = STAGED_EVENTS.get(case)
+    if event and (
+        (case == "joined-F1" and slot.name == "F1" and change is not None)
+        or (case != "joined-F1" and slot.name == "A1" and change is None)
+    ):
+        # RECOVER uses local DP rank; connector events use global CAM rank.
+        rank = (
+            None if case == "joined-F1" else (0 if case == "cancel-F1" else slot.offset)
+        )
+        env["AFD_A3_INJECTION"] = json.dumps([event, rank])
+        env["PYTHONPATH"] = os.pathsep.join(
+            filter(None, [str(INJECTOR.parent), env.get("PYTHONPATH")])
+        )
     save(
         path / f"{slot.name}.launch.json",
         {
@@ -567,7 +671,7 @@ def launch(
     with (path / f"{slot.name}.log").open("w") as log:
         proc = subprocess.Popen(
             command,
-            env={**os.environ, "ASCEND_RT_VISIBLE_DEVICES": slot.visible},
+            env=env,
             start_new_session=True,
             stdin=subprocess.DEVNULL,
             stdout=log,
@@ -699,7 +803,12 @@ def notify(slot: Slot, payload: dict, path: Path, deadline: float) -> None:
 
 
 def retirement_evidence(
-    path: Path, targets: dict, survivors: list[Slot], expected: list[str]
+    path: Path,
+    targets: dict,
+    survivors: list[Slot],
+    expected: list[str],
+    *,
+    unprepared: str | None = None,
 ) -> dict:
     """Collect this UUID across cold and replacement launch directories."""
     change = targets[survivors[0].name]["change_id"]
@@ -713,7 +822,8 @@ def retirement_evidence(
         first = slot.offset
         if slot.name.startswith("F"):
             first += targets[slot.name]["target"]["num_attention_ranks"]
-        expected_ranks.update(range(first, first + len(slot.devices)))
+        if slot.name != unprepared:
+            expected_ranks.update(range(first, first + len(slot.devices)))
         for log in sorted(path.parent.glob(f"*/{slot.name}.log")):
             for rank, epoch, stage in marker.findall(log.read_text(errors="replace")):
                 epochs.add(epoch)
@@ -734,7 +844,70 @@ def retirement_evidence(
     }
 
 
+def kill_replacement(replacement: subprocess.Popen) -> dict:
+    if sys.platform != "linux":
+        raise RuntimeError("Replacement injection requires the Linux test container")
+    pid = replacement.pid
+    if (
+        replacement.poll() is not None
+        or pid <= 1
+        or os.getsid(pid) != pid
+        or os.getpgid(pid) != pid
+    ):
+        raise RuntimeError("Replacement lost its private process group")
+    os.killpg(pid, signal.SIGKILL)
+    if replacement.wait(timeout=30) != -signal.SIGKILL:
+        raise RuntimeError("Replacement did not exit by SIGKILL")
+    deadline = time.monotonic() + FAILURE_GRACE_SECONDS
+    while group_members(pid):
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Replacement workers did not exit after SIGKILL")
+        time.sleep(0.5)
+    return {"pid": pid, "exit": replacement.returncode}
+
+
+def stage_evidence(
+    case: str, processes: dict[str, subprocess.Popen], targets: dict, before: dict
+) -> dict | None:
+    """Only count a fault at the requested boundary in this round's worker."""
+    joined = case == "joined-F1"
+    name = "F1" if joined else "A1"
+    target = targets[name]["target"]
+    if joined:
+        start = target["num_attention_ranks"] + target["ep_rank_offset"]
+        ranks = list(range(start, start + len(before[name]["workers"])))
+    else:
+        ranks = [0 if case == "cancel-F1" else target["dp_rank_offset"]]
+    paths = [RESULTS / f"hit-{rank}.json" for rank in ranks]
+    if not all(path.is_file() for path in paths):
+        return None
+    hits = [json.loads(path.read_text()) for path in paths]
+    process = processes[name]
+    members = group_members(process.pid)
+    for rank, hit in zip(ranks, hits, strict=True):
+        if (
+            hit["event"] != STAGED_EVENTS[case]
+            or hit["change_id"] != targets[name]["change_id"]
+            or hit["rank"] != rank
+            or hit["pgid"] != process.pid
+            or hit["pid"] not in members
+            or "::EngineCore" not in members[hit["pid"]][1]
+            or hit["reached"] >= hit["deadline"]
+            or (case == "cancel-F1" and hit["observed"] < hit["deadline"])
+        ):
+            raise RuntimeError(f"Invalid {case} injection: {hit}")
+    record = {"slot": name, "hits": hits}
+    if joined:
+        if len({hit["pid"] for hit in hits}) != len(ranks) or any(
+            time.monotonic() >= hit["deadline"] for hit in hits
+        ):
+            raise RuntimeError("Replacement did not join in time on distinct workers")
+        record.update(kill_replacement(process))
+    return record
+
+
 def verify_failure(
+    case: str,
     survivors: list[Slot],
     processes: dict[str, subprocess.Popen],
     before: dict,
@@ -749,7 +922,17 @@ def verify_failure(
     replays: dict[str, dict] = {}
     paused_samples = {slot.name: 0 for slot in survivors if slot.name.startswith("A")}
     confirmed = False
+    injected = case not in STAGED_EVENTS
     while True:
+        if not injected:
+            if case == "joined-F1" and (
+                replays or time.monotonic() >= deadline - FAILURE_GRACE_SECONDS
+            ):
+                raise RuntimeError("F1 did not reach the join boundary before failure")
+            record = stage_evidence(case, processes, targets, before)
+            if record is not None:
+                save(path / "injection.json", record)
+                injected = True
         statuses = {}
         paused = {}
         after = {}
@@ -781,6 +964,8 @@ def verify_failure(
         save(path / "processes.json", after)
         now = time.monotonic()
         if now >= deadline:
+            if not injected:
+                errors.append(f"Missing injection evidence: {case}")
             missing = sorted(
                 slot.name for slot in survivors if slot.name not in replays
             )
@@ -788,6 +973,27 @@ def verify_failure(
                 errors.append(f"Missing failed status: {missing}")
             elif not confirmed:
                 errors.append("Missing post-replay observation")
+        # Warmup tests a failed probe after successful retirement. A delayed
+        # Worker prevents its entire service from reaching the local barrier.
+        warmup = case == "warmup-F1"
+        evidence = retirement_evidence(
+            path,
+            targets,
+            survivors,
+            ["prepared", "destroying", "released"]
+            if warmup
+            else ["prepared", "retained"],
+            unprepared="A1" if case == "cancel-F1" else None,
+        )
+        save(path / "retirement.json", {**evidence, "paused": paused})
+        if not warmup and any(
+            stage in ("destroying", "released")
+            for seq in evidence["stages"].values()
+            for stage in seq
+        ):
+            errors.append("Unsafe retirement before candidate readiness")
+        if now >= deadline:
+            errors.extend(evidence["errors"])
         save(
             path / "failure-checks.json",
             {
@@ -797,21 +1003,13 @@ def verify_failure(
                 "errors": errors,
             },
         )
-        evidence = retirement_evidence(
-            path, targets, survivors, ["prepared", "retained"]
-        )
-        save(path / "retirement.json", {**evidence, "paused": paused})
-        if any(
-            stage in ("destroying", "released")
-            for seq in evidence["stages"].values()
-            for stage in seq
-        ):
-            errors.append("Unsafe retirement without replacement")
-        if now >= deadline:
-            errors.extend(evidence["errors"])
         if errors:
             raise RuntimeError("; ".join(errors))
-        if now >= deadline - FAILURE_GRACE_SECONDS and len(replays) == len(survivors):
+        if (
+            injected
+            and len(replays) == len(survivors)
+            and (case in STAGED_EVENTS or now >= deadline - FAILURE_GRACE_SECONDS)
+        ):
             if confirmed and not evidence["errors"]:
                 return
             confirmed = True
@@ -863,6 +1061,9 @@ def recover(
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"Old {victim} group still present")
             time.sleep(0.5)
+        failure_deadline = (
+            time.monotonic() + control_timeout(args) + FAILURE_GRACE_SECONDS
+        )
         pending = [
             pool.submit(notify, slot, targets[slot.name], path, deadline)
             for slot in survivors
@@ -876,29 +1077,15 @@ def recover(
             )
         if case in FAILURE_CASES:
             if case == "kill-F1":
-                replacement = processes[victim]
-                pid = replacement.pid
-                if (
-                    replacement.poll() is not None
-                    or pid <= 1
-                    or os.getsid(pid) != pid
-                    or os.getpgid(pid) != pid
-                ):
-                    raise RuntimeError("Replacement lost its private process group")
-                os.killpg(pid, signal.SIGKILL)
-                if replacement.wait(timeout=30) != -signal.SIGKILL:
-                    raise RuntimeError("Replacement did not exit by SIGKILL")
-                save(
-                    path / "injection.json",
-                    {"pid": pid, "exit": replacement.returncode},
-                )
+                save(path / "injection.json", kill_replacement(processes[victim]))
             verify_failure(
+                case,
                 survivors,
                 processes,
                 before,
                 targets,
                 path,
-                time.monotonic() + FAILURE_CONTROL_SECONDS + FAILURE_GRACE_SECONDS,
+                failure_deadline,
             )
             return before
         readiness = pool.submit(await_ready, slots, processes, path, deadline, change)
@@ -924,6 +1111,9 @@ def inside(args: argparse.Namespace) -> None:
     digest = hashlib.sha256((ROOT / SCRIPT).read_bytes()).hexdigest()
     if digest != os.environ.get("AFD_DRIVER_SHA256"):
         raise RuntimeError("A3 driver differs from host; rebuild the image")
+    injector_digest = hashlib.sha256(INJECTOR.read_bytes()).hexdigest()
+    if injector_digest != os.environ.get("AFD_INJECTOR_SHA256"):
+        raise RuntimeError("A3 injector differs from host; rebuild the image")
     if args.mode == "pull" and os.environ.get("AFD_PUSH_ONLY") == "1":
         raise RuntimeError("MegaPull needs a full build without --push-only")
     if not RESULTS.is_dir() or not Path("/model/config.json").is_file():
@@ -934,10 +1124,9 @@ def inside(args: argparse.Namespace) -> None:
     passed: list[str] = []
     report: dict[str, Any] = {
         "driver_sha256": digest,
+        "injector_sha256": injector_digest,
         "push_only": os.environ.get("AFD_PUSH_ONLY") == "1",
-        "control_timeout_s": FAILURE_CONTROL_SECONDS
-        if args.cases[0] in FAILURE_CASES
-        else args.timeout,
+        "control_timeout_s": control_timeout(args),
         "mode": args.mode,
         "ip": ip,
         "cases": args.cases,
@@ -949,7 +1138,9 @@ def inside(args: argparse.Namespace) -> None:
     save(summary, report)
     try:
         run_check("devices", ["npu-smi", "info"], 30)
-        run_check("preflight", [sys.executable, "-c", PREFLIGHT], 90)
+        run_check(
+            "preflight", [sys.executable, "-c", PREFLIGHT], 90, AFD_A3_MODE=args.mode
+        )
         if args.mode == "push" and not args.skip_b2:
             check_push(args.devices)
             passed.append("B2")
@@ -1031,6 +1222,9 @@ def device_list(value: str) -> tuple[int, ...]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
+    probe = commands.add_parser("check-pull", help="Check the base image's MC2 headers")
+    probe.add_argument("--base-image", required=True)
+    probe.add_argument("--dry-run", action="store_true")
     image = commands.add_parser(
         "build", help="Build or incrementally update the A3 image"
     )
@@ -1083,7 +1277,9 @@ def main() -> None:
             help="Stop one service per case. Use cold alone for startup only.",
         )
     args = parser.parse_args()
-    if args.action == "build":
+    if args.action == "check-pull":
+        check_pull(args)
+    elif args.action == "build":
         build(args)
     elif args.timeout <= 0 or (
         len(args.cases) > 1
