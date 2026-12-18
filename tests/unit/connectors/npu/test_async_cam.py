@@ -409,15 +409,18 @@ def test_cancel_copy_precedes_ffn_exit_and_discards_unusable_output(
         connector.recv_attn_output()
 
 
-@pytest.mark.parametrize("replacement", [0, 3])
-def test_survivors_retire_once_and_verify_with_a_replacement(push_world, replacement):
+REPLACEMENTS = ((0,), (3,), (1, 3), (0, 3), (1, 2), (0, 2), (0, 1), (2, 3))
+
+
+@pytest.mark.parametrize("replacements", REPLACEMENTS)
+def test_survivors_retire_once_and_verify_replacements(push_world, replacements):
     world = push_world
     change_id = str(uuid4())
     old = [member.cam_pg for member in world.members]
     sessions = [member.ffn_session() for member in world.members]
-    assert all(world.rebuild(change_id, replacement))
+    assert all(world.rebuild(change_id, *replacements))
     assert sorted(map(id, world.torch.destroyed)) == sorted(
-        id(group) for rank, group in enumerate(old) if rank != replacement
+        id(group) for rank, group in enumerate(old) if rank not in replacements
     )
     assert set(world.requests[4:]) == {
         (f"afd_async_cam_{change_id}", "tcp://fresh:1234", rank) for rank in range(4)
@@ -425,7 +428,7 @@ def test_survivors_retire_once_and_verify_with_a_replacement(push_world, replace
     for rank, member in enumerate(world.members):
         assert member.ffn_session() is not sessions[rank]
         assert member.group_name == f"comm-afd_async_cam_{change_id}-{rank}"
-        if rank != replacement:
+        if rank not in replacements:
             assert sessions[rank].comm_args is None
     assert not world.torch.ops.afd_ascend.calls
     deadline = monotonic() + 5
@@ -434,7 +437,7 @@ def test_survivors_retire_once_and_verify_with_a_replacement(push_world, replace
     nonce = store.get("ffn_graph/nonce").decode()
     for rank in range(4):
         marker = store.get(f"ffn_graph/{nonce}/quiescent/{rank}")
-        assert (marker == b"replacement") == (rank == replacement)
+        assert (marker == b"replacement") == (rank in replacements)
         assert store.get(f"ffn_graph/{nonce}/candidate/{rank}") == b"ready"
         assert store.get(f"ffn_graph/{nonce}/probe/{rank}") == b"ready"
     assert world.torch.routes == [[0, 4]] * 4
@@ -448,31 +451,34 @@ def test_survivors_retire_once_and_verify_with_a_replacement(push_world, replace
         member.close()
         member.close()
     assert (
-        len(world.torch.destroyed) == len({id(pg) for pg in world.torch.destroyed}) == 7
+        len(world.torch.destroyed)
+        == len({id(pg) for pg in world.torch.destroyed})
+        == len(old) + len(world.members) - len(replacements)
     )
 
 
-@pytest.mark.parametrize("replacement", [0, 3])
-def test_replacement_rebinds_pull_windows_and_probes_all_ranks(
-    monkeypatch, cam, replacement
+@pytest.mark.parametrize("replacements", REPLACEMENTS)
+def test_replacements_rebind_pull_windows_and_probe_all_ranks(
+    monkeypatch, cam, replacements
 ):
     world = RecoveryTestWorld(monkeypatch, cam.connector_module, mega=True)
-    _, surviving_a, surviving_f, _ = world.members
     old = [
         member.comm_args
         for rank, member in enumerate(world.members)
-        if rank != replacement
+        if rank not in replacements
     ]
-    epoch = surviving_f.graph_startup.session_epoch
+    epoch = world.members[0].graph_startup.session_epoch
     # A failed Store owner must not stop F before local cancellation.
-    surviving_a.graph_startup.fail(RuntimeError("old world gone"))
-    assert surviving_f.ffn_session().keep_serving(False)
+    world.members[0].graph_startup.fail(RuntimeError("old world gone"))
+    for rank in (2, 3):
+        if rank not in replacements:
+            assert world.members[rank].ffn_session().keep_serving(False)
     change_id = str(uuid4())
-    assert all(world.rebuild(change_id, replacement))
-    assert [state.words for state in old] == [{32: -1, 104: 1}] * 3
-    assert len(world.torch.destroyed) == 3
+    assert all(world.rebuild(change_id, *replacements))
+    assert [state.words for state in old] == [{32: -1, 104: 1}] * len(old)
+    assert len(world.torch.destroyed) == len(old)
     assert all(member.comm_args.words == {32: -1} for member in world.members)
-    next_epoch = surviving_a.graph_startup.session_epoch
+    next_epoch = world.members[0].graph_startup.session_epoch
     assert next_epoch != epoch
     ops = world.torch.ops.afd_ascend
     assert {args[4]: args[3] for name, args in ops.calls if name == "pull_init"} == {
@@ -555,9 +561,12 @@ def test_disagreeing_old_sessions_keep_all_windows(push_world):
 
 
 @pytest.mark.parametrize("mega", [False, True], ids=["push", "pull"])
-def test_failed_replacement_window_preserves_every_survivor(monkeypatch, cam, mega):
+@pytest.mark.parametrize("replacements", [(3,), (1, 3)])
+def test_failed_replacement_window_preserves_every_survivor(
+    monkeypatch, cam, mega, replacements
+):
     world = RecoveryTestWorld(monkeypatch, cam.connector_module, mega=mega)
-    survivors = world.members[:3]
+    survivors = [m for m in world.members if m.world_rank not in replacements]
     old = [member.ffn_session() for member in survivors]
 
     def window(name, rank):
@@ -567,7 +576,7 @@ def test_failed_replacement_window_preserves_every_survivor(monkeypatch, cam, me
 
     monkeypatch.setattr(world.module, "query_hccl_window", window)
     with pytest.raises(RuntimeError, match="replacement window unavailable"):
-        world.rebuild(str(uuid4()), replacement=3)
+        world.rebuild(str(uuid4()), *replacements)
     assert not world.torch.destroyed
     for member, session in zip(survivors, old, strict=True):
         assert member.ffn_session() is session

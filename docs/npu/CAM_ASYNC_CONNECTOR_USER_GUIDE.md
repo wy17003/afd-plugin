@@ -326,10 +326,11 @@ actual vendor library path. Missing source operators fail startup.
   Rebuild both native components before following the
   [single-container recovery procedure](../../tests/npu/AFD_RECOVERY_A3.md).
   Keep rank totals and offsets fixed. Each survivor receives its own target;
-  the replacement starts with the round UUID and new Store. The updated
-  retirement handshake requires a valid candidate window on every rank
-  before destruction. Rebuild all services together; this revision still
-  needs A3 qualification.
+  all replacements start with the same round UUID and new Store. Even when
+  both slots of one role fail, every rank needs a valid candidate window
+  before any survivor destroys its old group. Use matching builds on all
+  services. See [A3 coverage](../support.md#tested-runtime-matrix) for the
+  distinction between single-service results and experimental pairs.
 - Attention is eager except for the DeepSeek-V4 native decode graph profile above.
   FFN FULL targets homogeneous W4A8 or W8A8 layers on A3/910C;
   see [supported configuration](../design/npu/async_ffn_runtime.md#selection-and-startup)

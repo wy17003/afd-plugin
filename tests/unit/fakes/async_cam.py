@@ -377,13 +377,13 @@ class RecoveryTestWorld:
             futures = [pool.submit(operation, member) for member in self.members]
             return [future.result(timeout=5) for future in futures]
 
-    def rebuild(self, change_id, replacement=None):
+    def rebuild(self, change_id, *replacements):
         deadline = monotonic() + 5
-        if replacement is not None:
-            self.members[replacement] = self.connector(replacement, change_id)
+        for rank in replacements:
+            self.members[rank] = self.connector(rank, change_id)
 
         def switch(member):
-            if member.world_rank == replacement:
+            if member.world_rank in replacements:
                 member.init_afd_connector()
                 return member.is_initialized
             session = member.ffn_session()

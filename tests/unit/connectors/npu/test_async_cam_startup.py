@@ -28,16 +28,18 @@ def test_startup_import_needs_no_torch_or_vllm_in_clean_process():
         [
             sys.executable,
             "-c",
-            "import sys; "
-            "sys.modules.update(torch=None, vllm=None, "
-            "torch_npu=None, vllm_ascend=None); "
-            "from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup "
-            "import AsyncCAMGraphStartup; "
-            "from afd_plugin.connectors.npu.async_cam_runtime.async_cam_session "
-            "import PullCAMSession, PushCAMSession; "
-            "assert AsyncCAMGraphStartup(0, 1, 2).mode == 'eager'; "
-            "assert PullCAMSession.requires_drain; "
-            "assert not PushCAMSession.requires_drain",
+            (
+                "import sys; "
+                "sys.modules.update(torch=None, vllm=None, "
+                "torch_npu=None, vllm_ascend=None); "
+                "from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup "
+                "import AsyncCAMGraphStartup; "
+                "from afd_plugin.connectors.npu.async_cam_runtime.async_cam_session "
+                "import PullCAMSession, PushCAMSession; "
+                "assert AsyncCAMGraphStartup(0, 1, 2).mode == 'eager'; "
+                "assert PullCAMSession.requires_drain; "
+                "assert not PushCAMSession.requires_drain"
+            ),
         ],
         capture_output=True,
         text=True,
@@ -127,14 +129,19 @@ def test_shared_failure_survives_compatibility_write_failure(monkeypatch):
         owners[-1].check_failure()
 
 
-def test_retirement_rejects_survivors_from_different_sessions():
-    owners = startup_world(1, 1)
-    with ThreadPoolExecutor(max_workers=2) as pool:
+@pytest.mark.parametrize(
+    "epochs",
+    [(1, 2), (1, None, 2, None), (None, None, None, None)],
+    ids=["conflicting", "conflicting-with-replacements", "no-survivors"],
+)
+def test_retirement_requires_one_shared_survivor_epoch(epochs):
+    owners = startup_world(1, len(epochs) - 1)
+    with ThreadPoolExecutor(max_workers=len(owners)) as pool:
         tasks = [
             pool.submit(
                 owner.confirm_retirement, epoch, startup_module.time.monotonic() + 3
             )
-            for epoch, owner in enumerate(owners, start=1)
+            for epoch, owner in zip(epochs, owners, strict=True)
         ]
         for task in tasks:
             with pytest.raises(RuntimeError, match="retired session"):

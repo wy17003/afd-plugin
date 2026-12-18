@@ -178,10 +178,12 @@ Run the [native receive cancellation check](../../../../tests/npu/README.md#push
 in a separate launch.
 
 For a recovery run, enable the endpoint on all services from cold start.
-After the failed process tree exits, keep its model and rank interval and
-start only that slot with the new round UUID and Store. Send the
+After all failed process trees exit, send the
 [local target](../../../../docs/configuration.md#fixed-slot-recovery) to
-each survivor. No role changes its worker count or reloads surviving weights.
+each survivor. Launch each replacement with its original model and rank
+interval and the same new round UUID and Store. For an experimental pair,
+start both before waiting for readiness. No role changes its worker count
+or reloads surviving weights.
 
 ## Prefill/Decode deployment
 

@@ -453,6 +453,14 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
     def _initialize_graph_startup(
         self, startup: AsyncCAMGraphStartup, store: Store
     ) -> None:
+        if startup is self.graph_startup and startup.deadline is not None:
+            # A partial replacement can block before negotiation or HTTP startup.
+            # This records local Store access, not group or candidate readiness.
+            logger.info(
+                "AFD replacement change=%s rank=%d stage=store_connected",
+                self.afd_config.change_id,
+                self.world_rank,
+            )
         signature = repr(
             (
                 self.attn_size,

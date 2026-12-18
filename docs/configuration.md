@@ -66,8 +66,8 @@ The control API is experimental and off by default. When enabled,
 `AFDTopologyManager` probes every local EngineCore at startup. An
 unsupported Worker or failed probe stops the launch.
 The [native receive path](design/npu/cam_async_routed_ops.md#push-receive-cancellation)
-requires matching rebuilt bindings and kernels. NPU fault-injection
-qualification is pending.
+requires matching rebuilt bindings and kernels. See the
+[tested scope](support.md#tested-runtime-matrix) for A3 evidence.
 Keep `change_id` unset for normal cold starts. Do not configure the retired
 `addr` or `peer_control_addrs` registration fields.
 
@@ -95,10 +95,11 @@ traffic, each Attention rank must complete a round trip through every FFN
 rank with finite results within the recovery deadline. See the
 [A3 validation procedure](../tests/npu/AFD_RECOVERY_A3.md).
 
-For a single failed service, pause group traffic and confirm termination of
-the entire failed process tree before starting its replacement. Allocate a
-fresh Store address and UUID. Send `POST /afd/topology` concurrently to each
-survivor with **only its own assignment**, for example:
+Pause group traffic and identify all failed slots before submitting a round.
+For one failed service or an experimental pair, confirm **all** failed process
+trees have exited before reusing any slot. Allocate one fresh Store address
+and one UUID for the whole round. Send `POST /afd/topology` concurrently to
+each survivor with **only its own assignment**, for example:
 
 ```json
 {
@@ -120,8 +121,14 @@ target or malformed UUID returns 400 via vLLM's request validation handler.
 A valid but unknown GET UUID returns 404. Explicit `null` means removal and returns 409, as do
 changes to the assignment. These rejections do not pause inference.
 
-Start the replacement in its original slot with the same new `host`, `port`
-and `change_id` in `afd`. Do not POST to it. Poll all services via
+Start all replacements in their original slots with the same new `host`,
+`port` and `change_id` in `afd`. Do not POST to them or wait for one to
+become ready before starting the others. For example, if A1 and F1 fail
+together, only A0 and F0 receive POST. Both new processes participate in
+the same six-rank handshake in the A3 six-DIE layout. If A0 fails, its
+replacement provides the new Store. With no survivor, use a cold start
+without a change ID. Do not add a new failure to a pending round.
+Poll all services via
 `GET /afd/changes/{change_id}` as their HTTP endpoints become available.
 Both routes return only `change_id` and `status` on success. POST returns
 202 while pending, 200 on a terminal replay. Retry uncertain delivery with

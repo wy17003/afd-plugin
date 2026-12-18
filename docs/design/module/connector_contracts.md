@@ -436,13 +436,20 @@ Before creating the new group, each rank publishes a quiescence record on
 the new Store under the change UUID and session nonce. A survivor can enter
 this handshake only through rebuild after device synchronization and local
 engine preparation. It reports its old session epoch. A replacement reports
-no old session; the launcher has already confirmed its predecessor exited.
+no old session; the launcher has already confirmed all failed process trees
+exited. Several ranks, including an entire role, can report replacement in
+one round. The remaining ranks have to agree on one nonzero old epoch.
+An all-replacement world has no such epoch and uses cold startup instead.
 With unchanged numbering this accounts for every old writer. Missing records,
 inconsistent survivor epochs or timeout prevent retirement. This assumes
 device synchronization drains prior remote writes; validate that guarantee
 on the target transport, including failure during dispatch or combine.
 
-Survivor logs identify the change UUID, CAM rank and old session epoch.
+The replacement's `store_connected` log identifies its UUID and rank on
+entry to the Store callback, before negotiation. This distinguishes a
+partial join from a launch failure even if the API never starts. It does
+not imply candidate readiness. Survivor logs identify the change UUID,
+CAM rank and old session epoch.
 The connector uses the vLLM logger hierarchy so the normal INFO events and
 the retained-window WARNING reach the same worker log. Capture at INFO for
 retirement validation; a missing event is incomplete evidence.
