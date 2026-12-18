@@ -6,6 +6,10 @@ Both GPU and Ascend target vLLM 0.34.0. See the
 [Ascend upgrade record](https://github.com/vllm-project/afd-plugin/pull/651)
 for A3 validation.
 
+For fixed-slot service recovery, use the [A3 validation procedure](../tests/npu/AFD_RECOVERY_A3.md)
+with matching recovery builds on all services. The DSpark graph recipes
+below do not exercise the TP1 eager recovery protocol.
+
 ## Directory layout
 
 Recipes are organized by hardware backend, connector, and model:

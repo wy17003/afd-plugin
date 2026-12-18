@@ -6,13 +6,12 @@ import sys
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
-from time import monotonic
+from time import monotonic, sleep
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
-from afd_plugin.connectors.npu.async_cam_runtime.async_cam_window import HCCLWindow
 from tests.unit.fakes.async_cam import (
     RecoveryTestWorld,
     _FakeTensor,
@@ -404,6 +403,8 @@ def test_cancel_copy_precedes_ffn_exit_and_discards_unusable_output(
             pending.result(timeout=3)
     assert exc.value.session is session
     assert session.wait_submissions_stopped(monotonic() + 1)
+    with pytest.raises(RuntimeError, match="Retain"):
+        connector.close()
     with pytest.raises(push_world.module.CAMReceiverStoppedError):
         connector.recv_attn_output()
 
@@ -434,6 +435,7 @@ def test_survivors_retire_once_and_verify_with_a_replacement(push_world, replace
     for rank in range(4):
         marker = store.get(f"ffn_graph/{nonce}/quiescent/{rank}")
         assert (marker == b"replacement") == (rank == replacement)
+        assert store.get(f"ffn_graph/{nonce}/candidate/{rank}") == b"ready"
         assert store.get(f"ffn_graph/{nonce}/probe/{rank}") == b"ready"
     assert world.torch.routes == [[0, 4]] * 4
     assert sorted(name for name, _ in world.torch.ops.afd_ascend.calls) == [
@@ -552,31 +554,51 @@ def test_disagreeing_old_sessions_keep_all_windows(push_world):
             member.close()
 
 
+@pytest.mark.parametrize("mega", [False, True], ids=["push", "pull"])
+def test_failed_replacement_window_preserves_every_survivor(monkeypatch, cam, mega):
+    world = RecoveryTestWorld(monkeypatch, cam.connector_module, mega=mega)
+    survivors = world.members[:3]
+    old = [member.ffn_session() for member in survivors]
+
+    def window(name, rank):
+        if rank == 3:
+            raise RuntimeError("replacement window unavailable")
+        return world.window(name, rank)
+
+    monkeypatch.setattr(world.module, "query_hccl_window", window)
+    with pytest.raises(RuntimeError, match="replacement window unavailable"):
+        world.rebuild(str(uuid4()), replacement=3)
+    assert not world.torch.destroyed
+    for member, session in zip(survivors, old, strict=True):
+        assert member.ffn_session() is session
+        assert session.comm_args is not None
+        with pytest.raises(RuntimeError, match="Retain"):
+            member.close()
+
+
 @pytest.mark.parametrize("failure", ["group", "overlap", "destroy", "late"])
 def test_rebuild_failure_never_retries_retirement(push_world, failure, monkeypatch):
     world, connector = push_world, push_world.members[0]
     session, group = connector.ffn_session(), connector.cam_pg
-    session.stop_submitting()
-    with pytest.raises(RuntimeError, match="Retain"):
-        connector.close()
-    session.issue_cancel_copy()
-    now = SimpleNamespace(monotonic=lambda: 1)
+    now = SimpleNamespace(monotonic=monotonic, sleep=sleep)
     monkeypatch.setattr(sys.modules[connector.graph_startup.__module__], "time", now)
 
     def create(**kwargs):
+        candidate = world.join(**kwargs)
+        if kwargs["rank"] != 0:
+            return candidate
         if failure == "group":
             raise RuntimeError("group unavailable")
-        name = connector.group_name if failure == "overlap" else "fresh-0"
-        world.windows[name] = (
-            world.windows[connector.group_name]
-            if failure == "overlap"
-            else HCCLWindow(2048, 512)
-        )
-        backend = SimpleNamespace(get_hccl_comm_name=lambda _: name)
-        return SimpleNamespace(_get_backend=lambda _: backend)
+        if failure == "overlap":
+            world.windows[f"comm-{kwargs['group_name']}-0"] = world.windows[
+                connector.group_name
+            ]
+        return candidate
 
     def destroy(pg):
         world.torch.destroyed.append(pg)
+        if pg is not group:
+            return
         if failure == "destroy":
             raise RuntimeError("destroy failed")
         now.monotonic = lambda: float("inf")
@@ -587,11 +609,14 @@ def test_rebuild_failure_never_retries_retirement(push_world, failure, monkeypat
     with pytest.raises(
         (TimeoutError, RuntimeError), match="group|overlap|destroy|expired"
     ):
-        connector.rebuild_session(*args)
+        world.rebuild(args[0])
     with pytest.raises((TimeoutError, RuntimeError)):
         connector.rebuild_session(*args)
     with pytest.raises(RuntimeError, match="Retain"):
         connector.close()
     assert connector.cam_pg is (None if failure == "late" else group)
     assert session.comm_args is not None
-    assert world.torch.destroyed == ([group] if failure in {"destroy", "late"} else [])
+    if failure in {"destroy", "late"}:
+        assert sum(pg is group for pg in world.torch.destroyed) == 1
+    else:
+        assert not world.torch.destroyed

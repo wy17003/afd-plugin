@@ -453,7 +453,13 @@ before retirement emits `retained`. These markers describe host control flow;
 they do not establish the completion time of remote device writes.
 
 Each survivor holds both groups until it has two valid disjoint ranges.
-It then destroys its own old group once and releases the old session after
+After local session initialization and window validation, every rank,
+including every replacement rank, publishes `candidate` on the new Store.
+The barrier uses the original deadline. Quiescence alone does not authorize
+destruction: a failed window query or a missing candidate keeps the old
+groups on all survivors. The recovery transport signature includes
+`candidate_v1` to reject peers that would skip this barrier.
+Each survivor then destroys its own old group once and releases the old session after
 successful retirement. A replacement only joins the new group. A failed or
 late operation retains the outstanding resources and its local stage.
 Neither a duplicate command nor shutdown retries an uncertain destruction.
@@ -465,6 +471,13 @@ event after combine receive. It then joins the same phase. All ranks wait
 for every `ready` marker under the new session nonce before serving traffic.
 Transfer errors, non-finite outputs and expired deadlines fail the probe.
 The finite check runs only during recovery-enabled startup and verification.
+Failure at verification leaves admission closed; it cannot restore a retired
+group. Python audit events identify three recovery boundaries: `afd.cam.window`
+before the survivor queries the new window, `afd.cam.candidate` before the
+rank publishes readiness for retirement and `afd.cam.warmup` after the
+Attention round trip but before accepting its result at the probe barrier.
+Their arguments are the change UUID, CAM rank and monotonic deadline. The
+plugin installs no hook and exposes no fault controls through HTTP.
 The [A3 procedure](../../../tests/npu/AFD_RECOVERY_A3.md) separately compares
 model outputs. Safe HCCL teardown and device reuse need hardware evidence.
 

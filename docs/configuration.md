@@ -88,7 +88,9 @@ On independently numbered Async CAM services, opting in also selects the
 Set `ffn_mega_moe=false` for AsyncPush or `true` for MegaPull in
 `connector_extra_config` on all four services. Push synchronizes receives
 before consuming metadata. Pull uses the STOP field in the session state. Use direct NPU launch (`TASK_QUEUE_ENABLE=0`) for recovery.
-Each survivor needs memory for two independent HCCL windows. Before resuming
+Each survivor needs memory for two independent HCCL windows. Use the same
+recovery protocol revision on all services: every rank, including replacements,
+must validate its new window before any survivor retires the old group. Before resuming
 traffic, each Attention rank must complete a round trip through every FFN
 rank with finite results within the recovery deadline. See the
 [A3 validation procedure](../tests/npu/AFD_RECOVERY_A3.md).

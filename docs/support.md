@@ -44,7 +44,10 @@ Independent Async CAM service numbering for DeepSeek-V4 is experimental.
 The [recovery probe](design/module/connector_contracts.md#cam-session-recovery)
 checks HCCL round-trip completion and finite output. The
 [A3 procedure](../tests/npu/AFD_RECOVERY_A3.md) covers one Attention or one FFN
-failure per round for AsyncPush and MegaPull. The unified per-service protocol still needs hardware validation.
+failure per round for AsyncPush and MegaPull. A3 testing at `8fb1914` covered
+TP1 eager AsyncPush F1/A1 replacement, streaming abort and missing or killed
+F1 replacements. That run predates the all-rank candidate window barrier;
+it does not qualify the new handshake or MegaPull.
 
 Four-service A3 qualification on a CANN 9.3.0.P257 host with the W4A8 MTP
 checkpoint, TP1, eager execution, no speculative decoding: token-identical

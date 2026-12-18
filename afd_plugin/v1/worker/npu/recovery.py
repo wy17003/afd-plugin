@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -210,6 +211,10 @@ def prepare_afd_recovery(
         accepted()
         command.remaining()
         state.stage = "issue cancel copy"
+        sys.audit(
+            "afd.worker.cancel", command.change_id, command.rank, command.deadline
+        )
+        command.remaining()
         cancel_stream = session.issue_cancel_copy()
         command.remaining()
         state.stage = "abort old streams"

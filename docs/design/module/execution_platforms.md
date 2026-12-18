@@ -93,7 +93,11 @@ host queue could post old operations after a stream abort. Recovery leaves
 this setting unchanged.
 
 The worker fences execution and calls `session.stop_submitting()` before
-acknowledging acceptance. The session's `issue_cancel_copy()` starts an
+acknowledging acceptance. Before issuing cancellation it emits the
+`afd.worker.cancel` Python audit event (change UUID, local EngineCore rank,
+monotonic deadline) and rechecks the deadline. A delayed control thread
+cannot issue a late copy or report preparation after expiry.
+The session's `issue_cancel_copy()` starts an
 asynchronous write and returns its dedicated stream. The control thread
 aborts each distinct busy or unconfirmed execution stream, excluding that
 copy stream. It waits for producers to leave, requires

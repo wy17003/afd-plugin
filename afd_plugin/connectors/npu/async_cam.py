@@ -15,6 +15,7 @@ derivation and supported paths.
 from __future__ import annotations
 
 import os
+import sys
 import time
 from collections.abc import Mapping
 from contextlib import AbstractContextManager
@@ -406,7 +407,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 # Probe only after the worker has bound all new receivers.
                 assert recovery is not None and self.graph_startup.deadline is not None
                 query_hccl_window(self.group_name, self.world_rank)
-                remaining_seconds(self.graph_startup.deadline)
+                self._confirm_candidate(self.graph_startup, change_id)
                 recovery.stage = "awaiting probe"
             self._initialized = True
         except Exception as exc:
@@ -466,6 +467,10 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             )
         )
         signature = self._session.signature_prefix + signature
+        if startup.deadline is not None:
+            # A peer without the candidate barrier could retire its old group
+            # while another rank is still validating its window.
+            signature += ":candidate_v1"
         startup.initialize(store, signature)
         if startup.deadline is not None:
             # Survivors reach rebuild only after all local workers synchronized.
@@ -482,6 +487,13 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                     "Async CAM graph source rows exceed the uint16 protocol bound"
                 )
             startup.phase("validated")
+
+    def _confirm_candidate(self, startup: AsyncCAMGraphStartup, change_id: str) -> None:
+        """Include replacements in the last barrier before any destructive step."""
+        assert startup.deadline is not None
+        remaining_seconds(startup.deadline)
+        sys.audit("afd.cam.candidate", change_id, self.world_rank, startup.deadline)
+        startup.phase("candidate", startup.deadline)
 
     def wait_graph_device(
         self, event: torch.npu.Event, deadline: float | None = None
@@ -624,11 +636,12 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             remaining_seconds(deadline)
             name = self._comm_name(group)
             remaining_seconds(deadline)
+            sys.audit("afd.cam.window", change_id, self.world_rank, deadline)
             window = query_hccl_window(name, self.world_rank)
             ensure_independent_windows(old_window, window)
             remaining_seconds(deadline)
             session.initialize(f"npu:{self.local_rank}", name)
-            remaining_seconds(deadline)
+            self._confirm_candidate(startup, change_id)
             # No further queries or submissions to the old communicator.
             # Never retry an ambiguous HCCL shutdown, including from close().
             recovery.stage = "retiring old group"
@@ -688,6 +701,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 self.graph_startup.wait_service_ready(deadline)
                 remaining_seconds(deadline)
                 self._run_attention_startup(deadline)
+                sys.audit("afd.cam.warmup", change_id, self.world_rank, deadline)
             else:
                 # Worker enters verification only after starting the receiver.
                 self.graph_startup.service_ready()
