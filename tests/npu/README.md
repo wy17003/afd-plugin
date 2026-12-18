@@ -12,7 +12,7 @@ keep their original processes.
 
 | File | Needs | Purpose |
 | --- | --- | --- |
-| [`afd_recovery_a3.py`](afd_recovery_a3.py) | Docker, A3, W4A8 model | Build the image, start four services and inject one fault per round. Use `--dry-run` for host planning. |
+| [`afd_recovery_a3.py`](afd_recovery_a3.py) | Docker for `check-pull` and `build`; A3 and W4A8 model for `run` | Check MC2 adaptation, verify full builds and inject one service fault per round. Use `--dry-run` for host planning. |
 | [`afd_recovery_inject.py`](afd_recovery_inject.py) | A3 validation image only | Hold or fail a selected recovery boundary in one service tree. The driver verifies rank and round evidence. |
 | `afd_async_precision.py` | torchrun, 4 ranks | Independent dispatch and weighted-combine reference |
 | `afd_async_performance.py` | torchrun, 4 ranks | Per-operator and complete-round measurements |

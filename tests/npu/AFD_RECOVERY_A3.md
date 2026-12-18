@@ -2,7 +2,7 @@
 
 **首轮目标是用一个容器连续验证两次单服务故障。** 先停 F1，恢复推理后再停 A1。每轮只有目标服务换进程，其余三个服务接收新拓扑、重建 CAMWorld，保持原 API 和 EngineCore 进程。
 
-在 **A3 宿主机的同一个 Bash 终端** 按第 1 至 5 节执行。第 6 节再测生成中故障和 MegaPull。命令失败时先看第 7 节，避免用旧镜像或上一轮结果继续验收。[历史记录](../../docs/support.md#tested-runtime-matrix)中的 `8fb1914` 已覆盖 Push 的 F1/A1 恢复和两种早期故障。新版本增加全员候选窗口确认，需要重新构建并验证。沿用已核实的实验环境时可直接执行 **6.2（A+）和 6.3（B）**。
+在 **A3 宿主机的同一个 Bash 终端** 按第 1 至 5 节执行。第 6 节再测生成中故障和 MegaPull。命令失败时先看第 7 节，避免用旧镜像或上一轮结果继续验收。[历史记录](../../docs/support.md#tested-runtime-matrix)中的 `8fb1914` 已覆盖 Push 的 F1/A1 恢复和两种早期故障。`bfdcf55` 的 A3 记录覆盖第 6.2 节全部 12 个 Push 用例。沿用已核实的实验环境、仅补测 MegaPull 时，可直接执行 **6.3（B）**。
 
 | 步骤 | 在哪里做 | 何时继续 |
 | --- | --- | --- |
@@ -345,20 +345,42 @@ done
 
 ### 6.3 Step 2.1-B：MegaPull TP1 Eager
 
-在第 6.2 节同一宿主机终端执行。先用**未剔除 Mega 算子**的基础镜像检查 MC2 头文件。该检查不传入 DIE 和模型，临时容器只读挂载仓库现有的激活适配脚本，按 CMake 的布局执行。检查通过不等于原生编译成功。
+在 **A3 宿主机** 同步两笔提交后执行，无需进入容器或先跑第 6.2 节。以下命令从已核实的基础镜像构建新镜像，使用独立结果目录。预检和构建均不传入 DIE 或权重。
 
 ```bash
-python3 "$A3" check-pull --base-image "$BASE" 2>&1 | tee "$OUT/check-pull.log"
+cd /home/cyz/afd-plugin-a3-step21
+set -euo pipefail
+umask 077
+test -z "$(git status --porcelain)"
+A3=tests/npu/afd_recovery_a3.py
+BASE=afd-a3:recovery-pinned
 PULL=afd-a3:pull-$(git rev-parse --short HEAD)
+mkdir -p afd-results
+OUT=$(mktemp -d "$PWD/afd-results/pull.XXXXXXXX")
+echo "OUT=$OUT"
+git rev-parse HEAD | tee "$OUT/commit.txt"
+docker image inspect "$BASE" --format '{{.Id}}' | tee "$OUT/base-image.txt"
+python3 "$A3" check-pull --base-image "$BASE" 2>&1 | tee "$OUT/check-pull.log"
 python3 "$A3" build --base-image "$BASE" --image "$PULL" \
     2>&1 | tee "$OUT/build-pull.log"
-pull=("${run[@]}" --image "$PULL" --mode pull)
-for c in F1 A1 stream-F1 stream-A1 timeout-F1 kill-F1; do
-    "${pull[@]}" --cases "$c" --out "$OUT/pull-$c"
-done
+docker image inspect "$PULL" --format '{{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}}' \
+    | tee "$OUT/pull-image.txt"
+test "$(awk '{print $2}' "$OUT/pull-image.txt")" = "$(cat "$OUT/commit.txt")"
 ```
 
-若 CANN 激活适配失败，保留 `check-pull.log`（SDK 路径、版本、头文件摘要和相关行）、基础镜像 ID 和可用的完整构建日志。此时 B 记为**构建阻塞**，不要用 Push-only 镜像替代。若摘要和片段不足以定位，请另提供该镜像中对应的 MC2 激活函数及其依赖的量化片段。
+1. **基础镜像预检**：`check-pull.log` 应出现 `MC2 activation adaptation passed`。临时容器只读挂载当前适配脚本，检查 MC2 头文件及依赖并生成临时激活头。此次 CANN 9.3.0.P257 样本的原始头 SHA-256 为 `9d4406b82c39e7d99c3ab7cfd0aa7861d3bf752316f74d0729d23869f7a97415`，生成头为 `ed914003a0ebf3987a4f74ecf340d5419be795da6371b24cf32b0daca4234502`。这两个值仅用于复核该样本。
+2. **完整构建**：不传 `--push-only`。构建后驱动自动在新镜像中重新生成激活头，与 CMake 使用的脚本和生成头分别逐字节比对，记录扩展及算子库摘要，并用 `nm` 检查 `aclnnAfdMegaMoeComm`、`aclnnAfdMegaMoePullNative` 及各自的 `GetWorkspaceSize` 导出。命令需正常退出且 `build-pull.log` 出现 `MegaPull build verification passed`。如仅复核已构建的镜像，可执行 `python3 "$A3" check-pull --built-image "$PULL"`。
+
+任一步失败即停止，保留本轮 `OUT` 下的提交号、镜像 ID 和已有日志，B 记为**构建阻塞**。两步通过仅证明头文件适配和构建产物检查通过。继续在同一宿主机终端执行 `npu-smi info`，确认示例中的 6 个 DIE 仍空闲，再执行以下命令。
+
+```bash
+MODEL=/home/cyz/DeepSeek-V4-Flash-w4a8-mtp
+DEVICES=0,1,2,3,8,9
+pull=(python3 -u "$A3" run --model "$MODEL" --devices "$DEVICES" --image "$PULL" --mode pull)
+for c in F1 A1 stream-F1 stream-A1 timeout-F1 kill-F1; do
+    "${pull[@]}" --cases "$c" --out "$OUT/pull-$c" 2>&1 | tee "$OUT/pull-$c.log"
+done
+```
 
 每个 Pull 用例都检查两组 Mega ACLNN 符号、五个 PyTorch 入口及 ModelSlim 路由专家 W4A8 per-channel 配置。四端均使用 `ffn_mega_moe=true`；不执行 Push 专用 B2。检查每份 `summary.json` 的 `mode=pull`、`push_only=false`、`status=passed` 和 `passed=["B1", "<用例>"]`。正向使用各自的 Pull 冷启动基线；流式要求故障前两端均已出 token，健康端中止旧流，随后新请求恢复；负向沿用第 6.2 节对应条件。流式证据仅证明请求在途，不能定位到具体 Mega 融合算子的执行时刻。Push 与 Pull 分别归档。
 
@@ -398,6 +420,6 @@ python3 -u "$A3" run --image "$IMAGE" --model "$MODEL" --devices "$DEVICES" \
     --mode push --cases A1 --timeout 1800
 ```
 
-只改 Python 通常可复用原生编译层。修改 `csrc/npu` 后需重建并重跑 Push B2。默认冷启动和正向恢复各有 1200 秒预算；负向控制时限按第 6.2 节固定。恢复预算包括替换端加载权重的时间。超时即失败，不会重启健康服务补救。
+只改运行时 Python 通常可复用原生编译层。修改 `csrc/npu` 后需重建镜像；验证 Push 时在新镜像重跑 B2。仅补测 MegaPull 时按第 6.3 节执行。默认冷启动和正向恢复各有 1200 秒预算；负向控制时限按第 6.2 节固定。恢复预算包括替换端加载权重的时间。超时即失败，不会重启健康服务补救。
 
 协议详见[恢复配置](../../docs/configuration.md#fixed-slot-recovery)、[Worker 取消顺序](../../docs/design/module/execution_platforms.md#npu-worker-recovery)和[通信组切换](../../docs/design/module/connector_contracts.md#cam-session-recovery)。

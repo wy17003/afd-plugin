@@ -123,8 +123,8 @@ def control_timeout(args: argparse.Namespace) -> int:
     return FAILURE_CONTROL_SECONDS if case in FAILURE_CASES else args.timeout
 
 
-def check_pull(args: argparse.Namespace) -> None:
-    """Exercise the repository's MC2 adapter in the base image without a DIE."""
+def check_pull(image: str, *, built: bool, dry_run: bool) -> None:
+    """Verify SDK adaptation and, for full builds, the actual packaged artifacts."""
     adapter = (
         ROOT
         / "csrc/npu/ascend_kernels/afd_mega_moe_pull_native/op_kernel"
@@ -149,14 +149,41 @@ for info in "$sdk"/version.{cfg,info}; do
     if [[ -f "$info" ]]; then head -n 5 "$info"; break; fi
 done
 sha256sum "$mc2/utils/block_mmad_w4a4.hpp" "$header" /tmp/adapter.py
+if grep -Fq '#include "swiglu_epilogue_common.hpp"' "$header"; then
+    sha256sum "$mc2/utils/swiglu_epilogue_common.hpp"
+fi
 if ! python3 /tmp/adapter.py "$header" /tmp/activation.h; then
     pattern='127\.|rowAbsMax|GMubDequantScale|ubQuant|SetDeqScale|CAST_RINT'
     grep -nE "$pattern|swiglu_epilogue" "$header" | head -n 80
     exit 1
 fi
 sha256sum /tmp/activation.h
+echo "MC2 activation adaptation passed"
 """
     )
+    if built:
+        # Check the CMake output, not just a second run of the preflight.
+        # Inspect the ELF without loading torch_npu or requiring a driver.
+        probe += r"""
+cd /opt/afd-plugin
+test "$AFD_PUSH_ONLY" = 0
+kernel=csrc/npu/build/ascend_kernels_ascend910_93_proj/op_kernel
+generated=$kernel/afd_mega_moe_activation.h
+vendor=afd_plugin/_cann_ops_custom/vendors/afd-plugin/op_api/lib/libcust_opapi.so
+sha256sum "$generated" "$vendor" afd_plugin/_C_ascend*.so
+cmp /tmp/adapter.py "$kernel/afd_mega_moe_patch_activation.py"
+cmp /tmp/activation.h "$generated"
+nm -D --defined-only --format=posix "$vendor" > /tmp/exports
+for op in aclnnAfdMegaMoeComm aclnnAfdMegaMoePullNative; do
+    for symbol in "$op" "${op}GetWorkspaceSize"; do
+        if ! grep -E "^$symbol(@[^ ]+)? " /tmp/exports; then
+            echo "Missing MegaPull ACLNN export: $symbol" >&2
+            exit 1
+        fi
+    done
+done
+echo "MegaPull build verification passed"
+"""
     cmd = [
         "docker",
         "run",
@@ -168,13 +195,16 @@ sha256sum /tmp/activation.h
         f"{adapter}:/tmp/adapter.py:ro",
         "--entrypoint",
         "/bin/bash",
-        args.base_image,
+        image,
         "-c",
         probe,
     ]
-    print(shlex.join(cmd), flush=True)
-    if not args.dry_run:
-        subprocess.run(cmd, check=True)
+    if dry_run:
+        print(shlex.join(cmd))
+        return
+    # Keep success markers out of the log until the container emits them.
+    print(f"Checking MegaPull {'build' if built else 'SDK'}: {image}", flush=True)
+    subprocess.run(cmd, check=True)
 
 
 @dataclass(frozen=True)
@@ -328,6 +358,8 @@ def build(args: argparse.Namespace) -> None:
             ],
             check=True,
         )
+    if not args.push_only:
+        check_pull(args.image, built=True, dry_run=args.dry_run)
 
 
 def docker_run(args: argparse.Namespace) -> None:
@@ -1222,8 +1254,10 @@ def device_list(value: str) -> tuple[int, ...]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    probe = commands.add_parser("check-pull", help="Check the base image's MC2 headers")
-    probe.add_argument("--base-image", required=True)
+    probe = commands.add_parser("check-pull", help="Check MC2 headers or A3 build")
+    images = probe.add_mutually_exclusive_group(required=True)
+    images.add_argument("--base-image", help="Check SDK header adaptation before build")
+    images.add_argument("--built-image", help="Check CMake output and ACLNN exports")
     probe.add_argument("--dry-run", action="store_true")
     image = commands.add_parser(
         "build", help="Build or incrementally update the A3 image"
@@ -1278,7 +1312,11 @@ def main() -> None:
         )
     args = parser.parse_args()
     if args.action == "check-pull":
-        check_pull(args)
+        check_pull(
+            args.built_image or args.base_image,
+            built=args.built_image is not None,
+            dry_run=args.dry_run,
+        )
     elif args.action == "build":
         build(args)
     elif args.timeout <= 0 or (
