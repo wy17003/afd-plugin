@@ -392,6 +392,7 @@ def config_environment(interface: str, devices: tuple[int, ...]) -> str:
         VLLM_USE_V2_MODEL_RUNNER="1",
         TASK_QUEUE_ENABLE="0",
         VLLM_PLUGINS="ascend,afd,afd_recovery",
+        VLLM_LOGGING_LEVEL="INFO",
         VLLM_ASCEND_ENABLE_FLASHCOMM1="0",
         BATCH_SIZE_FACTOR="0.00390625",
         HCCL_BUFFSIZE="256",
@@ -697,6 +698,42 @@ def notify(slot: Slot, payload: dict, path: Path, deadline: float) -> None:
             )
 
 
+def retirement_evidence(
+    path: Path, targets: dict, survivors: list[Slot], expected: list[str]
+) -> dict:
+    """Collect this UUID across cold and replacement launch directories."""
+    change = targets[survivors[0].name]["change_id"]
+    marker = re.compile(
+        rf"AFD retirement change={change} rank=(\d+) epoch=(\d+) stage=(\w+)"
+    )
+    expected_ranks: set[int] = set()
+    stages: dict[int, list[str]] = {}
+    epochs = set()
+    for slot in survivors:
+        first = slot.offset
+        if slot.name.startswith("F"):
+            first += targets[slot.name]["target"]["num_attention_ranks"]
+        expected_ranks.update(range(first, first + len(slot.devices)))
+        for log in sorted(path.parent.glob(f"*/{slot.name}.log")):
+            for rank, epoch, stage in marker.findall(log.read_text(errors="replace")):
+                epochs.add(epoch)
+                stages.setdefault(int(rank), []).append(stage)
+    errors = []
+    for rank in sorted(expected_ranks | stages.keys()):
+        want = expected if rank in expected_ranks else []
+        actual = stages.get(rank, [])
+        if actual != want:
+            errors.append(f"rank {rank}: expected {want}, observed {actual}")
+    if len(epochs) != 1 or "0" in epochs:
+        errors.append(f"expected one nonzero old epoch, observed {sorted(epochs)}")
+    return {
+        "change_id": change,
+        "epochs": sorted(epochs),
+        "stages": stages,
+        "errors": errors,
+    }
+
+
 def verify_failure(
     survivors: list[Slot],
     processes: dict[str, subprocess.Popen],
@@ -705,77 +742,80 @@ def verify_failure(
     path: Path,
     deadline: float,
 ) -> None:
-    """Observe the service failure, even when the replacement never answers."""
+    """Probe terminal retries independently of the retirement log stream."""
     change = targets[survivors[0].name]["change_id"]
     failed = {"change_id": change, "status": "failed"}
-    expected_ranks: set[int] = set()
-    for slot in survivors:
-        first = slot.offset
-        if slot.name.startswith("F"):
-            first += targets[slot.name]["target"]["num_attention_ranks"]
-        expected_ranks.update(range(first, first + len(slot.devices)))
-    marker = re.compile(
-        rf"AFD retirement change={change} rank=(\d+) epoch=(\d+) stage=(\w+)"
-    )
-    terminal: set[str] = set()
+    pending = {"change_id": change, "status": "pending"}
+    replays: dict[str, dict] = {}
+    paused_samples = {slot.name: 0 for slot in survivors if slot.name.startswith("A")}
     confirmed = False
-    while time.monotonic() < deadline:
+    while True:
         statuses = {}
         paused = {}
         after = {}
-        stages: dict[int, list[str]] = {}
-        epochs = set()
+        errors = []
         for slot in survivors:
             name = slot.name
             after[name] = identity(processes[name], slot)
             if after[name] != before[name]:
-                raise RuntimeError(f"Survivor restarted: {name}")
+                errors.append(f"Survivor restarted: {name}")
             code, data = request(slot, f"/afd/changes/{change}")
             statuses[name] = data
-            if code != 200 or data not in (
-                failed,
-                {"change_id": change, "status": "pending"},
-            ):
-                raise RuntimeError(f"Unexpected {name} change: HTTP {code} {data}")
-            if data == failed:
-                terminal.add(name)
-            elif name in terminal:
-                raise RuntimeError(f"{name} left failed state")
-            if name.startswith("A"):
+            if code != 200 or data not in (failed, pending):
+                errors.append(f"Unexpected {name} change: HTTP {code} {data}")
+            elif data == failed and name not in replays:
+                code, body = request(slot, "/afd/topology", targets[name])
+                replays[name] = {"http": code, "body": body}
+                if (code, body) != (200, failed):
+                    errors.append(f"{name} failed terminal replay: HTTP {code} {body}")
+            elif data == pending and name in replays:
+                errors.append(f"{name} left failed state")
+            if name in paused_samples:
                 code, body = request(slot, "/v1/completions", REQUEST)
                 paused[name] = code
                 if code != 503 or error_detail(body) != "AFD service paused":
-                    raise RuntimeError(f"{name} did not stay paused: HTTP {code}")
-            log = RESULTS / "00-cold" / f"{name}.log"
-            for rank, epoch, stage in marker.findall(log.read_text(errors="replace")):
-                epochs.add(epoch)
-                stages.setdefault(int(rank), []).append(stage)
+                    errors.append(f"{name} did not stay paused: HTTP {code}")
+                else:
+                    paused_samples[name] += 1
         save(path / "status.json", statuses)
         save(path / "processes.json", after)
+        now = time.monotonic()
+        if now >= deadline:
+            missing = sorted(
+                slot.name for slot in survivors if slot.name not in replays
+            )
+            if missing:
+                errors.append(f"Missing failed status: {missing}")
+            elif not confirmed:
+                errors.append("Missing post-replay observation")
         save(
-            path / "retirement.json",
-            {"epochs": sorted(epochs), "stages": stages, "paused": paused},
+            path / "failure-checks.json",
+            {
+                "change_id": change,
+                "paused_samples": paused_samples,
+                "terminal_replays": replays,
+                "errors": errors,
+            },
         )
+        evidence = retirement_evidence(
+            path, targets, survivors, ["prepared", "retained"]
+        )
+        save(path / "retirement.json", {**evidence, "paused": paused})
         if any(
             stage in ("destroying", "released")
-            for seq in stages.values()
+            for seq in evidence["stages"].values()
             for stage in seq
         ):
-            raise RuntimeError("Unsafe retirement without replacement")
-        if (
-            time.monotonic() >= deadline - FAILURE_GRACE_SECONDS
-            and len(terminal) == len(survivors)
-            and stages == {rank: ["prepared", "retained"] for rank in expected_ranks}
-            and len(epochs) == 1
-        ):
-            if confirmed:
+            errors.append("Unsafe retirement without replacement")
+        if now >= deadline:
+            errors.extend(evidence["errors"])
+        if errors:
+            raise RuntimeError("; ".join(errors))
+        if now >= deadline - FAILURE_GRACE_SECONDS and len(replays) == len(survivors):
+            if confirmed and not evidence["errors"]:
                 return
-            for slot in survivors:
-                if request(slot, "/afd/topology", targets[slot.name]) != (200, failed):
-                    raise RuntimeError(f"{slot.name} failed terminal replay")
             confirmed = True
         time.sleep(1)
-    raise TimeoutError("Missing failed status or retained-window evidence")
 
 
 def recover(
@@ -951,6 +991,15 @@ def inside(args: argparse.Namespace) -> None:
             before = recover(args, case, slots, processes, before, targets, path)
             if case not in FAILURE_CASES and answers(slots, path, "after") != baseline:
                 raise RuntimeError(f"Output differs from cold baseline after {case}")
+            if case not in FAILURE_CASES:
+                victim = case.split("-")[-1]
+                survivors = [slot for name, slot in slots.items() if name != victim]
+                evidence = retirement_evidence(
+                    path, targets, survivors, ["prepared", "destroying", "released"]
+                )
+                save(path / "retirement.json", evidence)
+                if evidence["errors"]:
+                    raise RuntimeError("; ".join(evidence["errors"]))
             passed.append(case)
             save(summary, report)
         report["status"] = "passed"

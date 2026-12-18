@@ -288,7 +288,13 @@ for case in timeout-F1 kill-F1; do
 done
 ```
 
-每个负向用例独占容器。前者不启动替代 F1，后者启动后立即终止其独立进程组并记录 `injection.json`。只对存活端验收：60 秒控制时限后，在额外 60 秒内，三个实例均应返回同一 UUID 的 `failed`，原样重试返回 200 和相同结果。脚本再次查询，核对存活进程身份、两个 A 持续返回 503，以及所有存活 rank 在同一旧 epoch 下仅出现 `prepared`、`retained`。查看 `01-*/status.json`、`processes.json`、`retirement.json` 和 `00-cold/*.log`。负向用例只有在上述条件满足后才将驱动的 `summary.json` 标为 `passed`。
+驱动在容器内设置 `VLLM_LOGGING_LEVEL=INFO`。每轮按 UUID 从各实例的启动目录提取退组事件，包括前一轮启动的替代实例。正向用例在恢复推理后核对每个存活 rank 均按 `prepared → destroying → released` 退出同一旧 epoch。每轮的 `retirement.json` 保存阶段序列和差异。缺事件表示证据不完整，不能据此判断设备操作是否发生。
+
+每个负向用例独占容器。前者不启动替代 F1，后者启动后立即终止其独立进程组并记录 `injection.json`。60 秒控制时限后最多再等待 60 秒。以下条件全部满足，驱动才报告 `passed`：
+
+- `status.json` 中三个存活实例均返回本轮 `failed`，`processes.json` 中的存活进程身份与注入前一致。
+- 每个实例首次报告失败时立即原样重试 POST，返回 200 和相同结果，随后再次查询。两个 A 应持续返回 503。`failure-checks.json` 记录重试响应、503 采样数和控制检查错误；重试无需等待退组日志齐全。
+- `retirement.json` 中每个存活 rank 仅有 `prepared → retained`，旧 epoch 相同且非零。出现销毁或释放事件立即判失败。
 
 设备侧还需采集各 rank 的 CANN/HCCL 时间线，关联同一 UUID、旧 epoch 和设备。核对旧 dispatch/combine 最后一次远端写入已完成，再发生旧组销毁。若只能看到主机调用或缺少远端完成事件，记录为未确认。环境变更时重跑第 1 节采集并附带 profiler 版本、驱动与固件版本、DIE 拓扑及采集配置。
 
