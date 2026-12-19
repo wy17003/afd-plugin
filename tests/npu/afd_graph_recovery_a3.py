@@ -64,11 +64,12 @@ def window_snapshot(h: NativeHarness) -> bytes:
 
 
 class EmptyTransaction:
-    """G4 only: select a legal no-work transaction on device after DR returns."""
+    """G4 selects an empty tail; production probes only observe raw DR outputs."""
 
-    def __init__(self, h: NativeHarness):
+    def __init__(self, h: NativeHarness, production: bool):
+        self.production = production
         c = h.config
-        if c.experts_per_rank < 2:
+        if not production and c.experts_per_rank < 2:
             raise ValueError("G4 needs a nonterminal expert for the empty CS")
         # Zero counts suppress payload DMA. End expert 0 is *not* the last,
         # so CS also skips publishing a completion flag to the peer.
@@ -76,12 +77,23 @@ class EmptyTransaction:
         self.empty_info = torch.tensor(header, device=h.device, dtype=torch.int64)
         self.cancelled = torch.zeros(1, device=h.device, dtype=torch.int32)
         self.tails = torch.zeros_like(self.cancelled)
+        self.invalid = torch.zeros_like(self.cancelled)
 
     def select(self, args, payload, scales, info, counts):
         # The DR output may still contain the previous valid request. Use one
         # device-side snapshot for all four selections, never a Python branch.
         stopped = args.view(torch.int32) != 0
         self.cancelled.add_(stopped.to(torch.int32))
+        if self.production:
+            self.info, self.counts = info, counts
+            invalid = (
+                (info != self.empty_info).any()
+                | (counts != 0).any()
+                | (payload != 0).any()
+                | (scales != 1).any()
+            )
+            self.invalid.add_((stopped & invalid).to(torch.int32))
+            return payload, scales, info, counts
         self.info = torch.where(stopped, self.empty_info, info)
         self.counts = torch.where(stopped, torch.zeros_like(counts), counts)
         return (
@@ -205,7 +217,8 @@ def switch_cam(h: NativeHarness, trace) -> dict:
 class Transaction:
     """One A TP2 request, one full DR → Layered GMM → CS per F shard."""
 
-    def __init__(self, h: NativeHarness, tp, trace):
+    def __init__(self, h: NativeHarness, tp, trace, *, production: bool):
+        self.production = production
         self.h, self.tp, self.trace = h, tp, trace
         c = h.config
         self.attention = h.rank < c.attn_ranks
@@ -235,7 +248,9 @@ class Transaction:
                 (sum(c.lengths), c.hidden_size), device=h.device, dtype=h.dtype
             )
         else:
-            model = SyntheticModel(h.device, per_channel=True)
+            model = SyntheticModel(
+                h.device, per_channel=True, experts=c.experts_per_rank
+            )
             layers, _ = model.get_quantized_expert_weights()
             self.executor = AsyncCAMLayeredExecutor(layers)
 
@@ -249,24 +264,28 @@ class Transaction:
             for t in table
         ]
 
+    def dispatch(self, name, args, layer):
+        h, c = self.h, self.h.config
+        return h.operations["dispatch_send"](
+            self.x,
+            self.ids,
+            args,
+            0,
+            c.max_seq_len,
+            c.lengths[h.rank],
+            *self.common,
+            layer,
+            c.tp_size,
+            c.dynamic_quant,
+            name,
+        )
+
     def forward(self, name, args, keep, *, layer=LAYERS[0], gathered=None):
         h = self.h
         c, ops = h.config, h.operations
         if self.attention:
             rows = c.lengths[h.rank]
-            sent = ops["dispatch_send"](
-                self.x,
-                self.ids,
-                args,
-                0,
-                c.max_seq_len,
-                rows,
-                *self.common,
-                layer,
-                c.tp_size,
-                c.dynamic_quant,
-                name,
-            )
+            sent = self.dispatch(name, args, layer)
             out = ops["combine_recv"](
                 h.anchor,
                 self.ids,
@@ -282,6 +301,15 @@ class Transaction:
             )
             keep.extend((sent, out))
             return out
+        result, info = self.compute(name, args, keep)
+        keep.append(self.combine(result, args, info, name))
+        if self.guard is not None:
+            self.guard.tails.add_(1)
+        return result
+
+    def compute(self, name, args, keep):
+        h = self.h
+        c, ops = h.config, h.operations
         payload, scales, info, counts = ops["dispatch_recv"](
             h.anchor,
             args,
@@ -291,6 +319,7 @@ class Transaction:
             c.tp_size,
             c.dynamic_quant,
             name,
+            **({"empty_layer_id": LAYERS[0]} if self.production else {}),
         )
         keep.extend((payload, scales, info, counts))
         if self.guard is not None:
@@ -299,21 +328,20 @@ class Transaction:
             )
             keep.extend((payload, scales, info, counts))
         result = self.executor(payload, scales, counts, info, retained_tensors=keep)
-        keep.append(
-            ops["combine_send"](
-                result,
-                args,
-                info,
-                0,
-                c.max_seq_len,
-                *self.common,
-                c.tp_size,
-                name,
-            )
+        return result, info
+
+    def combine(self, result, args, info, name):
+        h, c = self.h, self.h.config
+        return h.operations["combine_send"](
+            result,
+            args,
+            info,
+            0,
+            c.max_seq_len,
+            *self.common,
+            c.tp_size,
+            name,
         )
-        if self.guard is not None:
-            self.guard.tails.add_(1)
-        return result
 
     def run(self, step: int, replay: str, *, peer=None, expected=None, layer=LAYERS[0]):
         h = self.h
@@ -387,7 +415,7 @@ def ffn_tail(tx: Transaction) -> dict:
     h, trace = tx.h, tx.trace
     refs = [tx.run(step, "eager") for step in (0, 1)]
     if not tx.attention:
-        tx.guard = EmptyTransaction(h)
+        tx.guard = EmptyTransaction(h, tx.production)
     tx.run(0, "eager", expected=refs[0])
     calibration = window_snapshot(h) if tx.attention else b""
     barrier(h)
@@ -431,6 +459,7 @@ def ffn_tail(tx: Transaction) -> dict:
         evidence.update(
             cancelled=guard.cancelled.item(),
             tails=guard.tails.item(),
+            invalid=guard.invalid.item(),
             info=guard.info.cpu().tolist(),
             counts=guard.counts.cpu().tolist(),
         )
@@ -438,6 +467,7 @@ def ffn_tail(tx: Transaction) -> dict:
         if (
             evidence["cancelled"] != QUEUED_REPLAYS
             or evidence["tails"] != QUEUED_REPLAYS
+            or evidence["invalid"]
             or evidence["info"] != guard.empty_info.cpu().tolist()
             or any(evidence["counts"])
         ):
@@ -458,19 +488,30 @@ def dispatch_headers(h: NativeHarness) -> list[tuple[int, ...]]:
 
 def attention_layers(tx: Transaction) -> dict:
     h, trace = tx.h, tx.trace
-    refs = [tx.run(0, "eager", layer=layer) for layer in LAYERS]
+    refs = [
+        tx.run(step if tx.production else 0, "eager", layer=layer)
+        for step, layer in enumerate(LAYERS)
+    ]
     outputs: list[torch.Tensor] = []
     keep: list[torch.Tensor] = []
     if tx.attention:
         if torch.equal(*refs):
             raise AssertionError("layer references must differ")
         gathers = [torch.empty_like(tx.gathered) for _ in LAYERS]
+        # Distinct scales expose a payload-only late DS even if the final
+        # publication is suppressed. Keep the historical G5 inputs unchanged.
+        inputs = [tx.x] * len(LAYERS)
+        if tx.production:
+            inputs[0] = torch.full_like(tx.x, 1 + h.rank)
         word = h.comm_args.view(torch.int32)
         samples = [torch.full_like(word, -1) for _ in LAYERS]
         tx.pool = torch.npu.graph_pool_handle()
         tx.graph = torch.npu.NPUGraph()
         with torch.npu.graph(tx.graph, pool=tx.pool, stream=torch.npu.current_stream()):
-            for layer, gathered, sample in zip(LAYERS, gathers, samples, strict=True):
+            for layer, gathered, sample, x in zip(
+                LAYERS, gathers, samples, inputs, strict=True
+            ):
+                tx.x = x
                 sample.copy_(word)
                 out = tx.forward(
                     h.group_name,
@@ -505,7 +546,10 @@ def attention_layers(tx: Transaction) -> dict:
     trace("layers_checked", layers=LAYERS)
     observation: dict = {"rank": h.rank}
 
+    before = b""
+
     def first_dispatch():
+        nonlocal before
         # F is idle. Require both A sources to have published the first DS
         # before any rank issues Cancel. No DR consumes either slot.
         deadline = time.monotonic() + HEADER_TIMEOUT
@@ -525,6 +569,7 @@ def attention_layers(tx: Transaction) -> dict:
                 0,
             ):
                 raise AssertionError(f"unexpected first dispatch: {headers}")
+        before = window_snapshot(h)
         observation["before"] = headers
         trace("first_dispatch", headers=headers)
 
@@ -540,15 +585,119 @@ def attention_layers(tx: Transaction) -> dict:
         after = dispatch_headers(h)
         observation["after"] = after
         trace("last_dispatch", headers=after)
-        for first, last in zip(observation["before"], after, strict=True):
-            if last != (*first[:2], LAYERS[-1], *first[3:]):
-                raise AssertionError(f"later DS not observed in old window: {after}")
-        observation["post_cancel_dispatch"] = True
+        if tx.production:
+            if after != observation["before"] or before != window_snapshot(h):
+                raise AssertionError("post-cancel DS changed the old F window")
+        else:
+            for first, last in zip(observation["before"], after, strict=True):
+                if last != (*first[:2], LAYERS[-1], *first[3:]):
+                    raise AssertionError(
+                        f"later DS not observed in old window: {after}"
+                    )
+        observation["post_cancel_dispatch"] = not tx.production
         evidence["observation"] = observation
     barrier(h)
     if tx.graph is not None:
         tx.graph.reset()
     barrier(h)
+    return evidence
+
+
+def combine_boundary(tx: Transaction, case: str) -> dict:
+    """Separate an already successful DR from the CS admission decision."""
+    h, c = tx.h, tx.h.config
+    tx.run(1, "eager")
+    reference = window_snapshot(h) if tx.attention else b""
+    barrier(h)
+    tx.run(0, "eager")
+    keep = []
+    empty = case == "push-empty-cs"
+    race = case == "push-send-race"
+    if tx.attention:
+        tx.x.fill_(1 + h.rank + c.tp_size)
+        keep.append(tx.dispatch(h.group_name, h.comm_args, LAYERS[0]))
+    else:
+        result, info = tx.compute(h.group_name, h.comm_args, keep)
+        if info[:5].cpu().tolist() != [
+            sum(c.lengths),
+            0,
+            LAYERS[0],
+            0,
+            c.experts_per_rank - 1,
+        ]:
+            raise AssertionError("expected one complete, non-empty DR before CS")
+        if empty:
+            info.zero_()
+            info[2], info[4] = LAYERS[0], c.experts_per_rank - 1
+        graph = torch.npu.NPUGraph()
+        marker = torch.npu.Event()
+        with torch.npu.graph(graph, stream=torch.npu.current_stream()):
+            keep.append(tx.combine(result, h.comm_args, info, h.group_name))
+    torch.npu.synchronize()
+    barrier(h)
+    offset = INT32_BYTES * MAX_AIV_COUNT * (c.moe_ranks + c.total_experts)
+    flags = struct.Struct(f"<{c.moe_ranks}I")
+    evidence: dict = {}
+    if tx.attention:
+        before = window_snapshot(h)
+        if any(flags.unpack_from(before, offset)):
+            raise AssertionError("stale CS flags before replay")
+        stride = c.lengths[h.rank] * c.hidden_size * tx.x.element_size()
+        payloads = [
+            slice(start, start + stride)
+            for start in (offset + ALIGNMENT + i * stride for i in range(c.moe_ranks))
+        ]
+        if any(before[part] == reference[part] for part in payloads):
+            raise AssertionError("CS calibration did not distinguish every shard")
+    barrier(h)
+    if not tx.attention:
+        if not empty:
+            h.session.stop_submitting()
+        if race:
+            graph.replay()
+            marker.record()
+            evidence["hit"] = not marker.query()
+        if not empty:
+            h.session.issue_cancel_copy().synchronize()
+        if not race:
+            graph.replay()
+            marker.record()
+        torch.npu.synchronize()
+        if not marker.query():
+            raise AssertionError("CS replay did not drain")
+    barrier(h)
+    if tx.attention:
+        after = window_snapshot(h)
+        ready = flags.unpack_from(after, offset)
+        evidence["ready"] = ready
+        if empty:
+            expected = bytearray(before)
+            flags.pack_into(expected, offset, *([1] * c.moe_ranks))
+            if after != expected:
+                raise AssertionError("live empty CS must publish only ready flags")
+        elif race:
+            for shard, flag in enumerate(ready):
+                if flag not in (0, 1 + c.lengths[h.rank] * shard):
+                    raise AssertionError("invalid racing CS publication")
+                part = payloads[shard]
+                if flag and after[part] != reference[part]:
+                    raise AssertionError("CS published an incomplete payload")
+        elif before != after:
+            raise AssertionError("cancelled CS changed the A window")
+    barrier(h)
+    if race:
+        if not tx.attention:
+            # Distinct data makes a second post-cancel payload write visible.
+            result.fill_(-7)
+            graph.replay()
+            torch.npu.synchronize()
+        barrier(h)
+        if tx.attention and after != window_snapshot(h):
+            raise AssertionError("A window changed after CS drain")
+    barrier(h)
+    if not tx.attention:
+        graph.reset()
+    tx.trace("combine_boundary", case=case, **evidence)
     return evidence
 
 
@@ -559,12 +708,19 @@ def probe(h: NativeHarness, group, case: str, trace) -> dict:
         evidence.update(drain(h, group, trace))
         return evidence
 
-    tx = Transaction(h, group, trace)
+    production = case.startswith("push-")
+    if production:
+        from afd_plugin.compat.npu.ops import ensure_push_graph_recovery_available
+
+        ensure_push_graph_recovery_available()
+    tx = Transaction(h, group, trace, production=production)
     weights = tx.weight_addresses()
-    if case == "graph-ffn-tail":
+    if case in ("graph-ffn-tail", "push-ffn-tail", "push-single-expert"):
         evidence.update(ffn_tail(tx))
-    elif case == "graph-attn-layers":
+    elif case.endswith("attn-layers"):
         evidence.update(attention_layers(tx))
+    elif production:
+        evidence.update(combine_boundary(tx, case))
     else:
         replace_cam(tx, case, evidence)
     if weights != tx.weight_addresses():

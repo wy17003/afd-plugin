@@ -26,6 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from threading import Event
 from typing import TYPE_CHECKING, Any
@@ -57,7 +58,19 @@ PAIR_CASES = (
     "stream-F0+F1",
 )
 CASES = SLOTS + tuple(f"stream-{name}" for name in SLOTS) + PAIR_CASES + (skew.CASE,)
+GRAPH_MODES = ("FULL", "FULL_DECODE_ONLY")
+GRAPH_CASES = (
+    "cold",
+    "A1",
+    "F1",
+    "stream-A1",
+    "stream-F1",
+    "cancel-F1",
+    "recapture-F1",
+)
+GRAPH_BATCH = 4
 STAGED_EVENTS = {
+    "recapture-F1": "afd.graph.recapture",
     "joined-F1": "afd.cam.candidate",
     "joined-A1+F1": "afd.cam.candidate",
     "window-F1": "afd.cam.window",
@@ -114,6 +127,9 @@ assert torch.npu.is_available()
 assert callable(acl.rt.stream_abort)
 ensure_host_queue_drained()
 ensure_afd_async_ops_available()
+if os.environ["AFD_A3_GRAPH"]:
+    from afd_plugin.compat.npu.ops import ensure_push_graph_recovery_available
+    ensure_push_graph_recovery_available()
 if os.environ["AFD_A3_MODE"] == "pull":
     library = ctypes.CDLL(os.environ["AFD_CUST_OPAPI_LIB_PATH"])
     for op in ("aclnnAfdMegaMoeComm", "aclnnAfdMegaMoePullNative"):
@@ -134,6 +150,8 @@ if os.environ["AFD_A3_MODE"] == "pull":
 
 def control_timeout(args: argparse.Namespace) -> int:
     case = args.cases[0]
+    if case == "recapture-F1":
+        return args.timeout
     if case in STAGED_EVENTS or case == "timeout-A1+F1":
         # Allow real replacement loading and HCCL initialization before injection.
         return STAGED_CONTROL_SECONDS
@@ -324,7 +342,7 @@ def launch_command(
         if slot.name.startswith("A")
         else "flashinfer_all2allv"
     )
-    return shlex.split(f"""
+    command = shlex.split(f"""
         vllm serve /model --host 127.0.0.1 --port {slot.port}
         --data-parallel-rpc-port {slot.port + DP_PORT_OFFSET}
         --served-model-name dsv4 --api-server-count 1 --enforce-eager
@@ -337,7 +355,16 @@ def launch_command(
         --attention_config.indexer_kv_dtype int8 --tokenizer-mode deepseek_v4
         --trust-remote-code --no-enable-prefix-caching --enable-chunked-prefill
         --no-disable-hybrid-kv-cache-manager --additional-config
-    """) + [json.dumps(config, separators=(",", ":"))]
+    """)
+    if args.graph:
+        compilation = {
+            "mode": 0,
+            "cudagraph_mode": args.graph if slot.name.startswith("A") else "FULL",
+            "cudagraph_capture_sizes": [1, 2, GRAPH_BATCH],
+        }
+        index = command.index("--enforce-eager")
+        command[index : index + 1] = ["--compilation-config", json.dumps(compilation)]
+    return [*command, json.dumps(config, separators=(",", ":"))]
 
 
 def build(args: argparse.Namespace) -> None:
@@ -465,6 +492,8 @@ def docker_run(args: argparse.Namespace) -> None:
         "--cases",
         *args.cases,
     ]
+    if args.graph:
+        cmd.extend(["--graph", args.graph])
     if args.skip_b2:
         cmd.append("--skip-b2")
     if args.msprof:
@@ -808,7 +837,9 @@ def launch(
         # RECOVER uses local DP rank; connector events use global CAM rank.
         rank = None if joined else (0 if case == "cancel-F1" else slot.offset * slot.tp)
         env["AFD_A3_INJECTION"] = json.dumps([event, rank])
-    if slot.tp > 1 or "AFD_A3_INJECTION" in env or "AFD_A3_SKEW" in env:
+    if args.graph:
+        env["AFD_A3_GRAPH"] = args.graph
+    if args.graph or slot.tp > 1 or "AFD_A3_INJECTION" in env or "AFD_A3_SKEW" in env:
         env["PYTHONPATH"] = os.pathsep.join(
             filter(None, [str(INJECTOR.parent), env.get("PYTHONPATH")])
         )
@@ -896,22 +927,155 @@ def await_ready(
     return result
 
 
-def answers(slots: dict[str, Slot], path: Path, label: str) -> dict:
-    outputs = {}
-    for name in ("A0", "A1"):
-        code, data = request(slots[name], "/v1/completions", REQUEST, timeout=180)
-        save(path / f"{name}.{label}.json", data)
-        if code != 200:
-            raise RuntimeError(f"{name} HTTP {code}: {data}")
-        choice = data["choices"][0]
-        if (
-            not choice.get("token_ids")
-            or not choice["text"].strip()
-            or choice["finish_reason"] not in ("stop", "length")
-        ):
-            raise RuntimeError(f"{name} incomplete response: {choice}")
-        outputs[name] = (choice["text"], choice["token_ids"], choice["finish_reason"])
-        print(name, label, repr(choice["text"]))
+def graph_record(prefix: str, pgid: int, rank: int, workers: dict, label: str) -> dict:
+    files = list(RESULTS.glob(f"{prefix}{label}.json"))
+    if len(files) != 1:
+        raise RuntimeError(f"Expected one {prefix}{label}, got {files}")
+    record = json.loads(files[0].read_text())
+    if (
+        record["pid"] not in workers
+        or record["rank"] != rank
+        or record["pgid"] != pgid
+        or not record["epoch"]
+    ):
+        raise RuntimeError(f"Invalid graph evidence: {record}")
+    return record
+
+
+def graph_evidence(
+    path, slots, processes, requested, previous=None, targets=None, case=None
+):
+    """Tie each observation to the current slot, rank, worker and CAM generation."""
+    records = {}
+    epochs = set()
+    attention_size = sum(
+        len(s.devices) for s in slots.values() if s.name.startswith("A")
+    )
+    for name, slot in slots.items():
+        attention = name.startswith("A")
+        first = slot.offset * slot.tp if attention else attention_size + slot.offset
+        pgid = processes[name]["leader"][0]
+        for rank in range(first, first + len(slot.devices)):
+            prefix = f"graph-{pgid}-{rank}-"
+            load_record = partial(
+                graph_record, prefix, pgid, rank, processes[name]["workers"]
+            )
+            if targets:
+                change = targets[name]["change_id"]
+                verified = load_record(f"verified-{change}")
+                current = load_record(f"captured-{verified['epoch']}")
+                if current["pid"] != verified["pid"] or current["ns"] >= verified["ns"]:
+                    raise RuntimeError(f"{name} verified before capture")
+                if not attention and (not verified["replays"] or verified["exited"]):
+                    raise RuntimeError(f"{name} did not resume graph service")
+                current["verified"] = verified
+            else:
+                current = load_record("captured-*")
+            epoch = current["epoch"]
+            epochs.add(epoch)
+            if current["mode"] not in (
+                GRAPH_MODES
+                if attention and requested == "FULL"
+                else (requested if attention else "FULL",)
+            ):
+                raise RuntimeError(f"Unexpected resolved mode: {current}")
+            if attention:
+                hits = [
+                    load_record(f"request-{epoch}-{size}")
+                    for size in current["buckets"]
+                    if (RESULTS / f"{prefix}request-{epoch}-{size}.json").exists()
+                ]
+                if len(hits) < 2 or any(
+                    hit["pid"] != current["pid"]
+                    or hit["epoch"] != epoch
+                    or hit["ns"] <= current.get("verified", current)["ns"]
+                    for hit in hits
+                ):
+                    raise RuntimeError(
+                        f"{name} rank {rank} missing HTTP replay: {hits}"
+                    )
+                current["requests"] = hits
+            if previous:
+                old = previous[rank]
+                if old["epoch"] == epoch or any(
+                    old[k] != current[k] for k in ("buckets", "mode")
+                ):
+                    raise RuntimeError(
+                        f"{name} did not recapture the same plan on a fresh CAM"
+                    )
+                if name not in failed_slots(case):
+                    if any(old[k] != current[k] for k in ("pid", "native")):
+                        raise RuntimeError(
+                            f"{name} rank {rank} changed resident resources"
+                        )
+                    prior = old["ns"]
+                    for phase in ("cancel", "finished", "released"):
+                        item = load_record(f"{phase}-{change}")
+                        if (
+                            item["epoch"] != old["epoch"]
+                            or item["pid"] != old["pid"]
+                            or not prior < item["ns"] < current["ns"]
+                        ):
+                            raise RuntimeError(f"Invalid graph retirement: {item}")
+                        prior = item["ns"]
+                        current[phase] = item
+                    done = current["finished"]
+                    if not attention and (
+                        done["pending"] or not done["exited"] or not done["replays"]
+                    ):
+                        raise RuntimeError(f"{name} rank {rank} did not drain")
+            records[rank] = current
+    save(path / "graph.json", records)
+    if len(epochs) != 1 or len({item["pid"] for item in records.values()}) != len(
+        records
+    ):
+        raise RuntimeError("Expected one CAM generation and one worker per rank")
+    if previous:
+        finishes = [r["finished"]["ns"] for r in records.values() if "finished" in r]
+        releases = [r["released"]["ns"] for r in records.values() if "released" in r]
+        if max(finishes) >= min(releases):
+            raise RuntimeError("Old graph released before all survivors fenced")
+        if not any(r.get("cancel", {}).get("pending") for r in records.values()):
+            raise RuntimeError("Inconclusive: no survivor F pending at cancellation")
+    return records
+
+
+def answers(slots: dict[str, Slot], path: Path, label: str, graph: str | None) -> dict:
+    outputs: dict[str, list[tuple[str, list[int], str]]] = {}
+    gate = RESULTS / "graph-requests"
+    if graph:
+        gate.touch(exist_ok=False)
+    try:
+        for name in ("A0", "A1"):
+            for size in (1, GRAPH_BATCH) if graph else (1,):
+                key = name if size == 1 else f"{name}.batch"
+                body = (
+                    REQUEST
+                    if size == 1
+                    else {**REQUEST, "prompt": [REQUEST["prompt"]] * size}
+                )
+                code, data = request(slots[name], "/v1/completions", body, timeout=180)
+                save(path / f"{key}.{label}.json", data)
+                if code != 200:
+                    raise RuntimeError(f"{name} HTTP {code}: {data}")
+                choices = sorted(data["choices"], key=lambda item: item["index"])
+                if [item["index"] for item in choices] != list(range(size)):
+                    raise RuntimeError(f"{name} missing responses for batch {size}")
+                outputs[key] = []
+                for choice in choices:
+                    if (
+                        not choice.get("token_ids")
+                        or not choice["text"].strip()
+                        or choice["finish_reason"] not in ("stop", "length")
+                    ):
+                        raise RuntimeError(f"{name} incomplete response: {choice}")
+                    outputs[key].append(
+                        (choice["text"], choice["token_ids"], choice["finish_reason"])
+                    )
+                print(key, label, repr(choices[0]["text"]))
+    finally:
+        if graph:
+            gate.unlink()
     return outputs
 
 
@@ -1160,13 +1324,13 @@ def verify_failure(
         paused = {}
         after = {}
         errors = []
-        if len(victims) > 1:
+        if len(victims) > 1 or case == "recapture-F1":
             errors.extend(
                 observe_replacements(case, victims, processes, change, path, history)
             )
             # C09 must actually reach the new Store without F1. A launcher
             # failure or an unrelated timeout is not partial-join evidence.
-            if connected != expected_a1:
+            if len(victims) > 1 and connected != expected_a1:
                 log = (path / "A1.log").read_text(errors="replace")
                 connected = {int(rank) for rank in store_marker.findall(log)}
                 if connected != expected_a1 and (
@@ -1219,7 +1383,9 @@ def verify_failure(
                 errors.append("Missing post-replay observation")
         # Warmup tests a failed probe after successful retirement. A delayed
         # Worker prevents its entire service from reaching the local barrier.
-        warmup = case == "warmup-F1"
+        warmup = case in ("warmup-F1", "recapture-F1")
+        if case == "cancel-F1" and any(RESULTS.glob(f"graph-*-released-{change}.json")):
+            errors.append("Graph released before all workers finished")
         evidence = retirement_evidence(
             path,
             targets,
@@ -1405,6 +1571,7 @@ def inside(args: argparse.Namespace) -> None:
         "control_timeout_s": control_timeout(args),
         "mode": args.mode,
         "attention_tp": args.attention_tp,
+        "graph_requested": args.graph,
         "ip": ip,
         "cases": args.cases,
         "devices": args.devices,
@@ -1418,7 +1585,11 @@ def inside(args: argparse.Namespace) -> None:
             raise RuntimeError("Missing msprof in the A3 image")
         run_check("devices", ["npu-smi", "info"], 30)
         run_check(
-            "preflight", [sys.executable, "-c", PREFLIGHT], 90, AFD_A3_MODE=args.mode
+            "preflight",
+            [sys.executable, "-c", PREFLIGHT],
+            90,
+            AFD_A3_MODE=args.mode,
+            AFD_A3_GRAPH=args.graph or "",
         )
         if args.mode == "push" and not args.skip_b2:
             check_push(args.devices)
@@ -1448,9 +1619,11 @@ def inside(args: argparse.Namespace) -> None:
                 ):
                     raise RuntimeError(f"{name} failed {label} check: HTTP {code}")
         save(cold / "rejections.json", rejections)
-        baseline = answers(slots, cold, "first")
-        if answers(slots, cold, "repeat") != baseline:
+        baseline = answers(slots, cold, "first", args.graph)
+        if answers(slots, cold, "repeat", args.graph) != baseline:
             raise RuntimeError("Unstable cold baseline, stopped before fault injection")
+        if args.graph:
+            graphs = graph_evidence(cold, slots, before, args.graph)
         passed.append("B1")
         save(summary, report)
         for i, case in enumerate(args.cases, 1):
@@ -1470,9 +1643,16 @@ def inside(args: argparse.Namespace) -> None:
                     "needs_review" if args.msprof else "not_collected"
                 )
             before = after
-            if case not in FAILURE_CASES and answers(slots, path, "after") != baseline:
+            if (
+                case not in FAILURE_CASES
+                and answers(slots, path, "after", args.graph) != baseline
+            ):
                 raise RuntimeError(f"Output differs from cold baseline after {case}")
             if case not in FAILURE_CASES:
+                if args.graph:
+                    graphs = graph_evidence(
+                        path, slots, before, args.graph, graphs, targets, case
+                    )
                 if epoch is not None:
                     epoch = tp_evidence(path, before, epoch, targets)
                 victims = failed_slots(case)
@@ -1547,6 +1727,11 @@ def main() -> None:
         host,
         commands.add_parser("inside", help="Internal container entry point"),
     ):
+        sub.add_argument(
+            "--graph",
+            choices=GRAPH_MODES,
+            help="Attention ACL graph mode (default: eager)",
+        )
         sub.add_argument("--attention-tp", type=int, choices=(1, 2), default=1)
         sub.add_argument(
             "--msprof",
@@ -1585,6 +1770,16 @@ def main() -> None:
         )
     elif args.action == "build":
         build(args)
+    elif "recapture-F1" in args.cases and (not args.graph or args.attention_tp != 1):
+        parser.error("Run recapture-F1 with graph TP1 to isolate the failing worker")
+    elif args.graph and (
+        args.mode != "push"
+        or len(args.devices) != 4 + 2 * args.attention_tp
+        or any(case not in GRAPH_CASES for case in args.cases)
+    ):
+        parser.error(
+            "Graph validation requires Push, one TP domain per A and a graph case"
+        )
     elif (args.msprof or skew.CASE in args.cases) and (
         args.cases != [skew.CASE] or args.attention_tp != 2
     ):

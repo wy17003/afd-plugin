@@ -28,7 +28,16 @@ else:
 
 ABORT_CASES = ("cam", "matched", "event", "asymmetric", "busy-matched")
 DRAIN_CASES = ("cancel-cam", "cancel-matched", "cancel-event", "delayed", "gather")
+PRODUCTION_CASES = (
+    "push-ffn-tail",
+    "push-single-expert",
+    "push-attn-layers",
+    "push-late-cs",
+    "push-empty-cs",
+    "push-send-race",
+)
 GRAPH_CASES = (
+    *PRODUCTION_CASES,
     "graph-drain",
     "graph-binding",
     "graph-recapture",
@@ -416,10 +425,16 @@ def run(args: argparse.Namespace) -> int:
                     raise RuntimeError("missing graph rank evidence")
                 if args.case == "graph-binding":
                     report["binding"] = [r["binding"] for r in ranks]
-                if args.case in ("graph-ffn-tail", "graph-attn-layers"):
+                if args.case in (
+                    "graph-ffn-tail",
+                    "graph-attn-layers",
+                    "push-ffn-tail",
+                    "push-single-expert",
+                    "push-attn-layers",
+                ):
                     active = [r for r in ranks if r["pending"]]
                     expected = (
-                        [2, 3] if args.case == "graph-ffn-tail" else list(TP_RANKS)
+                        list(TP_RANKS) if args.case.endswith("attn-layers") else [2, 3]
                     )
                     peers = [r["rank"] for r in ranks if r["rank"] not in expected]
                     report["replay_ranks"] = [r["rank"] for r in active]
@@ -488,6 +503,9 @@ def main() -> int:
     ):
         parser.error("use distinct DIEs, a positive timeout and a 1..1024 MiB payload")
     config = HarnessConfig(
+        experts_per_rank=1
+        if args.case == "push-single-expert"
+        else HarnessConfig.experts_per_rank,
         lengths=GATHER_LENGTHS
         if args.case in ("gather", *GRAPH_CASES)
         else HarnessConfig.lengths,

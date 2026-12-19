@@ -9,6 +9,7 @@ import signal
 import sys
 import threading
 import time
+import weakref
 from pathlib import Path
 
 SKEW_DIR = Path("/results/skew")
@@ -201,6 +202,122 @@ def record_tp(phase, change, worker) -> int:
     return rank
 
 
+def graph_record(rank, epoch, label, **fields):
+    if sys.platform != "linux":
+        raise RuntimeError("A3 graph evidence requires the Linux test container")
+    pgid = os.getpgrp()
+    path = Path("/results") / f"graph-{pgid}-{rank}-{label}.json"
+    record = dict(
+        pid=os.getpid(),
+        pgid=pgid,
+        rank=rank,
+        epoch=epoch,
+        ns=time.monotonic_ns(),
+        **fields,
+    )
+    with path.open("x") as stream:
+        json.dump(record, stream)
+
+
+def graph_capture(runner, rank, epoch):
+    # This event runs on the graph owner, never on the Cancel thread.
+    import torch
+
+    attention = runner.afd_expected_role == "attention"
+    native: dict[str, int | str] = dict(runner=id(runner), model=id(runner.model))
+    config = runner.vllm_config.compilation_config
+    if attention:
+        manager = runner.cudagraph_manager
+        native["manager"] = id(manager)
+        buckets = sorted({int(desc.num_tokens) for desc in manager.graphs})
+        addresses = [
+            (name, p.data_ptr())
+            for name, p in runner.model.named_parameters()
+            if p.device.type == "npu" and p.numel()
+        ]
+    else:
+        executor = runner._layered_executor
+        native["layered"] = id(executor)
+        buckets = []
+        addresses = [
+            t.data_ptr()
+            for table in (
+                executor.w13,
+                executor.w2,
+                executor.w13_scale,
+                executor.w2_scale,
+                executor.w13_bias,
+                executor.w2_bias,
+            )
+            for t in table
+        ]
+        if runner._graph_capture_count != 1 or runner._graph is None:
+            raise RuntimeError("Expected one live FFN graph")
+    if not addresses:
+        raise RuntimeError("Missing graph weight storage")
+    native["weights"] = hashlib.sha256(repr(addresses).encode()).hexdigest()
+    graph_record(
+        rank,
+        epoch,
+        f"captured-{epoch}",
+        native=native,
+        buckets=buckets,
+        mode=config.cudagraph_mode.name,
+        allocated=torch.npu.memory_allocated(),
+        reserved=torch.npu.memory_reserved(),
+    )
+
+
+def graph_observer():
+    bound: weakref.ReferenceType | None = None
+    recorded = set()
+
+    def observe(name, args):
+        nonlocal bound
+        if name == "afd.graph.released":
+            change, rank, epoch = args
+            graph_record(rank, epoch, f"released-{change}")
+            return
+        if name == "afd.worker.graph":
+            phase, change, worker = args
+            runner = worker.model_runner
+            if phase == "bind":
+                bound = weakref.ref(runner)
+                return
+        elif name == "afd.worker.cancel":
+            if bound is None or bound() is None:
+                raise RuntimeError("Cancel without a live graph worker")
+            runner = bound()
+            phase, change = "cancel", args[0]
+        elif name in ("afd.graph.captured", "afd.graph.replay"):
+            runner = args[0]
+        else:
+            return
+        rank = runner.connector.world_rank
+        epoch = runner.connector.graph_startup.session_epoch
+        if name == "afd.graph.captured":
+            graph_capture(runner, rank, epoch)
+        elif name == "afd.graph.replay":
+            size = int(args[1].num_tokens)
+            key = (epoch, size)
+            # Ignore capture warmup and the recovery _dummy_run. The driver
+            # opens the interval only around its post-ready HTTP requests.
+            if key not in recorded and Path("/results/graph-requests").exists():
+                graph_record(rank, epoch, f"request-{epoch}-{size}", size=size)
+                recorded.add(key)
+        else:
+            details: dict[str, int | bool] = {}
+            if runner.afd_expected_role == "ffn":
+                details.update(
+                    pending=runner._graph_pending,
+                    replays=runner._graph_replay_count,
+                    exited=runner._graph_receiver_exited,
+                )
+            graph_record(rank, epoch, f"{phase}-{change}", **details)
+
+    return observe
+
+
 def install(event: str | None, selected_rank: int | None) -> None:
     tp_rank = None
     slot = os.environ.get("AFD_A3_SKEW")
@@ -283,6 +400,8 @@ def install(event: str | None, selected_rank: int | None) -> None:
         if event != "afd.worker.cancel":
             raise RuntimeError(f"A3 injected failure: {event}")
 
+    if os.environ.get("AFD_A3_GRAPH"):
+        sys.addaudithook(graph_observer())
     sys.addaudithook(inject)
 
 

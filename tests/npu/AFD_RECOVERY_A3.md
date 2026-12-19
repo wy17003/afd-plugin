@@ -1,5 +1,7 @@
 # 在 A3 上验证 DeepSeek-V4-Flash 的 AFD 独立恢复
 
+**AsyncPush FULL 图恢复请直接执行第 6.10 节。**
+
 **Attention TP2 服务验收执行第 6.6 节；只补测真实模型 rank 进度不一致时，执行第 6.7 节。** 第 6.5 节是独立的算子预研，前面的 TP1 操作仅供单独复现。
 
 **首轮目标是用一个容器连续验证两次单服务故障。** 先停 F1，恢复推理后再停 A1。每轮只有目标服务换进程，其余三个服务接收新拓扑、重建 CAMWorld，保持原 API 和 EngineCore 进程。
@@ -773,6 +775,90 @@ cat "$GRAPH_OUT"/*/summary.json
 - 两个 F 在 `first_dispatch` 和 `last_dispatch` 记录各自窗口内两个来源的头部。层号由 2 变成 5，其他字段符合原路由，`post_cancel_dispatch=true`。**本例通过表示已复现 Cancel 后下一层 DS 仍写旧窗口，不能据此认为发送已被阻断。** 若不符合，保留日志排查，不把未观察到写入直接判为安全。
 
 两例均要求 `summary.json` 为 `passed`、无 Abort、`evidence.json` 中四端证据完整，F 权重地址不变，A 原 TP 组身份不变且后续 8 轮通信正确。`hit_ranks` 只统计注入时提交 Replay 的一侧，另一侧核对 `peer_observations`。窗口读取失败、正常对照失败、未命中或超时均不计通过。
+
+### 6.10 Step 2.1：AsyncPush FULL 服务恢复
+
+在原 A3 宿主机执行本节，按 H1 至 H4 顺序验收。第 6.8、6.9 节是历史算子实验，G5 的通过条件与新版本相反。**需要重新构建包含本次三个原生算子的镜像。** 使用同一份 DeepSeek-V4-Flash ModelSlim W4A8 权重，固定双 A、双 F、FFN TP1 + EP4。沿用第 6.6 节的网络、设备配对、同步调度及直发设置，禁用前缀缓存。仅在确认对应 DIE 空闲后逐个启动容器。
+
+```bash
+cd /home/cyz/afd-plugin-a3-step21
+set -euo pipefail
+umask 077
+test -z "$(git status --porcelain)"
+A3=tests/npu/afd_recovery_a3.py
+MODEL=/home/cyz/DeepSeek-V4-Flash-w4a8-mtp
+BASE=afd-a3:recovery-pinned
+IMAGE=afd-a3:graph-$(git rev-parse --short HEAD)
+mkdir -p afd-results
+OUT=$(mktemp -d "$PWD/afd-results/service-graph.XXXXXXXX")
+echo "OUT=$OUT"
+git rev-parse HEAD | tee "$OUT/commit.txt"
+docker ps
+npu-smi info -m
+npu-smi info | tee "$OUT/host.log"
+docker image inspect "$BASE" --format '{{.Id}}' | tee "$OUT/base-image.txt"
+python3 -u "$A3" build --push-only --base-image "$BASE" --image "$IMAGE" 2>&1 | tee "$OUT/build.log"
+docker image inspect "$IMAGE" --format '{{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}}' | tee "$OUT/image.txt"
+read -r ID REV < "$OUT/image.txt"
+test "$REV" = "$(cat "$OUT/commit.txt")"
+probe=(python3 -u tests/npu/afd_tp_recovery_a3.py run --image-record "$OUT/image.txt" --devices 0,1,2,3 --timeout 240)
+run=(python3 -u "$A3" run --image "$ID" --model "$MODEL" --mode push)
+tp1=("${run[@]}" --devices 0,1,2,3,8,9 --attention-tp 1)
+tp2=("${run[@]}" --devices 0,1,2,3,8,9,10,11 --attention-tp 2)
+"${tp2[@]}" --graph FULL --cases F1 A1 --dry-run | tee "$OUT/plan.txt"
+```
+
+**H1 · 生产算子与图排空。** 四个 DIE，合成输入和真实 Layered GMM。先确认构建与 Pybind、DS/DR/CS 三个 vendor 能力符号一致；每例独立容器。保留所有旧窗口直至设备同步，要求正常收发对照通过、四端证据完整、无 Abort、原 TP 组后续 8 轮正确。
+
+```bash
+for c in push-ffn-tail push-single-expert push-attn-layers push-late-cs push-empty-cs push-send-race; do
+  "${probe[@]}" --case "$c" --out "$OUT/$c"
+done
+```
+
+| 用例 | 验收条件 |
+| --- | --- |
+| `push-ffn-tail`、`push-single-expert` | F 每端排队 3 次，原始 DR 输出直接进入 GMM、CS，`completed=cancelled=tails=3`、`invalid=0`。载荷、路由和计数清零，缩放为 1，层号合法；A 窗口不变。单专家用例覆盖起止专家 0 同时也是末专家。 |
+| `push-attn-layers` | 两个 A 均观察到 `[0,1]`，两层 CR 和 TP AllGather 零占位，F 两个来源的头部仍为层 2，整个布局快照不变，`post_cancel_dispatch=false`。 |
+| `push-late-cs`、`push-empty-cs` | 非空 DR 已成功、CS 前 Cancel，A 窗口不变；反向对照在未取消时以零 token 末分片执行 CS，仅发布两个值为 1 的就绪字。 |
+| `push-send-race` | 两个 F 提交 CS 后、独立流发出 Cancel 前，尾部 Event 均未完成。同步后只允许未发布或合法偏移，已发布分片的载荷须逐字节匹配正常对照；改变载荷再次 Replay，A 窗口不再变化。未命中为 `inconclusive`，用新目录重跑。 |
+
+Event 表示队列有未完成工作，不能定位 Cancel 在 kernel 内的具体指令。窗口按有效布局逐字节比对，只能证明采样结果，不能单独证明无同值写、瞬时写或所有在途 DMA 的远端可见性。出现非法发布、设备异常或同步超时须保留日志并停止后续验收。
+
+**H2 · 冷启动和空闲替换。** 每轮只替换一个实例；第一条命令同时完成 B2。A 请求 FULL，按 `graph.json` 记录实际解析模式；F 只用 FULL。H3 显式指定 A 的 FULL_DECODE_ONLY。
+
+```bash
+"${tp1[@]}" --graph FULL --cases F1 A1 --out "$OUT/h2-tp1"
+"${tp2[@]}" --graph FULL --skip-b2 --cases F1 A1 --out "$OUT/h2-tp2"
+```
+
+**H3 · 在途故障和连续换代。** 每个容器连续三轮，沿用 D2 的首 token、旧流中止和故障端断连判据。第三轮再次替换 F1，检查前一轮替代的 A1 能作为健康实例排空并重捕。
+
+```bash
+for tp in tp1 tp2; do
+  if [[ $tp == tp1 ]]; then cmd=("${tp1[@]}"); else cmd=("${tp2[@]}"); fi
+  "${cmd[@]}" --graph FULL_DECODE_ONLY --skip-b2 --cases stream-F1 stream-A1 stream-F1 --out "$OUT/h3-$tp"
+done
+```
+
+**H2/H3 正向验收。** 核对各目录的 `summary.json`、`graph.json`、`retirement.json`、`processes.json` 和 TP2 的 `tp.json`。每轮按同一 UUID 返回 ready，重放一致，进程与 CAM 退组符合第 6.6 节。图审计只读取 Worker 事件，不增设 Store 同步。
+
+- 每个存活 Worker 依次 Cancel、完成设备同步、释放旧图；所有存活端同步后才允许首次释放。至少一个健康 F 在 Cancel 时有待完成批次，退出时无 pending 且接收循环已退出。新一代所有 rank 共享新的非零 epoch，F 已提交新图，A 保持原有捕图桶和解析模式。
+- 健康 PID、runner、模型、A 图管理器或 F Layered 执行器、权重地址摘要和原 TP 组身份不变；对比连续各轮同一 Worker 的 `allocated`、`reserved`，排查持续增长。地址摘要不证明权重内容一致。
+- 两个 A 的单请求及四提示请求均对照各自冷启动重复基线，文本、token ID、结束原因一致，人工核对答案为 42。每个 A rank 在 ready 后的 HTTP 请求区间至少命中两个实际图桶，不计内部 dummy 验证。若 FULL 被解析为 FULL_DECODE_ONLY，只计实际路径，不能声称原生 FULL 已通过。
+
+**H4 · 失败隔离与 Eager 回归。** 每条命令使用新容器。两例失败注入只验证隔离，不能计为成功恢复。
+
+```bash
+"${tp2[@]}" --graph FULL --skip-b2 --cases cancel-F1 --out "$OUT/h4-timeout"
+"${tp1[@]}" --graph FULL --skip-b2 --cases recapture-F1 --out "$OUT/h4-recapture"
+"${tp1[@]}" --skip-b2 --cases F1 --out "$OUT/h4-eager1"
+"${tp2[@]}" --skip-b2 --cases A1 --out "$OUT/h4-eager2"
+cat "$OUT"/*/summary.json
+```
+
+- TP2 沿用 D3 的 240 秒单 rank 超时，任何存活端均不得释放旧图或销毁旧 CAM。TP1 在旧组已退、F 已提供新图服务、A1 即将重捕时注入异常，核对 `injection.json` 的 PID、rank、UUID 和 `afd.graph.recapture`，替代 F1 不得 ready。
+- 两例均要求存活进程不重启、变更终态 failed、重放一致、A 持续 503。最后两条不传 `--graph`，按 Eager 正向标准验收。每阶段只接受 `status=passed`；失败、缺证据、未命中和超时均保留原目录，定位后另建目录重跑。
 
 ## 7. 快速定位和重跑
 
