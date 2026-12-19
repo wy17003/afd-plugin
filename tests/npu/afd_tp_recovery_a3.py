@@ -28,7 +28,13 @@ else:
 
 ABORT_CASES = ("cam", "matched", "event", "asymmetric", "busy-matched")
 DRAIN_CASES = ("cancel-cam", "cancel-matched", "cancel-event", "delayed", "gather")
-GRAPH_CASES = ("graph-drain", "graph-binding", "graph-recapture")
+GRAPH_CASES = (
+    "graph-drain",
+    "graph-binding",
+    "graph-recapture",
+    "graph-ffn-tail",
+    "graph-attn-layers",
+)
 GRAPH_FILES = ("afd_graph_recovery_a3.py", "async_cam_runtime.py")
 CASES = ABORT_CASES + DRAIN_CASES + GRAPH_CASES
 TP_RANKS = (0, 1)
@@ -410,6 +416,22 @@ def run(args: argparse.Namespace) -> int:
                     raise RuntimeError("missing graph rank evidence")
                 if args.case == "graph-binding":
                     report["binding"] = [r["binding"] for r in ranks]
+                if args.case in ("graph-ffn-tail", "graph-attn-layers"):
+                    active = [r for r in ranks if r["pending"]]
+                    expected = (
+                        [2, 3] if args.case == "graph-ffn-tail" else list(TP_RANKS)
+                    )
+                    peers = [r["rank"] for r in ranks if r["rank"] not in expected]
+                    report["replay_ranks"] = [r["rank"] for r in active]
+                    report["peer_observations"] = [
+                        r["observation"] for r in ranks if "observation" in r
+                    ]
+                    if (
+                        report["replay_ranks"] != expected
+                        or [o["rank"] for o in report["peer_observations"]] != peers
+                    ):
+                        raise RuntimeError("missing replay or peer window evidence")
+                    ranks = active
             else:
                 ranks = [evidence["ranks"][rank] for rank in TP_RANKS]
             report["hit_ranks"] = [r["rank"] for r in ranks if r["hit"]]

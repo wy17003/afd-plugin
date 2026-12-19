@@ -726,6 +726,54 @@ G2、G3 使用真实的 DR → W4A8 Layered GMM → CS 和 A 侧 DS → CR → T
 
 **结论边界。** 这里直接捕获支持取消的原生算子子图。被取消的 DR 不保证返回有效路由元数据，因此 G1 不把它送入 GMM/CS，G3 注入时 F 不提交旧图。三例均通过也不能证明生产 F 整图可安全取消，或 vLLM FULL 多桶图、真实服务替换已可恢复。此处不验证 MegaPull、远端写入的设备时间线或 Stream Abort。
 
+### 6.9 图取消补充实验
+
+**范围：仅在 afd-plugin 的测试代码中构造算子图，不修改或打补丁到 vLLM、vLLM-Ascend，也不替换镜像内的生产算子。** G4 验证 F 图内空事务方案；G5 测量现有 A 图取消后的真实发送行为。两例都保留所有进程和旧 CAM 窗口直到排空，不能作为 FULL 服务故障恢复验收。
+
+在原 A3 宿主机同步本次测试提交，使用 debug10 的镜像记录（仍是 debug9 的 `1d5f32b` 完整镜像），只需执行本节。确认四个 DIE 空闲，不重建镜像，不重跑 G1～G3。
+
+```bash
+cd /home/cyz/afd-plugin-a3-step21
+set -euo pipefail
+umask 077
+SOURCE="$PWD/afd-results/graph.IBW6sspm"
+read -r IMAGE_ID IMAGE_REV < "$SOURCE/image.txt"
+test "$IMAGE_REV" = 1d5f32bbf3300b131cd5a7a4e928eeec378d1912
+test "$(docker image inspect "$IMAGE_ID" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$IMAGE_REV"
+test "$(docker image inspect "$IMAGE_ID" --format '{{index .Config.Labels "afd.recovery.push-only"}}')" = 0
+docker ps
+npu-smi info
+GRAPH_OUT=$(mktemp -d "$PWD/afd-results/graph-tail.XXXXXXXX")
+echo "GRAPH_OUT=$GRAPH_OUT"
+git rev-parse HEAD > "$GRAPH_OUT/commit.txt"
+cp "$SOURCE/image.txt" "$GRAPH_OUT/image.txt"
+graph=(python3 -u tests/npu/afd_tp_recovery_a3.py run
+       --image-record "$GRAPH_OUT/image.txt" --devices 0,1,2,3 --timeout 240)
+for c in graph-ffn-tail graph-attn-layers; do
+  "${graph[@]}" --case "$c" --out "$GRAPH_OUT/$c" --dry-run
+done
+```
+
+预演后逐条执行。沿用第 6.8 节的独立容器、超时清理和重跑规则。若 debug10 目录已归档，修改 `SOURCE` 指向原镜像记录所在目录。
+
+```bash
+"${graph[@]}" --case graph-ffn-tail --out "$GRAPH_OUT/graph-ffn-tail"
+"${graph[@]}" --case graph-attn-layers --out "$GRAPH_OUT/graph-attn-layers"
+cat "$GRAPH_OUT"/*/summary.json
+```
+
+**G4 · F 完整事务图取消。** 先对照未加保护的 Eager 结果，验证正常输入经保护后数值不变，且 A 的两个 CS 载荷区均能观测到变化。随后 A 停发，F 两端各排队三次完整 Replay。测试图在 DR 后读取设备取消字，用同一条件选择合法层号 2、空载荷、单位缩放、零专家计数和零路由表。令起止专家均为 0；本例每个 F 有四个专家，故 CS 既无数据可发，也不走末分片的就绪标记写入。后续真实 W4A8 Layered GMM 和 CS 仍执行，无图内 Host 分支。
+
+- 要求 `hit_ranks=[2,3]`，F 各有三个未完成 Event，排空后 `completed=cancelled=tails=3`，最终 `counts` 全零，`info` 只有层号非零。
+- A 两端的 `peer_observations` 在取消前后摘要相同。脚本按字节比较本地 CAM 布局范围，包括 CS 就绪标记和载荷。快照只能证明最终内容相同，不能排除同值写入或瞬时写入。该结论仅适用于有图内保护的空事务，不外推至未保护的 F 图、单专家分片或 DR 已成功后才发生的取消。
+
+**G5 · A 多层连续通信图取消。** 单张图连续执行层 2、5，每层均为 DS → CR → TP AllGather。先由 F 正常应答，对照两层各自的 Eager 输出。随后 F 只观察、不接收；两个 F 均看到两个 A 来源的首层 DS 就绪后才允许 Cancel。旧组始终有效，禁止用杀掉 F 的方式代替本例。
+
+- 要求 `hit_ranks=[0,1]`，A 各有一个未完成 Replay，排空后两层 CR 和 AllGather 均为零。图内每层 DS 前采样的 `cancel_before_ds` 从正常轮的全零变为 `[0,1]`。
+- 两个 F 在 `first_dispatch` 和 `last_dispatch` 记录各自窗口内两个来源的头部。层号由 2 变成 5，其他字段符合原路由，`post_cancel_dispatch=true`。**本例通过表示已复现 Cancel 后下一层 DS 仍写旧窗口，不能据此认为发送已被阻断。** 若不符合，保留日志排查，不把未观察到写入直接判为安全。
+
+两例均要求 `summary.json` 为 `passed`、无 Abort、`evidence.json` 中四端证据完整，F 权重地址不变，A 原 TP 组身份不变且后续 8 轮通信正确。`hit_ranks` 只统计注入时提交 Replay 的一侧，另一侧核对 `peer_observations`。窗口读取失败、正常对照失败、未命中或超时均不计通过。
+
 ## 7. 快速定位和重跑
 
 `OUT` 是本次检查的宿主机目录。容器里的 `/results` 对应单次 `--out`，例如 `$OUT/push`。如果换了终端，请用第 2 节打印的绝对路径恢复 `OUT`。日志一直写在服务**最近一次启动**时的目录中，第 2 轮存活的 F1 仍向 `01-F1/F1.log` 写日志。

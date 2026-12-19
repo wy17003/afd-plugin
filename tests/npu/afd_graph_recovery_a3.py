@@ -4,13 +4,24 @@
 
 from __future__ import annotations
 
+import ctypes
+import hashlib
 import os
+import struct
+import time
 from dataclasses import asdict
 from datetime import timedelta
 
+import acl
 import torch
 import torch_npu
-from afd_async_common import NativeHarness
+from afd_async_common import (
+    ALIGNMENT,
+    INT32_BYTES,
+    MAX_AIV_COUNT,
+    NativeHarness,
+    window_requirements,
+)
 from async_cam_runtime import LAYERS, SyntheticModel
 
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_layered import (
@@ -23,15 +34,68 @@ from afd_plugin.connectors.npu.async_cam_runtime.async_cam_window import (
 )
 
 QUEUED_REPLAYS = 3
+GUARDED_WARMUP_STEPS = 3  # Eager, F-only replay, then both sides replay.
 NEW_INPUTS = (1, 0, 1, 0)
+ACL_MEMCPY_DEVICE_TO_HOST = 2
+HEADER_TIMEOUT = 10
+DISPATCH_HEADER = struct.Struct("<5q")
 
 
 def barrier(h: NativeHarness) -> None:
     h.dist.barrier(group=h.control_group)
 
 
-def cancel_batch(h: NativeHarness, graph, outputs, trace, count: int) -> dict:
-    """Only the A ranks replay in the recapture case; F withholds its reply."""
+def window_snapshot(h: NativeHarness) -> bytes:
+    """Read only the local compact CAM layout, never peer or retired memory."""
+    window = query_hccl_window(h.group_name, h.rank)
+    layout = window_requirements(h.config)
+    size = layout[
+        "attention_min_bytes" if h.rank < h.config.attn_ranks else "moe_min_bytes"
+    ]
+    if not 0 < size <= window.size:
+        raise RuntimeError("CAM layout exceeds local HCCL window")
+    buf = ctypes.create_string_buffer(size)
+    status = acl.rt.memcpy(
+        ctypes.addressof(buf), size, window.address, size, ACL_MEMCPY_DEVICE_TO_HOST
+    )
+    if status:
+        raise RuntimeError(f"CAM window snapshot failed: {status}")
+    return buf.raw
+
+
+class EmptyTransaction:
+    """G4 only: select a legal no-work transaction on device after DR returns."""
+
+    def __init__(self, h: NativeHarness):
+        c = h.config
+        if c.experts_per_rank < 2:
+            raise ValueError("G4 needs a nonterminal expert for the empty CS")
+        # Zero counts suppress payload DMA. End expert 0 is *not* the last,
+        # so CS also skips publishing a completion flag to the peer.
+        header = [0, 0, LAYERS[0], 0, 0] + [0] * (c.tp_size * (1 + c.experts_per_rank))
+        self.empty_info = torch.tensor(header, device=h.device, dtype=torch.int64)
+        self.cancelled = torch.zeros(1, device=h.device, dtype=torch.int32)
+        self.tails = torch.zeros_like(self.cancelled)
+
+    def select(self, args, payload, scales, info, counts):
+        # The DR output may still contain the previous valid request. Use one
+        # device-side snapshot for all four selections, never a Python branch.
+        stopped = args.view(torch.int32) != 0
+        self.cancelled.add_(stopped.to(torch.int32))
+        self.info = torch.where(stopped, self.empty_info, info)
+        self.counts = torch.where(stopped, torch.zeros_like(counts), counts)
+        return (
+            torch.where(stopped, torch.zeros_like(payload), payload),
+            torch.where(stopped, torch.ones_like(scales), scales),
+            self.info,
+            self.counts,
+        )
+
+
+def cancel_batch(
+    h: NativeHarness, graph, outputs, trace, count: int, *, observe=None
+) -> dict:
+    """An idle peer can sample its live CAM window before releasing Cancel."""
     markers = []
     snapshots = []
     ready = torch.npu.Event()
@@ -49,6 +113,8 @@ def cancel_batch(h: NativeHarness, graph, outputs, trace, count: int) -> dict:
         for dst, src in zip(buffers, outputs, strict=True):
             dst.copy_(src)
         marker.record()
+    if observe is not None:
+        observe()
     barrier(h)
     if not ready.query():
         raise RuntimeError("pre-replay event did not complete")
@@ -153,6 +219,7 @@ class Transaction:
             c.world_size,
         )
         self.graph: torch.npu.NPUGraph | None = None
+        self.guard: EmptyTransaction | None = None
         self.retained: list[torch.Tensor] = []
         if self.attention:
             rows = c.lengths[h.rank]
@@ -182,7 +249,7 @@ class Transaction:
             for t in table
         ]
 
-    def forward(self, name, args, keep):
+    def forward(self, name, args, keep, *, layer=LAYERS[0], gathered=None):
         h = self.h
         c, ops = h.config, h.operations
         if self.attention:
@@ -195,7 +262,7 @@ class Transaction:
                 c.max_seq_len,
                 rows,
                 *self.common,
-                LAYERS[0],
+                layer,
                 c.tp_size,
                 c.dynamic_quant,
                 name,
@@ -210,7 +277,9 @@ class Transaction:
                 *self.common,
                 name,
             )
-            h.dist.all_gather_into_tensor(self.gathered, out, group=self.tp)
+            h.dist.all_gather_into_tensor(
+                self.gathered if gathered is None else gathered, out, group=self.tp
+            )
             keep.extend((sent, out))
             return out
         payload, scales, info, counts = ops["dispatch_recv"](
@@ -224,6 +293,11 @@ class Transaction:
             name,
         )
         keep.extend((payload, scales, info, counts))
+        if self.guard is not None:
+            payload, scales, info, counts = self.guard.select(
+                args, payload, scales, info, counts
+            )
+            keep.extend((payload, scales, info, counts))
         result = self.executor(payload, scales, counts, info, retained_tensors=keep)
         keep.append(
             ops["combine_send"](
@@ -237,9 +311,11 @@ class Transaction:
                 name,
             )
         )
+        if self.guard is not None:
+            self.guard.tails.add_(1)
         return result
 
-    def run(self, step: int, replay: str, *, peer=None, expected=None):
+    def run(self, step: int, replay: str, *, peer=None, expected=None, layer=LAYERS[0]):
         h = self.h
         use_graph = replay == "both" or replay == ("A" if self.attention else "F")
         self.trace("transaction", step=step, replay=replay, old_peer=peer is not None)
@@ -256,7 +332,7 @@ class Transaction:
             output = self.output
         else:
             name, args = peer if peer is not None else (h.group_name, h.comm_args)
-            output = self.forward(name, args, keep)
+            output = self.forward(name, args, keep, layer=layer)
         torch.npu.synchronize()
         barrier(h)
         if self.attention:
@@ -307,6 +383,175 @@ class Transaction:
         self.trace("graph_reset")
 
 
+def ffn_tail(tx: Transaction) -> dict:
+    h, trace = tx.h, tx.trace
+    refs = [tx.run(step, "eager") for step in (0, 1)]
+    if not tx.attention:
+        tx.guard = EmptyTransaction(h)
+    tx.run(0, "eager", expected=refs[0])
+    calibration = window_snapshot(h) if tx.attention else b""
+    barrier(h)
+    tx.capture_pair(refs)
+    before = window_snapshot(h) if tx.attention else b""
+    if tx.attention:
+        # CR clears the status words but keeps the CS payload. Prove that
+        # each F shard changed its own rows for the second positive input.
+        c = h.config
+        offset = INT32_BYTES * MAX_AIV_COUNT * (c.moe_ranks + c.total_experts)
+        stride = c.lengths[h.rank] * c.hidden_size * tx.x.element_size()
+        if any(before[offset : offset + INT32_BYTES * c.moe_ranks]):
+            raise AssertionError("stale CS status before cancellation")
+        for shard in range(c.moe_ranks):
+            start = offset + ALIGNMENT + shard * stride
+            if calibration[start : start + stride] == before[start : start + stride]:
+                raise AssertionError(f"CS window calibration failed for shard {shard}")
+        trace("cs_window_calibrated", shards=c.moe_ranks)
+    else:
+        assert tx.guard is not None
+        if tx.guard.cancelled.item() or tx.guard.tails.item() != GUARDED_WARMUP_STEPS:
+            raise AssertionError("guarded eager and two live replays did not complete")
+        tx.guard.tails.zero_()
+    evidence = cancel_batch(
+        h, None if tx.attention else tx.graph, (), trace, QUEUED_REPLAYS
+    )
+    if tx.attention:
+        after = window_snapshot(h)
+        evidence["observation"] = {
+            "rank": h.rank,
+            "bytes": len(before),
+            "before": hashlib.sha256(before).hexdigest(),
+            "after": hashlib.sha256(after).hexdigest(),
+        }
+        trace("cs_window_checked", observation=evidence["observation"])
+        if before != after:
+            raise AssertionError("idle A window changed during cancelled F replays")
+    else:
+        assert tx.guard is not None
+        guard = tx.guard
+        evidence.update(
+            cancelled=guard.cancelled.item(),
+            tails=guard.tails.item(),
+            info=guard.info.cpu().tolist(),
+            counts=guard.counts.cpu().tolist(),
+        )
+        trace("ffn_tail_checked", **evidence)
+        if (
+            evidence["cancelled"] != QUEUED_REPLAYS
+            or evidence["tails"] != QUEUED_REPLAYS
+            or evidence["info"] != guard.empty_info.cpu().tolist()
+            or any(evidence["counts"])
+        ):
+            raise AssertionError("cancelled F replay did not finish empty")
+    tx.reset()
+    return evidence
+
+
+def dispatch_headers(h: NativeHarness) -> list[tuple[int, ...]]:
+    # DS SetFlags publishes a compact header per source TP rank, flag last.
+    raw = window_snapshot(h)
+    stride = (len(raw) - ALIGNMENT) // h.config.attn_ranks
+    return [
+        DISPATCH_HEADER.unpack_from(raw, rank * stride)
+        for rank in range(h.config.attn_ranks)
+    ]
+
+
+def attention_layers(tx: Transaction) -> dict:
+    h, trace = tx.h, tx.trace
+    refs = [tx.run(0, "eager", layer=layer) for layer in LAYERS]
+    outputs: list[torch.Tensor] = []
+    keep: list[torch.Tensor] = []
+    if tx.attention:
+        if torch.equal(*refs):
+            raise AssertionError("layer references must differ")
+        gathers = [torch.empty_like(tx.gathered) for _ in LAYERS]
+        word = h.comm_args.view(torch.int32)
+        samples = [torch.full_like(word, -1) for _ in LAYERS]
+        tx.pool = torch.npu.graph_pool_handle()
+        tx.graph = torch.npu.NPUGraph()
+        with torch.npu.graph(tx.graph, pool=tx.pool, stream=torch.npu.current_stream()):
+            for layer, gathered, sample in zip(LAYERS, gathers, samples, strict=True):
+                sample.copy_(word)
+                out = tx.forward(
+                    h.group_name,
+                    h.comm_args,
+                    tx.retained,
+                    layer=layer,
+                    gathered=gathered,
+                )
+                outputs.extend((out, gathered))
+    barrier(h)
+    # One graph launch, two real F replies. No host fence between layers.
+    if tx.attention:
+        assert tx.graph is not None
+        tx.graph.replay()
+    else:
+        for _ in LAYERS:
+            tx.forward(h.group_name, h.comm_args, keep)
+    torch.npu.synchronize()
+    barrier(h)
+    if tx.attention:
+        if any(sample.item() != 0 for sample in samples):
+            raise AssertionError("live graph did not observe clear cancel words")
+        for sample in samples:
+            sample.fill_(-1)
+        for out, gathered, ref in zip(outputs[::2], outputs[1::2], refs, strict=True):
+            torch.testing.assert_close(gathered.cpu(), ref, rtol=0, atol=0)
+            torch.testing.assert_close(
+                out.cpu(), ref.chunk(h.config.tp_size)[h.rank], rtol=0, atol=0
+            )
+    elif any(any(header) for header in dispatch_headers(h)):
+        raise AssertionError("F slots were not cleared by the matched control")
+    trace("layers_checked", layers=LAYERS)
+    observation: dict = {"rank": h.rank}
+
+    def first_dispatch():
+        # F is idle. Require both A sources to have published the first DS
+        # before any rank issues Cancel. No DR consumes either slot.
+        deadline = time.monotonic() + HEADER_TIMEOUT
+        while True:
+            headers = dispatch_headers(h)
+            if all(header[0] for header in headers):
+                break
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"first DS not observed: {headers}")
+        for rank, header in enumerate(headers):
+            rows = h.config.lengths[rank]
+            if header != (
+                rows + 1,
+                rank,
+                LAYERS[0],
+                rows * (h.rank - h.config.attn_ranks),
+                0,
+            ):
+                raise AssertionError(f"unexpected first dispatch: {headers}")
+        observation["before"] = headers
+        trace("first_dispatch", headers=headers)
+
+    evidence = cancel_batch(
+        h, tx.graph, outputs, trace, 1, observe=None if tx.attention else first_dispatch
+    )
+    if tx.attention:
+        evidence["cancel_before_ds"] = [sample.item() for sample in samples]
+        trace("cancel_samples", samples=evidence["cancel_before_ds"])
+        if evidence["cancel_before_ds"] != [0, 1]:
+            raise AssertionError("Cancel did not land between the two dispatches")
+    else:
+        after = dispatch_headers(h)
+        observation["after"] = after
+        trace("last_dispatch", headers=after)
+        for first, last in zip(observation["before"], after, strict=True):
+            if last != (*first[:2], LAYERS[-1], *first[3:]):
+                raise AssertionError(f"later DS not observed in old window: {after}")
+        observation["post_cancel_dispatch"] = True
+        evidence["observation"] = observation
+    barrier(h)
+    if tx.graph is not None:
+        tx.graph.reset()
+    barrier(h)
+    return evidence
+
+
 def probe(h: NativeHarness, group, case: str, trace) -> dict:
     evidence = {"rank": h.rank, "pid": os.getpid(), "aborted": [], "hit": True}
     barrier(h)
@@ -316,6 +561,20 @@ def probe(h: NativeHarness, group, case: str, trace) -> dict:
 
     tx = Transaction(h, group, trace)
     weights = tx.weight_addresses()
+    if case == "graph-ffn-tail":
+        evidence.update(ffn_tail(tx))
+    elif case == "graph-attn-layers":
+        evidence.update(attention_layers(tx))
+    else:
+        replace_cam(tx, case, evidence)
+    if weights != tx.weight_addresses():
+        raise AssertionError("FFN weight storage changed")
+    evidence["weight_addresses"] = {"before": weights, "after": tx.weight_addresses()}
+    return evidence
+
+
+def replace_cam(tx: Transaction, case: str, evidence: dict) -> None:
+    h, trace = tx.h, tx.trace
     refs = [tx.run(step, "eager") for step in (0, 1)]
     if tx.attention and torch.equal(*refs):
         raise AssertionError("indistinguishable eager references")
@@ -353,7 +612,3 @@ def probe(h: NativeHarness, group, case: str, trace) -> dict:
             tx.run(step, "both", expected=refs[step])
         tx.reset()
         evidence["new_inputs"] = NEW_INPUTS
-    if weights != tx.weight_addresses():
-        raise AssertionError("FFN weight storage changed")
-    evidence["weight_addresses"] = {"before": weights, "after": tx.weight_addresses()}
-    return evidence
