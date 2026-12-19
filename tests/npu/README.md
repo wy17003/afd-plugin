@@ -14,6 +14,7 @@ The other services keep their original processes.
 | File | Needs | Purpose |
 | --- | --- | --- |
 | [`afd_recovery_a3.py`](afd_recovery_a3.py) | Docker for `check-pull` and `build`; A3 and W4A8 model for `run` | Verify MC2 and full builds, then exercise single or paired service recovery. See [Attention TP2 service validation](AFD_RECOVERY_A3.md#66-step-21-dattention-tp2-服务恢复) for the four stages. Use `--dry-run` for host planning. |
+| [`afd_recovery_skew.py`](afd_recovery_skew.py) | TP2 A3 validation image, optional dynamic msprof | Check [delayed AllGather during F1 recovery](AFD_RECOVERY_A3.md#67-补测tp2-延迟-allgather-时替换-f1) via the service driver. |
 | [`afd_tp_recovery_a3.py`](afd_tp_recovery_a3.py) | Section 6.4 image, 4 free A3 DIEs, no weights | [Probe Eager TP2 reuse after AsyncPush cancellation](AFD_RECOVERY_A3.md#65-tp2-eager) independently of service recovery. |
 | [`afd_recovery_inject.py`](afd_recovery_inject.py) | A3 validation image only | Record TP group and parameter identity, or hold or fail a selected recovery boundary in one service tree. The driver verifies rank and round evidence. |
 | `afd_async_precision.py` | torchrun, 4 ranks | Independent dispatch and weighted-combine reference |

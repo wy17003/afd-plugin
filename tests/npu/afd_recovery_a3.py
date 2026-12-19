@@ -23,15 +23,21 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from threading import Event
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 if sys.platform == "linux":
     import fcntl
+
+if TYPE_CHECKING or __package__:
+    from . import afd_recovery_skew as skew
+else:
+    import afd_recovery_skew as skew
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = "tests/npu/afd_recovery_a3.py"
@@ -50,7 +56,7 @@ PAIR_CASES = (
     "stream-A1+F1",
     "stream-F0+F1",
 )
-CASES = SLOTS + tuple(f"stream-{name}" for name in SLOTS) + PAIR_CASES
+CASES = SLOTS + tuple(f"stream-{name}" for name in SLOTS) + PAIR_CASES + (skew.CASE,)
 STAGED_EVENTS = {
     "joined-F1": "afd.cam.candidate",
     "joined-A1+F1": "afd.cam.candidate",
@@ -416,6 +422,8 @@ def docker_run(args: argparse.Namespace) -> None:
         f"AFD_DRIVER_SHA256={hashlib.sha256((ROOT / SCRIPT).read_bytes()).hexdigest()}",
         "--env",
         f"AFD_INJECTOR_SHA256={hashlib.sha256(injector.read_bytes()).hexdigest()}",
+        "--env",
+        f"AFD_SKEW_SHA256={hashlib.sha256(Path(skew.__file__).read_bytes()).hexdigest()}",
     ]
     for device in [
         *(f"davinci{i}" for i in args.devices),
@@ -459,6 +467,8 @@ def docker_run(args: argparse.Namespace) -> None:
     ]
     if args.skip_b2:
         cmd.append("--skip-b2")
+    if args.msprof:
+        cmd.append("--msprof")
     print(shlex.join(cmd), flush=True)
     if args.dry_run:
         preview(args)
@@ -500,6 +510,10 @@ def preview(args: argparse.Namespace) -> None:
         port = INITIAL_STORE_PORT + i
         targets = topology(slots, ip, port)
         change = targets[victims[0]]["change_id"]
+        if case == skew.CASE:
+            print("A0: hold TP1 before decode AllGather; require TP0 pending")
+            if args.msprof:
+                print("msprof: attach to A0, A1 and F0 workers before streams")
         print(f"{case}: stop {'+'.join(victims)}")
         for name in slots:
             if name not in victims:
@@ -782,6 +796,10 @@ def launch(
     env = {**os.environ, "ASCEND_RT_VISIBLE_DEVICES": slot.visible}
     case = args.cases[0]
     event = STAGED_EVENTS.get(case)
+    if case == skew.CASE and slot.name != "F1":
+        env["AFD_A3_SKEW"] = slot.name
+        if args.msprof:
+            env["PROFILING_MODE"] = "dynamic"
     joined = case.startswith("joined-")
     if event and (
         (joined and slot.name == "F1" and change is not None)
@@ -790,7 +808,7 @@ def launch(
         # RECOVER uses local DP rank; connector events use global CAM rank.
         rank = None if joined else (0 if case == "cancel-F1" else slot.offset * slot.tp)
         env["AFD_A3_INJECTION"] = json.dumps([event, rank])
-    if slot.tp > 1 or "AFD_A3_INJECTION" in env:
+    if slot.tp > 1 or "AFD_A3_INJECTION" in env or "AFD_A3_SKEW" in env:
         env["PYTHONPATH"] = os.pathsep.join(
             filter(None, [str(INJECTOR.parent), env.get("PYTHONPATH")])
         )
@@ -1263,6 +1281,10 @@ def recover(
     save(path / "before.json", current)
     if current != before:
         raise RuntimeError("Service identity changed before injection")
+    if case == skew.CASE:
+        gate = RESULTS / "skew"
+        gate.mkdir()
+        save(gate / "arm.json", {"change_id": change})
     with ThreadPoolExecutor(max_workers=len(slots) + 1) as pool:
         streams = {}
         if case.startswith("stream-"):
@@ -1275,6 +1297,9 @@ def recover(
             for event, _ in streams.values():
                 if not event.wait(120):
                     raise RuntimeError("No token before fault injection")
+            if case == skew.CASE:
+                bound = json.loads((RESULTS / "00-cold/tp.json").read_text())
+                skew.wait_for_skew(gate, change, bound)
         # Validate the entire set before signalling any private process group.
         for name, proc in lost.items():
             if identity(proc, slots[name]) != before[name]:
@@ -1286,6 +1311,8 @@ def recover(
         for name, proc in lost.items():
             print(f"SIGKILL {name} pgid={proc.pid}, change_id={change}")
             stopped[name] = {"pgid": proc.pid, "sent": time.monotonic()}
+            if case == skew.CASE:
+                stopped[name]["sent_ns"] = time.monotonic_ns()
             os.killpg(proc.pid, signal.SIGKILL)
         for name, proc in lost.items():
             if proc.wait(timeout=30) != -signal.SIGKILL:
@@ -1295,6 +1322,8 @@ def recover(
                     raise TimeoutError(f"Old {name} group still present")
                 time.sleep(0.5)
             stopped[name].update(exit=proc.returncode, empty=time.monotonic())
+            if case == skew.CASE:
+                stopped[name]["empty_ns"] = time.monotonic_ns()
         save(path / "stopped.json", {"change_id": change, "groups": stopped})
         failure_deadline = (
             time.monotonic() + control_timeout(args) + FAILURE_GRACE_SECONDS
@@ -1357,6 +1386,9 @@ def inside(args: argparse.Namespace) -> None:
     injector_digest = hashlib.sha256(INJECTOR.read_bytes()).hexdigest()
     if injector_digest != os.environ.get("AFD_INJECTOR_SHA256"):
         raise RuntimeError("A3 injector differs from host; rebuild the image")
+    skew_digest = hashlib.sha256(Path(skew.__file__).read_bytes()).hexdigest()
+    if skew_digest != os.environ.get("AFD_SKEW_SHA256"):
+        raise RuntimeError("A3 skew helper differs from host; rebuild the image")
     if args.mode == "pull" and os.environ.get("AFD_PUSH_ONLY") == "1":
         raise RuntimeError("MegaPull needs a full build without --push-only")
     if not RESULTS.is_dir() or not Path("/model/config.json").is_file():
@@ -1368,6 +1400,7 @@ def inside(args: argparse.Namespace) -> None:
     report: dict[str, Any] = {
         "driver_sha256": digest,
         "injector_sha256": injector_digest,
+        "skew_sha256": skew_digest,
         "push_only": os.environ.get("AFD_PUSH_ONLY") == "1",
         "control_timeout_s": control_timeout(args),
         "mode": args.mode,
@@ -1381,6 +1414,8 @@ def inside(args: argparse.Namespace) -> None:
     summary = RESULTS / "summary.json"
     save(summary, report)
     try:
+        if args.msprof and not shutil.which("msprof"):
+            raise RuntimeError("Missing msprof in the A3 image")
         run_check("devices", ["npu-smi", "info"], 30)
         run_check(
             "preflight", [sys.executable, "-c", PREFLIGHT], 90, AFD_A3_MODE=args.mode
@@ -1424,7 +1459,17 @@ def inside(args: argparse.Namespace) -> None:
             path = RESULTS / f"{i:02d}-{case}"
             path.mkdir()
             targets = topology(slots, ip, INITIAL_STORE_PORT + i)
-            before = recover(args, case, slots, processes, before, targets, path)
+            capture = (
+                skew.profile_survivors(path, before) if args.msprof else nullcontext()
+            )
+            with capture:
+                after = recover(args, case, slots, processes, before, targets, path)
+            if case == skew.CASE:
+                skew.verify_skew(path, targets["A0"]["change_id"], before, args.msprof)
+                report["device_timeline"] = (
+                    "needs_review" if args.msprof else "not_collected"
+                )
+            before = after
             if case not in FAILURE_CASES and answers(slots, path, "after") != baseline:
                 raise RuntimeError(f"Output differs from cold baseline after {case}")
             if case not in FAILURE_CASES:
@@ -1503,6 +1548,11 @@ def main() -> None:
         commands.add_parser("inside", help="Internal container entry point"),
     ):
         sub.add_argument("--attention-tp", type=int, choices=(1, 2), default=1)
+        sub.add_argument(
+            "--msprof",
+            action="store_true",
+            help="Collect CANN traces of all six stream-skew-F1 survivors",
+        )
         sub.add_argument("--mode", choices=("push", "pull"), default="push")
         sub.add_argument("--devices", type=device_list, default="0,1,2,3,4,5")
         sub.add_argument(
@@ -1535,6 +1585,12 @@ def main() -> None:
         )
     elif args.action == "build":
         build(args)
+    elif (args.msprof or skew.CASE in args.cases) and (
+        args.cases != [skew.CASE] or args.attention_tp != 2
+    ):
+        parser.error(
+            "Run stream-skew-F1 alone with Attention TP2; only it supports --msprof"
+        )
     elif args.attention_tp == 2 and (args.mode != "push" or len(args.devices) != 8):
         parser.error("Attention TP2 requires AsyncPush and eight distinct DIEs")
     elif args.timeout <= 0 or (

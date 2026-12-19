@@ -11,6 +11,7 @@
 !tests/npu/afd_async_precision.py
 !tests/npu/afd_recovery_a3.py
 !tests/npu/afd_recovery_inject.py
+!tests/npu/afd_recovery_skew.py
 **/__pycache__
 **/*.pyc
 **/*.so

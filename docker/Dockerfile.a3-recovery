@@ -38,4 +38,5 @@ RUN SETUPTOOLS_SCM_PRETEND_VERSION_FOR_VLLM_AFD_PLUGIN="0.0.0+g${AFD_REV}" \
     AFD_BUILD_ASCEND_OPS=0 python -m pip install --no-build-isolation --no-deps -e . \
     && python -c 'from importlib.metadata import distribution; assert {"afd","afd_recovery"} <= {ep.name for ep in distribution("vllm-afd-plugin").entry_points}'
 COPY tests/npu/afd_async_common.py tests/npu/afd_async_precision.py tests/npu/afd_recovery_a3.py ./tests/npu/
+COPY tests/npu/afd_recovery_skew.py ./tests/npu/
 COPY tests/npu/afd_recovery_inject.py /opt/afd-inject/sitecustomize.py

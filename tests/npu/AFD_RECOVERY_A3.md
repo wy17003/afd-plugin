@@ -1,6 +1,6 @@
 # 在 A3 上验证 DeepSeek-V4-Flash 的 AFD 独立恢复
 
-**本次 Attention TP2 服务验收直接执行第 6.6 节。** 第 6.5 节是独立的算子预研，前面的 TP1 操作仅供单独复现。
+**Attention TP2 服务验收执行第 6.6 节；只补测真实模型 rank 进度不一致时，执行第 6.7 节。** 第 6.5 节是独立的算子预研，前面的 TP1 操作仅供单独复现。
 
 **首轮目标是用一个容器连续验证两次单服务故障。** 先停 F1，恢复推理后再停 A1。每轮只有目标服务换进程，其余三个服务接收新拓扑、重建 CAMWorld，保持原 API 和 EngineCore 进程。
 
@@ -641,6 +641,41 @@ cat "$OUT"/*/summary.json
 **正向证据。** 四端按同一 UUID 返回 `ready`，重放一致；`retirement.json` 中每个存活 CAM rank 都按 `prepared → destroying → released` 退组。两端固定问答的文本、token ID、结束原因各自匹配冷启动，人工核对答案为 42。对照 `before.json` 和 `processes.json` 的 API、EngineCore、Worker PID 与启动时刻，只有故障槽位换代。
 
 TP2 的 `00-cold/tp.json` 和每轮 `tp.json` 包含四个 A rank。测试镜像通过 [审计钩子](afd_recovery_inject.py) 在绑定、设备同步后和新会话验证后记录 `tp-*.json`。健康 Worker 的 runner、模型、原 TP ProcessGroup、HCCL 通信名与句柄、NPU 参数名及地址摘要均应一致；排空时仍是上一轮 epoch，验证后四个 A rank 共享新的非零 epoch。替代 A 只绑定并验证新组。缺记录、身份漂移或 epoch 不匹配均不通过。地址摘要不校验权重内容；在途请求不证明具体 kernel 命中点。此处不验证多 TP MegaPull、FULL、扩缩容或专家重分片。
+
+### 6.7 补测：TP2 延迟 AllGather 时替换 F1
+
+只补一轮 `stream-skew-F1`。沿用第 6.6 节的 A3 环境和槽位。在包含本次补测的干净提交上，先执行第 6.6 节**准备**代码块，重新构建镜像、记录提交并设置 `tp2`、`OUT`。无需重跑 D1～D4。预留六个 Worker 的 trace 空间。
+
+```bash
+skew=("${tp2[@]}" --cases stream-skew-F1 --msprof)
+"${skew[@]}" --dry-run | tee "$OUT/skew-plan.txt"
+"${skew[@]}" --out "$OUT/skew" 2>&1 | tee "$OUT/skew.log"
+cat "$OUT/skew/summary.json"
+ROUND="$OUT/skew/01-stream-skew-F1"
+cat "$ROUND/skew.json"
+```
+
+**命中条件。** B2、B1 通过后，双 A 发起流式请求。[注入器](afd_recovery_inject.py)仅拦截 A0 首个单 token decode 在 Push Combine 后恢复布局的第一次原生 TP AllGather。rank 1 暂停在调用前；rank 0 调用返回后检查同一流上的前置 Event 已完成、后置 Event 仍未完成。双 A 已收到 token，且 [驱动](afd_recovery_skew.py)核对两端 PID、旧 epoch、请求 ID 与张量签名后才停 F1。驱动等命中最多 45 秒，每个 Worker 的门限为 60 秒。未命中、超时或证据缺失均不计通过，保留 `$OUT/skew/skew/` 和服务日志定位。
+
+**功能验收。** 要求 `summary.json` 为 `status=passed`，且 `skew.json` 为 `execution=passed`。按同机单调时钟 `ns` 核对：
+
+1. rank 0 的 `pending`、rank 1 的 `before_gather` 都早于 F1 的 `sent_ns`。F1 进程组清空后，两个控制线程分别记录 `cancel_begin → cancel_issued`（Cancel 拷贝已提交）。
+2. rank 0 再次确认后置 Event 未完成（`pending_after_cancel`），才放行 rank 1 的 `submit`。原执行线程各自完成这一调用、前向和配对的 `sample_tokens`；设备同步后两端后置 Event 都已完成。控制线程不补发 collective。
+3. 两条旧流均为 `abort` 加 `[DONE]`。同第 6.6 节正向验收：仅 F1 换代，六个存活 rank 退组，健康 A 的原生 TP 组、权重地址摘要不变，新 epoch 一致，恢复后固定问答匹配基线。人工核对答案为 42。
+
+**设备时间线单独复核。** `--msprof` 让 A0、A1、F0 以 `PROFILING_MODE=dynamic` 启动，B1 后在容器内按 Worker PID 逐个附加，覆盖旧请求至重建完成。核对六份 `<槽位>-<PID>/attach.log` 和 `PROF_*`。若原环境不支持动态采集，可去掉 `--msprof` 用新目录单跑功能；此时 `device_timeline=not_collected`。需要导出时，在同一终端执行：
+
+```bash
+docker run --rm -v "$ROUND:/trace" --entrypoint /bin/bash "$IMAGE" -ec '
+  for env in /usr/local/Ascend/{cann,ascend-toolkit}/set_env.sh; do
+    if [[ -f "$env" ]]; then source "$env"; break; fi
+  done
+  for profile in /trace/*-*/PROF_*; do
+    msprof --export=on --output="$profile"
+  done'
+```
+
+采集成功仅标记 `device_timeline=needs_review`。按 UUID、旧 epoch、PID、rank 和流关联 `skew.json`、`retirement.json` 与 CANN/HCCL 时间线；先将设备时间对齐到主机 `wall_ns`，核对目标 AllGather 和 Cancel，再检查旧 Dispatch/Combine 最后一次写入完成时间。六条 `candidate` 记录均在全员屏障之前，取最早时间作为保守界限：计入对时误差后，最后旧写入早于该界限即可证明早于存活端旧组销毁。若晚于界限，需对照实际销毁时间判断，不能直接判失败。只看到 CPU 提交、无法覆盖远端写入（包括被杀 F1 已发出的写入）或时钟无法对齐时，结论为证据不足；确认旧写入晚于销毁则判失败。
 
 ## 7. 快速定位和重跑
 

@@ -7,8 +7,151 @@ import json
 import os
 import signal
 import sys
+import threading
 import time
 from pathlib import Path
+
+SKEW_DIR = Path("/results/skew")
+GATE_SECONDS = 60
+POLL_SECONDS = 0.01
+
+
+def mark(stage: str, rank: int, change: str, **details) -> None:
+    """Publish a complete record before a peer is allowed to cross the gate."""
+    record = dict(
+        ns=time.monotonic_ns(),
+        wall_ns=time.time_ns(),
+        pid=os.getpid(),
+        tid=threading.get_native_id(),
+        rank=rank,
+        change_id=change,
+        stage=stage,
+        **details,
+    )
+    path = SKEW_DIR / f"{rank}-{stage}.json"
+    if path.exists():
+        raise RuntimeError(f"Duplicate skew evidence: {path}")
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(record))
+    tmp.replace(path)
+
+
+def wait_for_marker(rank: int, stage: str, deadline: float) -> None:
+    path = SKEW_DIR / f"{rank}-{stage}.json"
+    while not path.is_file():
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Missing TP{rank} {stage}")
+        time.sleep(POLL_SECONDS)
+
+
+def install_skew(worker, rank: int):
+    """A0 only. Interpose on one real decode, never synthesize a collective."""
+    import torch
+
+    from afd_plugin.connectors.npu.async_cam_runtime import async_cam_layout
+
+    connector = worker.model_runner.connector
+    session = connector.ffn_session()
+    execute = worker.execute_model
+    sample = worker.sample_tokens
+    cancel = session.issue_cancel_copy
+    gather = async_cam_layout.tensor_model_parallel_all_gather
+    arm = SKEW_DIR / "arm.json"
+    change: str | None = None
+    completed = torch.npu.Event()
+
+    def issue_cancel():
+        del session.issue_cancel_copy
+        stream = cancel()
+        if change is not None:
+            mark("cancel_issued", rank, change, stream=stream.npu_stream)
+        return stream
+
+    def gather_once(tensor, dim):
+        if change is None:
+            raise RuntimeError("AllGather outside the armed decode")
+        # The layout helper calls this after the first Push Combine. Restore
+        # the normal binding immediately for every subsequent layer.
+        async_cam_layout.tensor_model_parallel_all_gather = gather
+        deadline = time.monotonic() + GATE_SECONDS
+        prior = torch.npu.Event()
+        prior.record()
+        mark(
+            "before_gather",
+            rank,
+            change,
+            shape=list(tensor.shape),
+            dim=dim,
+            dtype=str(tensor.dtype),
+            stream=torch.npu.current_stream().npu_stream,
+        )
+        if rank == 1:
+            wait_for_marker(0, "pending_after_cancel", deadline)
+        mark("submit", rank, change)
+        result = gather(tensor, dim)
+        completed.record()
+        mark("submitted", rank, change, shape=list(result.shape))
+        if rank == 0:
+            # Exclude a stall in an earlier Combine or shared expert. Do not
+            # synchronize the stream: its next event depends on the held peer.
+            while not prior.query():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("TP0 did not reach the AllGather boundary")
+                time.sleep(POLL_SECONDS)
+            if completed.query():
+                raise RuntimeError("TP0 already complete without TP1")
+            mark("pending", rank, change)
+            for peer in (0, 1):
+                wait_for_marker(peer, "cancel_issued", deadline)
+            if completed.query():
+                raise RuntimeError("TP0 did not remain pending across Cancel")
+            mark("pending_after_cancel", rank, change)
+        return result
+
+    def execute_once(scheduler_output):
+        nonlocal change
+        tokens = scheduler_output.num_scheduled_tokens
+        if list(tokens.values()) != [1] or not arm.is_file():
+            return execute(scheduler_output)
+        change = json.loads(arm.read_text())["change_id"]
+        if not isinstance(change, str) or not change:
+            raise RuntimeError("Missing skew change ID")
+        del worker.execute_model
+        mark(
+            "execute",
+            rank,
+            change,
+            request=next(iter(tokens)),
+            epoch=connector.graph_startup.session_epoch,
+        )
+        async_cam_layout.tensor_model_parallel_all_gather = gather_once
+        try:
+            output = execute(scheduler_output)
+        finally:
+            async_cam_layout.tensor_model_parallel_all_gather = gather
+        if output is not None:
+            raise RuntimeError("Expected paired sample_tokens for held decode")
+        mark("forward_done", rank, change)
+        return output
+
+    def sample_once(grammar_output):
+        if change is None:
+            return sample(grammar_output)
+        del worker.sample_tokens
+        mark("sample", rank, change)
+        output = sample(grammar_output)
+        mark("sample_done", rank, change)
+        return output
+
+    def finished(round_id):
+        if change is None or change != round_id or not completed.query():
+            raise RuntimeError("Old AllGather not complete at the TP device fence")
+        mark("synced", rank, change)
+
+    worker.execute_model = execute_once
+    worker.sample_tokens = sample_once
+    session.issue_cancel_copy = issue_cancel
+    return finished
 
 
 def record_tp(phase, change, worker) -> int:
@@ -60,11 +203,33 @@ def record_tp(phase, change, worker) -> int:
 
 def install(event: str | None, selected_rank: int | None) -> None:
     tp_rank = None
+    slot = os.environ.get("AFD_A3_SKEW")
+    finished = None
 
     def inject(name: str, args: tuple) -> None:
-        nonlocal tp_rank
+        nonlocal tp_rank, finished
         if name == "afd.worker.tp":
             tp_rank = record_tp(*args)
+            if slot == "A0":
+                phase, change, worker = args
+                if phase == "bind":
+                    finished = install_skew(worker, tp_rank)
+                elif phase == "finished":
+                    if finished is None:
+                        raise RuntimeError("Missing TP2 skew gate")
+                    finished(change)
+                    finished = None
+            return
+        if slot and name == "afd.cam.candidate":
+            # Conservative host bound: all ranks still have to complete the
+            # candidate handshake before any old CAM group can be destroyed.
+            change, rank, _ = args
+            mark("candidate", rank, change, slot=slot)
+            return
+        if slot == "A0" and name == "afd.worker.cancel":
+            if tp_rank is None:
+                raise RuntimeError("Cancel before A0 TP binding")
+            mark("cancel_begin", tp_rank, args[0])
             return
         if name != event:
             return
