@@ -197,7 +197,7 @@ communication and proves no device correctness or graph support.
 
 ## Push receive cancellation
 
-Both Push modes use `comm_id=0`. Receive tiling enables cancellation only
+Both Push modes use `comm_id=0`. Push tiling enables cancellation only
 for a one-dimensional `float16[2]` input. Ordinary Push uses `float16[1]`
 and its contents are never read. [Recoverable Push sessions](../module/connector_contracts.md#cam-session-recovery)
 reserve the two elements for a single 4-byte aligned, zero-initialized word.
@@ -205,17 +205,25 @@ The session copies integer one into that word on a separate stream. Raw
 callers must reserve this shape for cancellation. Rebuild the PyTorch
 extension and ACLNN package together. Older kernels ignore the signal.
 
-Each AIV [reads the word](../../../csrc/npu/ascend_kernels/utils/op_kernel/afd_async_comm_args.h)
-by DMA only after a scan finds no ready data. Dispatch keeps its existing
-source selection and marker. Combine waits for all FFN prefixes. An AIV
-that observes cancellation skips the payload. On Attention it zeroes its
-own rows for already queued work. Other AIVs can finish their rows.
+DS and CS use a local workspace word per launch. AIV 0 samples cancellation
+by DMA and broadcasts the decision before remote payload and again before
+publishing readiness. No core takes an independent early exit. A transaction
+admitted before the write became visible can still have transfers in flight.
+Local synchronization and the retirement handshake precede group destruction;
+the remote completion guarantee needs independent hardware evidence.
 
-Both receivers use one barrier after the reads, including for empty slices
-and cancelled AIVs. Only then may AIV 0 update chunk flags, clear local
-slots or publish metadata if its own scan succeeded. A race can leave a
-partial result. The worker discards the entire step, never reads cancelled
-FFN metadata and retires the old session.
+In recovery mode the DR leader selects a complete TP source or cancellation
+for all cores. A selected transaction completes its reads; a later cancel is
+handled at CS. On cancellation DR writes zero payload, unit scales, zero counts
+and compact metadata with only the first valid MoE layer populated. The optional
+`empty_layer_id` binding uses the reserved DR scalar in the vendor ABI.
+The following layered GMMs therefore see a legal zero-work transaction even
+when replaying old output buffers. CS checks cancellation independently, even
+on a single-expert shard. A normal empty transaction can still publish readiness.
+
+CR keeps its per-core polling and zero placeholders. A race with ready data
+can leave mixed rows; the complete output is discarded after the native TP
+sequence finishes.
 
 The [two-device check](../../../tests/npu/README.md#push-receive-cancellation)
 exercises these waits. In-flight remote writes, stream aborts, group

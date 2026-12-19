@@ -99,7 +99,8 @@ private:
     uint64_t totalWorkspaceSize_{0};
     uint64_t workspaceSizePerAttn_{0};
     uint64_t maxTokenNum_{0};
-    uint32_t layerIndex_{0};
+    uint32_t emptyLayer_{0};
+    __aicore__ inline void EmptyTransaction();
     uint16_t tpSize_{0};
 
     GlobalTensor<ExpandXOutType> xOutGMTensor_;
@@ -134,6 +135,7 @@ private:
     LocalTensor<ExpandXOutType> rowStageTensor_;
 
     GM_ADDR cancel_{nullptr};
+    GM_ADDR decision_{nullptr};
     bool isError_{false};
 
     __aicore__ inline LocalTensor<ExpandXOutType> RowStage(uint32_t rowIndex)
@@ -174,6 +176,7 @@ __aicore__ inline void AfdAsyncDispatchRecv<TemplateMC2TypeFunc>::Init(
     totalUbSize_ = tilingData->moeDistributeDispatchInfo.totalUbSize;
     totalWorkspaceSize_ = tilingData->moeDistributeDispatchInfo.totalWorkspaceSize;  // total shared mem
     tpSize_ = tilingData->moeDistributeDispatchInfo.tpSize;
+    emptyLayer_ = tilingData->moeDistributeDispatchInfo.magic;
     maxTokenNum_ = tilingData->moeDistributeDispatchInfo.maxTokenNum;
 
     uint32_t maxSeqLenPerRank = maxSeqLen_ / tpSize_;
@@ -197,6 +200,7 @@ __aicore__ inline void AfdAsyncDispatchRecv<TemplateMC2TypeFunc>::Init(
     epRecvCountRoutedGMTensor_.SetGlobalBuffer((__gm__ int64_t *)epRecvCountRoutedOut);
     batchInfoGMTensor_.SetGlobalBuffer((__gm__ int64_t *)batchInfoOut);
     cancel_ = tilingData->moeDistributeDispatchInfo.cancelEnabled ? commArgs : nullptr;
+    decision_ = cancel_ == nullptr ? nullptr : GetUserWorkspace(workspaceGM);
     epWinContext_ = (__gm__ HcclOpResParam *)AscendC::GetHcclContext<HCCL_GROUP_ID_0>();
 
     tpipe_ = pipe;
@@ -282,16 +286,75 @@ __aicore__ inline void AfdAsyncDispatchRecv<TemplateMC2TypeFunc>::Process()
         return;
     }
 
-    uint32_t tpAttnRankId = WaitFromAttn();
+    uint32_t tpAttnRankId = attnRankNum_;
+    if (cancel_ == nullptr) {
+        tpAttnRankId = WaitFromAttn();
+    } else {
+        // Only the selector polls. Race a complete TP header against Cancel
+        // once for the whole transaction, never independently on each AIV.
+        auto scratch = tpBatchInfoTensor_.template ReinterpretCast<uint32_t>();
+        if (aivId_ == 0 && !PushReceiveCancelled(cancel_, scratch)) {
+            tpAttnRankId = WaitFromAttn();
+        }
+        tpAttnRankId = BroadcastPushDecision(decision_, scratch, tpAttnRankId);
+        if (tpAttnRankId == attnRankNum_) {
+            EmptyTransaction();
+            return;
+        }
+    }
     uint32_t startExpert = expertNumPerMoe_;
     uint32_t endExpert = expertNumPerMoe_;
     bool ready = tpAttnRankId != attnRankNum_ && ReadChunk(tpAttnRankId, startExpert, endExpert);
 
-    // A late cancellation may skip just some AIVs' reads. All AIVs must
-    // arrive here before the leader can change a chunk flag or clear a slot.
+    // Once selected, finish the entire read. A later cancellation is
+    // handled by CS before it can publish any result to the old window.
     SyncAll<true>();
     if (ready && aivId_ == 0) {
         PublishChunk(tpAttnRankId, startExpert, endExpert);
+    }
+}
+
+// Replay reuses every output. Overwrite even the unused tail, including
+// scales and compact routing fields, without consuming an old peer slot.
+template <TemplateMC2TypeClass>
+__aicore__ inline void AfdAsyncDispatchRecv<TemplateMC2TypeFunc>::EmptyTransaction()
+{
+    constexpr uint32_t tileBytes = 16 * 1024;
+    constexpr uint32_t tileElements = tileBytes / sizeof(ExpandXOutType);
+    constexpr uint32_t words = tileBytes / sizeof(uint32_t);
+    auto tile = ubBuffer_.GetWithOffset<uint32_t>(words, 0);
+    Duplicate(tile, (uint32_t)0, words);
+    SyncFunc<HardEvent::V_MTE3>();
+    auto zeros = tile.template ReinterpretCast<ExpandXOutType>();
+    const uint64_t elements = maxTokenNum_ * hiddenSize_;
+    for (uint64_t i = aivId_ * tileElements; i < elements; i += aivNum_ * tileElements) {
+        uint32_t n = elements - i < tileElements ? elements - i : tileElements;
+        DataCopyPad(xOutGMTensor_[i], zeros, {1U, (uint32_t)(n * sizeof(ExpandXOutType)), 0U, 0U, 0U});
+    }
+    PipeBarrier<PIPE_ALL>();
+    auto ones = tile.template ReinterpretCast<float>();
+    Duplicate(ones, 1.0f, words);
+    SyncFunc<HardEvent::V_MTE3>();
+    const uint64_t scales = DynamicQuant ? maxTokenNum_ : 1;
+    for (uint64_t i = aivId_ * words; i < scales; i += aivNum_ * words) {
+        uint32_t n = scales - i < words ? scales - i : words;
+        DataCopyPad(quantScaleGMTensor_[i], ones, {1U, (uint32_t)(n * sizeof(float)), 0U, 0U, 0U});
+    }
+    PipeBarrier<PIPE_ALL>();
+    if (aivId_ == 0) {
+        uint32_t fields = INFO_NUM + tpSize_ + expertNumPerMoe_ * tpSize_;
+        for (uint32_t i = 0; i < fields; ++i) {
+            tpBatchInfoTensor_(i) = i == LAYER_INDEX_INDEX ? emptyLayer_ : 0;
+        }
+        for (uint32_t i = 0; i < expertNumPerMoe_; ++i) {
+            epRecvCountOutTensor_(i) = 0;
+        }
+        SyncFunc<HardEvent::S_MTE3>();
+        DataCopyPad(batchInfoGMTensor_, tpBatchInfoTensor_,
+            {1U, (uint32_t)(fields * sizeof(int64_t)), 0U, 0U, 0U});
+        DataCopyPad(epRecvCountRoutedGMTensor_, epRecvCountOutTensor_,
+            {1U, (uint32_t)(expertNumPerMoe_ * sizeof(int64_t)), 0U, 0U, 0U});
+        SyncFunc<HardEvent::MTE3_S>();
     }
 }
 
@@ -300,7 +363,9 @@ __aicore__ inline bool AfdAsyncDispatchRecv<TemplateMC2TypeFunc>::ReadChunk(
     uint32_t tpAttnRankId, uint32_t &startExpert, uint32_t &endExpert)
 {
     tpBatchInfoTensor_(ATTN_RANK_ID_INDEX) = tpAttnRankId;  // attnRankId
-    tpBatchInfoTensor_(LAYER_INDEX_INDEX) = batchInfoTensor_(LAYER_INDEX_INDEX);  // layerIndex
+    if (aivId_ == 0) {
+        tpBatchInfoTensor_(LAYER_INDEX_INDEX) = batchInfoTensor_(LAYER_INDEX_INDEX);
+    }
 
     // count tokens received by each expert within the tp group
     GM_ADDR dstGM = GetPeerAddrByRankId(moeRankId_);

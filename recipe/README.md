@@ -8,7 +8,7 @@ for A3 validation.
 
 For fixed-slot service recovery, use the [A3 validation procedure](../tests/npu/AFD_RECOVERY_A3.md)
 with matching recovery builds on all services. The DSpark graph recipes
-below do not exercise the TP1 eager recovery protocol.
+below do not exercise the synchronous AsyncPush graph recovery profile.
 
 ## Directory layout
 

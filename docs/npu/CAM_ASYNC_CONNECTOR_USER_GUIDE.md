@@ -322,7 +322,11 @@ actual vendor library path. Missing source operators fail startup.
 ## Current limitations
 
 - [Fixed-slot recovery](../configuration.md#fixed-slot-recovery) provides
-  experimental HTTP endpoints for eager AsyncPush and TP1 MegaPull.
+  experimental HTTP endpoints for AsyncPush and eager TP1 MegaPull.
+  For graph recovery use the DeepSeek-V4 decode profile above, explicit FULL
+  on F, and the narrower recovery restrictions in the linked configuration.
+  Replacements join paired warmup before verification. Surviving services
+  recapture their CAM-bound graphs; old requests are discarded.
   For multi-TP Attention, keep all TP ranks in one service, use the local
   mp executor and set the same Attention width on the TP1 FFN services.
   Rebuild both native components before following the

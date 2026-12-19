@@ -63,9 +63,10 @@ checks. DSpark, Attention TP2 and FULL are not covered.
 These results cover cold starts. The experimental
 [fixed-slot recovery path](configuration.md#fixed-slot-recovery) supports
 same-slot A or F replacement only. Healthy workers keep their weights and
-native groups. Multi-TP Attention admission is experimental and limited to
-eager AsyncPush with FFN TP1. Operator probes and CPU tests do not establish
-TP2 service recovery on A3. Resizing and expert redistribution are unsupported.
+native groups. AsyncPush graph recovery targets A3 DeepSeek-V4-Flash
+ModelSlim W4A8, Attention TP1/TP2 and FFN TP1 with EP. It remains experimental:
+the G1-G5 operator probes and Eager results do not qualify FULL service recovery.
+MegaPull recovery remains eager TP1 only. Resizing and expert redistribution are unsupported.
 The [unmatched receive test](../tests/npu/README.md#push-receive-cancellation)
 covers local polling only.
 

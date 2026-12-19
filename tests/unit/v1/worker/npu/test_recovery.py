@@ -5,6 +5,7 @@
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from threading import Event
 from types import SimpleNamespace
 
@@ -38,6 +39,9 @@ class Session:
         self.cancelled = Event()
         self.drained = True
 
+    def submission(self):
+        return nullcontext(True)
+
     def stop_submitting(self):
         self.events.append("fence")
 
@@ -63,6 +67,10 @@ class Connector:
     def __init__(self):
         self.events: list[str | tuple] = []
         self.session = Session(self.events)
+        self.world_rank = RANK
+        self.graph_startup = SimpleNamespace(
+            fail=lambda exc: self.events.append(str(exc))
+        )
         self.retired = True
         self.verified = True
 
@@ -75,7 +83,9 @@ class Connector:
         assert session.cancelled.wait(WAIT)
         raise CAMReceiverStoppedError(session)
 
-    def rebuild_session(self, change_id, host, port, deadline):
+    def rebuild_session(self, change_id, host, port, deadline, *, release_graph=None):
+        if release_graph:
+            release_graph()
         self.events.append(("rebuild", change_id, host, port, deadline))
         if self.retired:
             self.session = Session(self.events)
@@ -108,7 +118,7 @@ def workers(monkeypatch):
     acl = SimpleNamespace(stream_abort=lambda handle: 0)
     monkeypatch.setitem(sys.modules, "acl", SimpleNamespace(rt=acl))
 
-    def make(*, receiver=False, replacement=None, bind=True, tp_rank=None):
+    def make(*, receiver=False, replacement=None, bind=True, tp_rank=None, graph=False):
         connector = Connector()
         if receiver:
             worker = ffn.AFDNPUFFNWorker.__new__(ffn.AFDNPUFFNWorker)
@@ -123,6 +133,7 @@ def workers(monkeypatch):
                 effective_mode="eager",
                 _first_step=True,
                 _is_shutdown=False,
+                _failure=None,
                 _graph=None,
                 _mega_executor=None,
                 _layered_executor=object(),
@@ -147,9 +158,14 @@ def workers(monkeypatch):
                 execute_model=lambda step: None,
                 execute_model_state=None,
             )
+        if graph and not receiver:
+            model.release_afd_graph = lambda: connector.events.append("release")
+            model.recover_afd_graph = lambda: connector.events.append("capture")
+            model.verify_afd_graph = lambda: connector.events.append("replay")
         model.connector = connector
         model.afd_config = SimpleNamespace(change_id=replacement)
         worker.device = "npu:0"
+        worker.model_config = SimpleNamespace(enforce_eager=not graph)
         worker.model_runner = model
         worker.rank = tp_rank or 0
         worker.parallel_config = SimpleNamespace(
@@ -293,6 +309,61 @@ def test_attention_cancels_between_forward_and_sampling_and_rejects_late_output(
     assert runner.execute_model_state is None
     assert not runner.req_states.req_id_to_index
     assert worker.sample_tokens(None).result == "fresh"
+
+
+@pytest.mark.parametrize("tp_rank", [None, 0, 1])
+def test_graph_drain_precedes_retirement_and_replay_precedes_probe(
+    workers, command, tp_rank
+):
+    worker = workers.make(graph=True, tp_rank=tp_rank)
+    rank = RANK if tp_rank is None else tp_rank
+    workers.acl.stream_abort = lambda _: pytest.fail("graph streams must drain")
+    runner = worker.model_runner
+    events = runner.connector.events
+    runner.execute_model = lambda _: events.append("forward")
+    runner.sample_tokens = lambda _: SimpleNamespace(
+        kv_connector_output=None, sampled_token_ids=[[7]]
+    )
+    prepare(worker, command)
+    assert (
+        worker.execute_model(SimpleNamespace(num_scheduled_tokens={"old": 1})) is None
+    )
+    assert worker.sample_tokens(None).req_ids == ["old"]
+    with pytest.raises(RuntimeError, match="PREPARED"):
+        rebuild(worker, command)
+    assert worker.finish_afd_execution(command.change_id, 0, command.deadline) == rank
+    assert rebuild(worker, command) == rank
+    assert [e[0] if isinstance(e, tuple) else e for e in events] == [
+        "fence",
+        "accepted",
+        "copy",
+        "forward",
+        "idle",
+        "sync",
+        "release",
+        "rebuild",
+        "capture",
+        "replay",
+        "verify",
+    ]
+
+
+def test_failed_recapture_isolates_the_installed_session(workers, command):
+    worker = workers.make(graph=True)
+    runner = worker.model_runner
+
+    def fail():
+        raise RuntimeError("recapture failed")
+
+    runner.recover_afd_graph = fail
+    prepare(worker, command)
+    worker.finish_afd_execution(command.change_id, 0, command.deadline)
+    with pytest.raises(RuntimeError, match="recapture failed"):
+        rebuild(worker, command)
+    assert runner.connector.events[-1] == "recapture failed"
+    assert worker.afd_generation == 0
+    with pytest.raises(RuntimeError, match="PREPARED"):
+        rebuild(worker, command)
 
 
 @pytest.mark.parametrize("before_forward", [True, False])

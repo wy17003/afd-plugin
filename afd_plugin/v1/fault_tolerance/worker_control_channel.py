@@ -110,12 +110,14 @@ def _run_worker_control(
 
 
 def _start_worker_control(
-    worker: RecoveryWorker, rank: int, endpoints: tuple[bytes, ...] | Connection
+    worker: RecoveryWorker,
+    rank: int,
+    endpoints: tuple[bytes, ...] | Connection,
+    cooperative: bool,
 ) -> int:
     # The MP broadcast must not unpickle another rank's one-use descriptor.
-    cooperative = isinstance(endpoints, tuple) and len(endpoints) > 1
     if isinstance(endpoints, tuple):
-        index = worker.rank if cooperative else 0
+        index = worker.rank if len(endpoints) > 1 else 0
         if not 0 <= index < len(endpoints):
             raise ValueError("invalid executor rank for AFD control")
         channel = ForkingPickler.loads(endpoints[index])
@@ -140,12 +142,19 @@ def _start_worker_control(
 class AFDWorkerControlChannel:
     """Keep cancellation and acknowledgements off both ordinary RPC queues."""
 
-    def __init__(self, channels: dict[Connection, int]) -> None:
+    def __init__(
+        self, channels: dict[Connection, int], ordered_finish: bool = False
+    ) -> None:
+        self._ordered_finish = ordered_finish or len(channels) > 1
         self._channels = channels
 
     @classmethod
     def bind(
-        cls, executor: Executor, rank: int, worker_pids: tuple[int, ...]
+        cls,
+        executor: Executor,
+        rank: int,
+        worker_pids: tuple[int, ...],
+        ordered_finish: bool = False,
     ) -> AFDWorkerControlChannel:
         """Transfer one pipe per executor rank with one broadcast setup RPC."""
         if not worker_pids or len(set(worker_pids)) != len(worker_pids):
@@ -164,11 +173,12 @@ class AFDWorkerControlChannel:
                 else tuple(bytes(ForkingPickler.dumps(child)) for child in children)
             )
             pids = executor.collective_rpc(
-                _start_worker_control, args=(rank, endpoints)
+                _start_worker_control,
+                args=(rank, endpoints, ordered_finish or len(worker_pids) > 1),
             )
             if pids != list(worker_pids):
                 raise RuntimeError("unexpected AFD worker identity")
-            return cls(channels)
+            return cls(channels, ordered_finish)
         except BaseException:
             for parent in channels:
                 parent.close()
@@ -198,7 +208,7 @@ class AFDWorkerControlChannel:
                     raise failure
                 remaining = set(self._channels)
                 fenced: set[Connection] = set()
-                terminal = "CANCEL_ISSUED" if len(remaining) > 1 else "PREPARED"
+                terminal = "CANCEL_ISSUED" if self._ordered_finish else "PREPARED"
                 # wait returns a subset of its inputs. Typeshed also permits
                 # sockets and handles, and omits Windows PipeConnection.
                 wait_pipes = cast(

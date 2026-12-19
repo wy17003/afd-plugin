@@ -520,7 +520,7 @@ def test_ffn_announces_service_only_on_receiver_execution(modules):
     assert calls == []
     assert runner.execute_connector_driven_step()
     assert runner.execute_connector_driven_step()
-    assert calls == ["ready", ("submit", 2), ("submit", 2)]
+    assert calls == [("submit", 2), "ready", ("submit", 2)]
 
 
 @pytest.mark.parametrize("session_serves", [False, True])

@@ -166,6 +166,30 @@ def test_executor_error_reaches_all_attention_and_ffn_ranks(mode):
     ), errors
 
 
+@pytest.mark.parametrize(
+    ("attention_graph", "ffn_graph", "mode"),
+    [
+        (True, True, "full"),
+        (False, True, "full"),
+        (True, True, "eager"),
+        (False, False, "full"),
+    ],
+)
+def test_recovery_negotiates_graph_capability_and_ffn_plan(
+    attention_graph, ffn_graph, mode
+):
+    owners = startup_world(1, 1)
+    for owner, graph in zip(owners, [attention_graph, ffn_graph], strict=True):
+        owner.recovery = True
+        owner.graph_recovery = graph
+    errors = negotiate(owners, [None, full_plan(requested=mode)], ["wire"] * 2)
+    if attention_graph and ffn_graph and mode == "full":
+        assert errors == [None, None]
+        assert all(owner.mode == "full" for owner in owners)
+    else:
+        assert all("graph modes differ" in str(exc) for exc in errors)
+
+
 def test_whole_world_agrees_before_service_readiness():
     owners = startup_world()
     assert (

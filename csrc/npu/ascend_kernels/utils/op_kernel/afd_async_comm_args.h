@@ -66,6 +66,39 @@ __aicore__ inline bool PushReceiveCancelled(GM_ADDR cancel, AscendC::LocalTensor
     return cancelled;
 }
 
+// A per-launch, local workspace word. Only AIV0 samples cancellation; no
+// core may leave a transaction while another is still headed for SyncAll.
+// Each subsequent use follows a full-core rendezvous in the caller.
+__aicore__ inline uint32_t BroadcastPushDecision(
+    GM_ADDR workspace, AscendC::LocalTensor<uint32_t> scratch, uint32_t leaderValue)
+{
+    using namespace AscendC;
+    GlobalTensor<uint32_t> slot;
+    slot.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(workspace));
+    if (GetBlockIdx() == 0) {
+        scratch.SetValue(0, leaderValue);
+        auto store = GetTPipePtr()->FetchEventID(HardEvent::S_MTE3);
+        SetFlag<HardEvent::S_MTE3>(store);
+        WaitFlag<HardEvent::S_MTE3>(store);
+        DataCopyPad(slot, scratch, {1U, sizeof(uint32_t), 0U, 0U, 0U});
+        PipeBarrier<PIPE_ALL>();
+    }
+    SyncAll<true>();
+    DataCopyPad(scratch, slot, {1U, sizeof(uint32_t), 0U, 0U, 0U}, {false, 0U, 0U, 0U});
+    PipeBarrier<PIPE_ALL>();
+    return scratch.GetValue(0);
+}
+
+__aicore__ inline bool PushSendCancelled(
+    GM_ADDR cancel, GM_ADDR workspace, AscendC::LocalTensor<uint32_t> scratch)
+{
+    if (cancel == nullptr) {
+        return false;
+    }
+    const bool stop = AscendC::GetBlockIdx() == 0 && PushReceiveCancelled(cancel, scratch);
+    return BroadcastPushDecision(workspace, scratch, stop) != 0;
+}
+
 enum Op : int {
     COPYONLY = -1,
     ADD = 0,

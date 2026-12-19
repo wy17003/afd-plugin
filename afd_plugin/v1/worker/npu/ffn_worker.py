@@ -290,7 +290,8 @@ class AFDNPUFFNWorker(NPUWorker):
                             ):
                                 break
                             state.check_running()
-                            torch.npu.synchronize()
+                            if not state.graph:
+                                torch.npu.synchronize()
                 except recovery.StepCancelledError:
                     # Recovery keeps the old group alive. Shutdown owns close.
                     return

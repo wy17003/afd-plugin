@@ -74,7 +74,7 @@ Keep `change_id` unset for normal cold starts. Do not configure the retired
 vLLM loads the endpoints only when its plugin allowlist explicitly includes
 `afd_recovery` (for example, `VLLM_PLUGINS=ascend,afd,afd_recovery`). They use the
 existing service HTTP port. The intended deployment uses `--api-server-count 1`,
-two Attention and two FFN services, eager execution, native vLLM fault
+two Attention and two FFN services, native vLLM fault
 tolerance disabled, and no DBO or ubatching. TP1 supports local `uni` or
 `mp` executors. FFN remains TP1 with EP.
 
@@ -87,6 +87,15 @@ both roles. The Attention offset counts DP replicas, not devices:
 Keep offsets, widths and global role totals fixed on restart.
 The launcher owns membership, validates full rank coverage and serializes rounds.
 
+For experimental A3 DeepSeek-V4-Flash ModelSlim W4A8 graph recovery,
+use AsyncPush with `dynamicQuant=1`, A TP1 or TP2 and F TP1 with EP.
+Set compilation mode 0 and graph mode FULL on both roles. Attention also
+accepts FULL_DECODE_ONLY (the native DSV4 resolution of FULL). Use the same
+synchronous scheduling and parallelism restrictions as multi-TP, including
+on TP1. Disable prefix caching, LoRA, EPLB and FlashComm/SP. Reserve time
+for replacement startup and all graph buckets within the control timeout.
+Use identical rebuilt extension and vendor packages on all participants.
+
 Restrict access to `/afd/topology` and `/afd/changes/` to Motor at the
 network or proxy boundary. The plugin does not authenticate these routes
 and vLLM's inference API key does not protect them.
@@ -94,8 +103,8 @@ and vLLM's inference API key does not protect them.
 On independently numbered Async CAM services, opting in also selects the
 [connector recovery protocol](design/module/connector_contracts.md#cam-session-recovery).
 Set `ffn_mega_moe=false` for AsyncPush or `true` for MegaPull in
-`connector_extra_config` on all four services. Push synchronizes receives
-before consuming metadata. Pull uses the STOP field in the session state. Use direct NPU launch (`TASK_QUEUE_ENABLE=0`) for recovery.
+`connector_extra_config` on all four services. Eager Push synchronizes receives
+before consuming metadata. Graph Push uses a device-side empty transaction. Pull uses the STOP field in the session state. Use direct NPU launch (`TASK_QUEUE_ENABLE=0`) for recovery.
 Each survivor needs memory for two independent HCCL windows. Use the same
 recovery protocol revision on all services: every rank, including replacements,
 must validate its new window before any survivor retires the old group. Before resuming

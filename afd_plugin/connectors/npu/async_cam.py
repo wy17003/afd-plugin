@@ -17,12 +17,12 @@ from __future__ import annotations
 import os
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import timedelta
 from functools import partial
-from threading import Lock
+from threading import Event, Lock, Thread
 from typing import TYPE_CHECKING, Any, Final, cast
 from uuid import UUID
 
@@ -250,6 +250,10 @@ class _CAMRecovery:
     """Retain both domains across partial failures. Only serving groups may close."""
 
     change_id: str | None
+    graph: bool = False
+    watch_stop: Event = field(default_factory=Event)
+    watcher: Thread | None = None
+    watch_error: Exception | None = None
     stage: str = "starting"
     candidate_pg: ProcessGroup | None = None
     candidate_session: PushCAMSession | PullCAMSession | None = None
@@ -265,7 +269,14 @@ def _cam_recovery(config: AFDConfig, vllm_config: VllmConfig) -> _CAMRecovery | 
         return None
     validate_recovery_config(config)
     validate_recovery_runtime(vllm_config, config)
-    return _CAMRecovery(str(UUID(config.change_id)) if config.change_id else None)
+    graph = not vllm_config.model_config.enforce_eager
+    if graph:
+        from afd_plugin.compat.npu.ops import ensure_push_graph_recovery_available
+
+        ensure_push_graph_recovery_available()
+    return _CAMRecovery(
+        str(UUID(config.change_id)) if config.change_id else None, graph
+    )
 
 
 class CAMAsyncAFDConnector(AFDConnectorBase):
@@ -336,6 +347,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             self.attn_size,
             self.topology.world_size,
             recovery=self._recovery is not None,
+            graph_recovery=bool(self._recovery and self._recovery.graph),
         )
         self._session = self._new_session(self.graph_startup)
 
@@ -413,15 +425,20 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         except Exception as exc:
             self.graph_startup.fail(exc)
             raise
+        if change_id is not None and self.graph_startup.graph_recovery:
+            self._watch_graph_startup()
         if (
-            change_id is None
+            (change_id is None or self.graph_startup.graph_recovery)
             and self.world_rank < self.attn_size
             and (
                 self.graph_startup.mode == "full"
                 or self.afd_config.dp_rank_offset is not None
             )
         ):
-            self._run_attention_startup()
+            if change_id is None:
+                self._run_attention_startup()
+            else:
+                self._run_attention_startup(self.graph_startup.deadline)
         if recovery and change_id is None:
             recovery.stage = "serving"
 
@@ -475,6 +492,8 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             )
         )
         signature = self._session.signature_prefix + signature
+        if startup.graph_recovery:
+            signature += ":push_graph_v1"
         if startup.deadline is not None:
             # A peer without the candidate barrier could retire its old group
             # while another rank is still validating its window.
@@ -490,6 +509,16 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             )
             startup.confirm_retirement(previous, startup.deadline)
         if startup.mode == "full":
+            if startup.graph_recovery:
+                # Stripe the same warmup routes on every TP rank. One chunk
+                # per domain must hold the busiest destination's entire share.
+                routes = ((self.ffn_size + self.topk - 1) // self.topk) * self.topk
+                if (
+                    (routes + self.ffn_size - 1) // self.ffn_size
+                ) * self.tp_size > cam_receive_capacity():
+                    raise ValueError(
+                        "AsyncPush recovery warmup exceeds one receive chunk"
+                    )
             if self.max_num_batched_tokens // self.tp_size > CAM_MAX_SOURCE_ROWS:
                 raise ValueError(
                     "Async CAM graph source rows exceed the uint16 protocol bound"
@@ -515,7 +544,9 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             time.sleep(min(POLL_SECONDS, remaining_seconds(deadline)))
 
     def graph_startup_chunks(self) -> int:
-        """Every A TP rank sends one row to experts [0, topk)."""
+        """One striped recovery chunk or the normal [0, topk) warmup."""
+        if self._recovery is not None and self._recovery.graph:
+            return 1
         if isinstance(self._session, PullCAMSession):
             # A fused launch drains every receive round of the selected source.
             return 1
@@ -529,7 +560,9 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         experts_per_chunk = cam_receive_capacity() // self.tp_size
         return max(1, (local_experts + experts_per_chunk - 1) // experts_per_chunk)
 
-    def _run_attention_startup(self, deadline: float | None = None) -> None:
+    def _run_attention_startup(
+        self, deadline: float | None = None, *, probe: bool = False
+    ) -> None:
         layer = self.graph_startup.warmup_layer_id
         assert layer is not None
         device = torch.device(f"npu:{self.local_rank}")
@@ -567,13 +600,12 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             if self._recovery is not None and not torch.isfinite(output).all().item():
                 raise RuntimeError("CAM probe returned non-finite values")
             del output
-            if self.graph_startup.mode == "full":
+            if not probe and self.graph_startup.mode == "full":
                 self.graph_startup.phase("warmup")
                 self.graph_startup.phase("captured")
                 self.graph_startup.wait_service_ready()
         except Exception as exc:
-            if deadline is None:
-                self.graph_startup.fail(exc)
+            self.graph_startup.fail(exc)
             raise
 
     def ffn_session(self) -> FFNExecutionSession:
@@ -604,7 +636,13 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             recovery.stage = "closed"
 
     def rebuild_session(
-        self, change_id: str, host: str, port: int, deadline: float
+        self,
+        change_id: str,
+        host: str,
+        port: int,
+        deadline: float,
+        *,
+        release_graph: Callable[[], None] | None = None,
     ) -> bool:
         """Swap a quiescent CAM session after proving local window isolation."""
         self._require_initialized()
@@ -626,6 +664,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             self.attn_size,
             self.topology.world_size,
             recovery=True,
+            graph_recovery=recovery.graph,
             deadline=deadline,
         )
         startup.plan = self.graph_startup.plan
@@ -649,6 +688,19 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             ensure_independent_windows(old_window, window)
             remaining_seconds(deadline)
             session.initialize(f"npu:{self.local_rank}", name)
+            if recovery.graph:
+                if release_graph is None:
+                    raise RuntimeError(
+                        "Graph retirement required before CAM retirement"
+                    )
+                remaining_seconds(deadline)
+                release_graph()
+                sys.audit(
+                    "afd.graph.released",
+                    change_id,
+                    self.world_rank,
+                    self.graph_startup.session_epoch,
+                )
             self._confirm_candidate(startup, change_id)
             # No further queries or submissions to the old communicator.
             # Never retry an ambiguous HCCL shutdown, including from close().
@@ -680,6 +732,10 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             remaining_seconds(deadline)
             self._initialized = True
             recovery.stage = "awaiting probe"
+            if recovery.graph:
+                self._watch_graph_startup()
+                if self.world_rank < self.attn_size:
+                    self._run_attention_startup(deadline)
             return True
         except Exception as exc:
             if self.cam_pg is not None and recovery.stage == "joining":
@@ -691,6 +747,36 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 )
             startup.fail(exc)
             raise
+
+    def _watch_graph_startup(self) -> None:
+        """Interrupt blocked new-session CAM waits, including replacement startup.
+
+        Never abort a native stream or release resources from this thread.
+        The watcher is joined before admission and never follows a session swap.
+        """
+        recovery = self._recovery
+        startup, session = self.graph_startup, self._require_push_session()
+        assert recovery is not None and startup.deadline is not None
+        deadline = startup.deadline
+        recovery.watch_stop.clear()
+
+        def watch() -> None:
+            try:
+                while not recovery.watch_stop.wait(
+                    min(POLL_SECONDS, remaining_seconds(deadline))
+                ):
+                    startup.check_failure()
+            except Exception as exc:
+                recovery.watch_error = exc
+                try:
+                    torch.npu.set_device(self.local_rank)
+                    session.stop_submitting()
+                    session.issue_cancel_copy()
+                finally:
+                    startup.fail(exc)
+
+        recovery.watcher = Thread(target=watch, name="AFDGraphStartup", daemon=True)
+        recovery.watcher.start()
 
     def verify_session(self, change_id: str, deadline: float) -> bool:
         """Wait for every Attention rank to complete a CAM round trip."""
@@ -708,12 +794,23 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             if self.world_rank < self.attn_size:
                 self.graph_startup.wait_service_ready(deadline)
                 remaining_seconds(deadline)
-                self._run_attention_startup(deadline)
+                self._run_attention_startup(deadline, probe=True)
                 sys.audit("afd.cam.warmup", change_id, self.world_rank, deadline)
+            elif recovery.graph:
+                # Only the live receiver may publish service, after enqueue.
+                self.graph_startup.wait_service_ready(deadline)
             else:
-                # Worker enters verification only after starting the receiver.
                 self.graph_startup.service_ready()
             self.graph_startup.phase("probe", deadline)
+            if recovery.graph:
+                recovery.watch_stop.set()
+                assert recovery.watcher is not None
+                recovery.watcher.join(timeout=remaining_seconds(deadline))
+                if recovery.watcher.is_alive() or recovery.watch_error is not None:
+                    raise RuntimeError(
+                        "Graph startup failed or expired"
+                    ) from recovery.watch_error
+                remaining_seconds(deadline)
             recovery.stage = "serving"
             return True
         except Exception as exc:
@@ -852,11 +949,14 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             dynamic_quant=self.dynamic_quant,
         )
         _log_cam_op_values("async_dispatch_recv", "inputs", **args)
+        if self._recovery is not None and self._recovery.graph:
+            args["empty_layer_id"] = self.graph_startup.warmup_layer_id
         with session.submission() as admitted:
             if not admitted:
                 raise CAMReceiverStoppedError(session)
             outputs = torch.ops.afd_ascend.afd_async_dispatch_recv(**args)
-            session.check_receiver()
+            if not kwargs.get("capturing", False):
+                session.check_receiver()
             hidden_states, dynamic_scales, batch_info, expert_token_nums = outputs
         _log_cam_op_values(
             "async_dispatch_recv",

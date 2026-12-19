@@ -423,20 +423,46 @@ def validate_recovery_runtime(config: VllmConfig, afd: AFDConfig) -> None:
         or parallel.data_parallel_size_local != parallel.data_parallel_size
         or parallel.enable_dbo
         or parallel.use_ubatching
-        or not config.model_config.enforce_eager
     ):
         raise ValueError(
-            "AFD recovery requires a single frontend, local eager execution "
+            "AFD recovery requires a single frontend, local execution "
             "without DBO or ubatching, matching Attention TP and FFN TP1"
         )
-    if width == 1:
+    graph = not config.model_config.enforce_eager
+    if graph:
+        compilation = config.compilation_config
+        modes = {"FULL", "FULL_DECODE_ONLY"} if afd.is_attention_server else {"FULL"}
+        if (
+            width not in (1, 2)
+            or compilation.cudagraph_mode.name not in modes
+            or compilation.mode != 0
+            or config.model_config.hf_text_config.model_type != "deepseek_v4"
+            or config.lora_config is not None
+            or config.speculative_config is not None
+            or config.kv_transfer_config is not None
+            or config.scheduler_config.async_scheduling
+            or parallel.enable_eplb
+            or (afd.is_attention_server and config.cache_config.enable_prefix_caching)
+            or _coerce_positive_int(
+                extra.get("dynamicQuant", 0), field_name="dynamicQuant"
+            )
+            != 1
+        ):
+            raise ValueError(
+                "AFD graph recovery requires synchronous DeepSeek-V4 AsyncPush "
+                "TP1/TP2, dynamicQuant=1, mode 0 FULL (A also FULL_DECODE_ONLY), "
+                "no prefix caching, LoRA, speculation, EPLB or KV transfer"
+            )
+    if width == 1 and not graph:
         return
     if afd.num_attention_ranks % width or _coerce_bool(
         extra.get("ffn_mega_moe", False), field_name="ffn_mega_moe"
     ):
-        raise ValueError("multi-TP recovery requires complete AsyncPush TP domains")
+        raise ValueError(
+            "graph or multi-TP recovery requires complete AsyncPush TP domains"
+        )
     if afd.is_attention_server and (
-        parallel.distributed_executor_backend != "mp"
+        (width > 1 and parallel.distributed_executor_backend != "mp")
         or parallel.nnodes_within_dp != 1
         or parallel.pipeline_parallel_size != 1
         or parallel.prefill_context_parallel_size != 1

@@ -336,7 +336,7 @@ With [NPU worker recovery](execution_platforms.md#npu-worker-recovery)
 bound, the Attention worker records the model and output-copy streams on
 the submitting thread, including dependent token-count and draft streams
 when used. It guards both execution and sampling because the executor
-may submit them separately. On multi-TP AsyncPush, a forward returning
+may submit them separately. On graph or multi-TP AsyncPush, a forward returning
 `None` still triggers native sampling. Refused CAM combines supply zeros
 while the normal model path submits the remaining matching TP collectives.
 An old sample is discarded and asynchronous storage stays alive through
@@ -346,6 +346,14 @@ scheduler and any available KV completion data. A stale output cannot
 wait on a retired copy event. Recovery clears pending forward state and releases all
 remaining MRV2 request slots before the next session starts. A cleanup-only
 batch may have been fenced before reaching the model runner.
+
+After device synchronization, the executor resets each old FULL graph and
+releases the graph table and captured outputs. It retains the MRV2 manager,
+capture plan, static input and KV storage. With the new FFN receivers live it
+runs native capture again without repeating model loading or memory profiling.
+A survivor or replacement verifies the complete descriptor set and dispatches
+a uniform dummy decode through the normal metadata and replay hooks. Eager
+fallback or non-finite hidden states fail verification.
 
 Initialization fails early for a missing or role-mismatched AFD config, an
 unsupported connector/feature combination, an implicit or incorrect worker

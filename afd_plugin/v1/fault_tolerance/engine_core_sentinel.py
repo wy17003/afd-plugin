@@ -63,8 +63,15 @@ class AFDEngineCoreSentinel:
         replacement_id: str | None,
     ) -> None:
         self.engine = engine
+        self._ordered_finish = len(worker_pids) > 1 or (
+            attention_output_queue is not None
+            and not engine.vllm_config.model_config.enforce_eager
+        )
         self.control = AFDWorkerControlChannel.bind(
-            engine.model_executor, engine.engine_index, worker_pids
+            engine.model_executor,
+            engine.engine_index,
+            worker_pids,
+            self._ordered_finish,
         )
         self._worker_count = len(worker_pids)
         self.attention_output_queue = attention_output_queue
@@ -75,7 +82,7 @@ class AFDEngineCoreSentinel:
         self._paused = False
         self._rebuilt = False
         self._finished = False
-        if self._worker_count > 1:
+        if self._ordered_finish:
             # Linearize admission at entry to the complete native step, never
             # between execute_model and sample_tokens. PAUSED_ALL still permits
             # native cleanup-only batches once the main loop has paused.
@@ -198,7 +205,7 @@ class AFDEngineCoreSentinel:
         # This utility runs on the engine loop after the last complete step.
         # The FIFO broadcast follows all its execute and sample RPCs, even on
         # ranks that did not return inference output.
-        if self._worker_count > 1:
+        if self._ordered_finish:
             self._worker_rpc("finish_afd_execution", command)
         self._finished = True
         return command.rank

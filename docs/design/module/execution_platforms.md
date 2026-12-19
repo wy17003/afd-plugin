@@ -100,14 +100,22 @@ cannot issue a late copy or report preparation after expiry.
 The session's `issue_cancel_copy()` starts an
 asynchronous write and returns its dedicated stream.
 
-On TP1, Prepare also fences model execution, aborts each distinct busy or
+On eager TP1, Prepare also fences model execution, aborts each distinct busy or
 unconfirmed execution stream except the cancellation stream and finishes
-inline. With multiple Attention ranks, Prepare leaves already broadcast
+inline. With graph Attention or multiple Attention ranks, Prepare leaves already broadcast
 model work runnable, even when cancellation fails locally. It never aborts
 execution or HCCL streams. Only the ordered `finish_afd_execution` RPC
 fences the Worker. No control thread issues a compensating collective.
 The `afd.worker.tp` audit event exposes the phase, change ID and Worker at
 binding, successful device sync and session verification for A3 diagnostics.
+
+Graph workers never abort streams. FFN fences each replay, drains the admitted
+prefix of its batch and joins the receiver before reporting preparation.
+A graph-capable Attention step follows the ordered path even on native eager
+fallback. The worker supplies a local graph release callback inside rebuild;
+the connector invokes it after window validation and before candidate publication.
+A new-session watcher can cancel blocked CAM waits on shared failure or timeout;
+it never releases resources. It exits before successful admission.
 
 Both paths wait for producers to leave, require
 `session.wait_submissions_stopped(deadline)` to return true and recheck

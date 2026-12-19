@@ -245,6 +245,21 @@ def ensure_afd_async_ops_available() -> None:
         )
 
 
+def ensure_push_graph_recovery_available() -> None:
+    """Fail closed on a partial Python, binding or A3 vendor upgrade."""
+    import torch
+
+    schema = torch.ops.afd_ascend.afd_async_dispatch_recv.default._schema
+    if not any(arg.name == "empty_layer_id" for arg in schema.arguments):
+        raise RuntimeError("Rebuild the AFD AsyncPush extension for graph recovery")
+    path = os.environ.get(AFD_CUST_OPAPI_ENV) or "libopapi.so"
+    vendor = ctypes.CDLL(path)
+    for op in ("DispatchSend", "DispatchRecv", "CombineSend"):
+        symbol = f"aclnnAfdAsync{op}GraphRecoveryV1"
+        if not hasattr(vendor, symbol) or getattr(vendor, symbol)() != 1:
+            raise RuntimeError(f"Rebuild AFD vendor package: {path} lacks {symbol}")
+
+
 # Public spellings used by older connector integrations.
 ensure_cam_async_ops_available = ensure_afd_async_ops_available
 CAM_COMBINE_RECV = AFD_ASYNC_COMBINE_RECV

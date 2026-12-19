@@ -394,7 +394,7 @@ for capture-address reuse and eager-cache regression coverage.
 ## CAM session recovery
 
 An explicit [recovery configuration](../../configuration.md#fixed-slot-recovery)
-selects eager AsyncPush or TP1 eager MegaPull. Multi-TP Attention requires
+selects eager or graph AsyncPush, or TP1 eager MegaPull. Multi-TP Attention requires
 AsyncPush on both roles; Pull's local cancellation exception could skip
 a peer's pending collective. The opt-in applies to
 all ranks in the same world. Independently numbered Attention services also
@@ -412,10 +412,21 @@ issuing a pinned host-to-device copy of one into the first 32-bit word of
 `comm_args` on a dedicated stream. The session retains the source, stream
 and destination through device synchronization. Every admitted native call
 leaves its submission scope before the worker can complete preparation.
-FFN waits for receive completion in that scope and rejects cancelled results
+Eager FFN waits for receive completion in that scope and rejects cancelled results
 before reading any metadata. Attention still records a refused dispatch in
 its stage FIFO and consumes the matching combine with a zero result of the
 expected shape. The worker discards this output.
+
+Graph Push reuses the same Store phases. Negotiation checks the recovery
+mode and vendor capability before any warmup. A survivor releases its old
+graphs while the old communicator and cancellation tensor are live, before
+publishing the existing candidate acknowledgement. A replacement has no old
+graph. After installing the new group, both paths perform the same striped
+warmup; its busiest destination has to fit in one receive chunk per TP domain.
+The existing captured barrier covers F capture only. F enqueues its receiver,
+then publishes service. A performs native capture and verifies real graph
+dispatch before the final all-FFN probe. The probe never repeats startup
+barriers. No graph-specific Store barrier or controller RPC is required.
 
 ### MegaPull cancellation
 

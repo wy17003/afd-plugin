@@ -164,21 +164,21 @@ descriptors for mp. Each Worker opens only its executor rank's descriptor.
 The sentinel checks the ordered PID list against the executor at startup
 and closes all pipes before executor shutdown.
 
-For Attention TP > 1 the sentinel stops new steps at the native step entry,
+For multi-TP or graph Attention the sentinel stops new steps at the native step entry,
 never between forward and sampling. The channel sends the same command to
 all Workers before waiting on any of them. It matches the entire command
 and PID on each pipe, reports ACCEPTED after all old CAM submissions are
 fenced, and completes the utility after every Worker reports CANCEL_ISSUED.
-TP1 instead completes preparation on its control thread and reports PREPARED.
+Eager TP1 and FFN instead complete preparation on its control thread and reports PREPARED.
 Neither path waits on the blocked inference RPC to deliver cancellation.
 
 The ordinary `afd_pause` utility runs after the admitted step and pauses
 the scheduler. The existing manager barrier then runs the first of two
-multi-TP executor broadcasts, `finish_afd_execution`. FIFO ordering places
+ordered executor broadcasts, `finish_afd_execution`. FIFO ordering places
 it after all admitted execute/sample RPCs, even on non-output ranks.
 All ranks must finish device synchronization before the barrier succeeds.
 Only then may `rebuild_afd_group` consume preparation. Each broadcast
-requires exactly the ordered TP ranks and returns one EngineCore rank to
+requires the local DP rank for TP1 or the ordered TP ranks and returns one EngineCore rank to
 the manager. Replacements only verify their new session. A failed or
 expired round leaves admission closed and cannot retry partial retirement.
 

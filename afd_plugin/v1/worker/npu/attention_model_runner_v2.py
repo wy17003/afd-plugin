@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import replace
@@ -121,6 +122,8 @@ def _use_afd_fullgraph_replay_hook(
                     None,
                 )
             result = original_run_fullgraph(desc)
+            runner._afd_last_replay = desc
+            sys.audit("afd.graph.replay", runner, desc)
         finally:
             runner._afd_is_graph_replaying = previous_is_graph_replaying
         # ### PATCH END: publish one AFD pre-replay payload.
@@ -216,6 +219,7 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
 
     afd_expected_role = "attention"
     ubatch_runner: NPUUBatchRunner | None
+    _afd_last_replay: v2_cudagraph_utils.BatchExecutionDescriptor | None = None
 
     def __init__(
         self,
@@ -430,6 +434,8 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
             ):
                 result = super().capture_model(profile_only=profile_only)
                 event_tracker.assert_complete()
+            if not profile_only:
+                sys.audit("afd.graph.captured", self)
             return result
         finally:
             self._afd_pending_metadata = previous_metadata
@@ -531,6 +537,61 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
             self._afd_is_graph_replaying = previous_is_graph_replaying
             self._afd_is_profile = previous_is_profile
         # ### PATCH END: scope AFD metadata provider/replay and profiler step.
+
+    def release_afd_graph(self) -> None:
+        """Called on the executor after the device fence, before candidate ACK."""
+        manager = self.cudagraph_manager
+        if (
+            manager is None
+            or not manager.graphs
+            or manager.breakable_cg_runner is not None
+        ):
+            raise RuntimeError("Expected live, native FULL Attention graphs")
+        self.execute_model_state = None
+        self._afd_last_replay = None
+        self._afd_pending_metadata = None
+        for graph in manager.graphs.values():
+            graph.reset()
+        # Keep the descriptor plan, global pool, KV/input storage and the
+        # once-initialized Ascend manager. Drop only capture-owned outputs.
+        manager.release_graphs()
+        manager.hidden_states = None
+        manager.aux_hidden_states.clear()
+        manager.intermediate_tensors = None
+
+    def recover_afd_graph(self) -> None:
+        # Recovery runs as an executor utility, outside model initialization.
+        from vllm.config import set_current_vllm_config
+
+        if self.cudagraph_manager.graphs:
+            raise RuntimeError("Old Attention graph still installed")
+        with (
+            set_current_vllm_config(self.vllm_config),
+            torch.npu.stream(self.main_stream),
+        ):
+            self.capture_model(profile_only=False)
+
+    def verify_afd_graph(self) -> None:
+        """A real native decode dispatch, never a bare replay or eager probe."""
+        from vllm.config import set_current_vllm_config
+
+        manager = self.cudagraph_manager
+        expected = set(manager._capture_descs[CUDAGraphMode.FULL])
+        if not expected or manager.graphs.keys() != expected:
+            raise RuntimeError("Incomplete AFD Attention graph capture")
+        tokens = min(desc.num_tokens for desc in expected)
+        self._afd_last_replay = None
+        with (
+            torch.inference_mode(),
+            set_current_vllm_config(self.vllm_config),
+            torch.npu.stream(self.main_stream),
+        ):
+            hidden, _ = self._dummy_run(tokens, uniform_decode=True)
+            if self._afd_last_replay not in expected:
+                raise RuntimeError("AFD recovery decode did not replay a FULL graph")
+            if hidden is None or not torch.isfinite(hidden[:tokens]).all().item():
+                raise RuntimeError("Non-finite AFD recovery decode")
+            torch.npu.synchronize()
 
     # Patch reason: native V2 shutdown does not know about AFD's profiler,
     # connector, pending metadata sidecar, or stage-local graph inputs.

@@ -16,7 +16,9 @@ from afd_plugin.config import (
     is_afd_async_dp,
     parse_afd_config,
     parse_optional_afd_config,
+    validate_recovery_runtime,
 )
+from tests.unit.fakes.vllm_config import npu_async_cam_target_graph_config
 
 
 def test_parse_empty_additional_config_is_inactive():
@@ -306,3 +308,34 @@ def test_async_connectors_enable_independent_dp(connector):
     assert is_afd_async_dp(source)
     source["afd"]["async"] = False
     assert not is_afd_async_dp(source)
+
+
+@pytest.mark.parametrize(
+    ("width", "mode", "pull", "allowed"),
+    [
+        (1, "FULL", False, True),
+        (2, "FULL_DECODE_ONLY", False, True),
+        (1, "FULL", True, False),
+        (4, "FULL", False, False),
+        (1, "PIECEWISE", False, False),
+    ],
+)
+def test_fixed_slot_graph_recovery_admission(width, mode, pull, allowed):
+    config = npu_async_cam_target_graph_config(
+        tensor_parallel_size=width,
+        _api_process_count=1,
+        nnodes_within_dp=1,
+        distributed_executor_backend="mp" if width > 1 else "uni",
+    )
+    config.lora_config = None
+    config.cache_config = SimpleNamespace(enable_prefix_caching=False)
+    config.scheduler_config.async_scheduling = False
+    config.compilation_config.cudagraph_mode.name = mode
+    fields = config.additional_config["afd"]
+    fields["connector_extra_config"]["ffn_mega_moe"] = pull
+    afd = afd_config_from_mapping(fields)
+    if allowed:
+        validate_recovery_runtime(config, afd)
+    else:
+        with pytest.raises(ValueError, match="recovery"):
+            validate_recovery_runtime(config, afd)

@@ -203,6 +203,9 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context)
     ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
     blockDim = ascendcPlatform.CalcTschBlockDim(aivNum, 0, aivNum);
     context->SetBlockDim(blockDim);
+    if (tilingData->moeDistributeDispatchInfo.cancelEnabled) {
+        context->GetWorkspaceSizes(1)[0] = ascendcPlatform.GetLibApiWorkSpaceSize() + UB_ALIGN;
+    }
 
     tilingData->moeDistributeDispatchInfo.aivNum = aivNum;
     tilingData->moeDistributeDispatchInfo.totalUbSize = ubSize;

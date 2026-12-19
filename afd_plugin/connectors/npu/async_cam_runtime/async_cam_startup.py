@@ -68,9 +68,11 @@ class AsyncCAMGraphStartup:
         world_size: int,
         *,
         recovery: bool = False,
+        graph_recovery: bool = False,
         deadline: float | None = None,
     ) -> None:
         self.recovery = recovery
+        self.graph_recovery = graph_recovery
         self.deadline = deadline
         self.world_rank = world_rank
         self.attn_size = attn_size
@@ -125,6 +127,8 @@ class AsyncCAMGraphStartup:
 
     def _wait(self, keys: list[str], deadline: float | None = None) -> None:
         assert self._store is not None
+        if deadline is None:
+            deadline = self.deadline
         recovery = deadline is not None
         if deadline is None:
             deadline = time.monotonic() + GRAPH_STARTUP_TIMEOUT_SECONDS
@@ -145,6 +149,8 @@ class AsyncCAMGraphStartup:
             )
 
     def phase(self, stage: str, deadline: float | None = None) -> None:
+        if deadline is None:
+            deadline = self.deadline
         if deadline is not None:
             remaining_seconds(deadline)
         self._publish(stage)
@@ -179,6 +185,7 @@ class AsyncCAMGraphStartup:
                         "transport": transport_signature,
                         "shared_errors": True,
                         "recovery": self.recovery,
+                        "graph_recovery": self.graph_recovery,
                         "ffn": asdict(plan) if plan else None,
                     }
                 ),
@@ -199,8 +206,14 @@ class AsyncCAMGraphStartup:
             ffn_plan = plans[0]
             if any(entry.get("recovery", False) != self.recovery for entry in entries):
                 raise ValueError("Async CAM recovery settings differ across ranks")
-            if self.recovery and self.mode != "eager":
-                raise ValueError("Async CAM recovery requires eager FFN execution")
+            if self.recovery and (
+                any(
+                    entry.get("graph_recovery", False) != self.graph_recovery
+                    for entry in entries
+                )
+                or (self.mode == "full") != self.graph_recovery
+            ):
+                raise ValueError("Async CAM recovery graph modes differ across ranks")
             validate_transport = (
                 self.recovery
                 or self.mode == "full"

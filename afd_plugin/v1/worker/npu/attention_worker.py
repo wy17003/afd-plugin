@@ -191,7 +191,7 @@ class AFDNPUAttentionWorker(NPUWorker):
                 # Preserve None: EngineCore uses it to broadcast sample_tokens.
                 # Drop non-empty old results only after native TP work ran.
                 if (
-                    state.tp_rank is not None
+                    state.ordered_finish
                     and state.command is not None
                     and output is not None
                 ):
