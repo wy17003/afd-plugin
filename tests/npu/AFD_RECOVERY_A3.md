@@ -1,5 +1,7 @@
 # 在 A3 上验证 DeepSeek-V4-Flash 的 AFD 独立恢复
 
+**本次 Attention TP2 服务验收直接执行第 6.6 节。** 第 6.5 节是独立的算子预研，前面的 TP1 操作仅供单独复现。
+
 **首轮目标是用一个容器连续验证两次单服务故障。** 先停 F1，恢复推理后再停 A1。每轮只有目标服务换进程，其余三个服务接收新拓扑、重建 CAMWorld，保持原 API 和 EngineCore 进程。
 
 在 **A3 宿主机的同一个 Bash 终端** 按第 1 至 5 节执行。第 6 节再测生成中故障和 MegaPull。命令失败时先看第 7 节，避免用旧镜像或上一轮结果继续验收。[历史记录](../../docs/support.md#tested-runtime-matrix)中的 `8fb1914` 已覆盖 Push 的 F1/A1 恢复和两种早期故障。`bfdcf55` 的 A3 记录覆盖第 6.2 节全部 12 个 Push 用例。沿用已核实的实验环境、仅补测 MegaPull 时，可直接执行 **6.3（B）**。
@@ -79,7 +81,7 @@ npu-smi info -t topo
 
 按[模型结构](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/raw/main/config.json)，43 层、256 个路由专家的三块 4 bit 矩阵约占 `43 × 256 × 3 × 4096 × 2048 × 0.5 B = 129 GiB`。每个 FFN DIE 分一半约 64.5 GiB，超过 64 GiB 级设备容量。EP4 下每个 DIE 约 32.25 GiB，另需量化参数、工作区和通信窗口。6 DIE 是估算的最小尝试，实际峰值待测。
 
-也可在运行前设 `DEVICES=0,1,2,3,4,5,6,7`。此时前四个 DIE 均分给 A0、A1，A1 偏移为 2。最后四个仍分给 F0、F1，FFN 的 EP4 和每个 DIE 的专家数不变。
+默认 TP1 时也可在运行前设 `DEVICES=0,1,2,3,4,5,6,7`。此时前四个 DIE 均分给 A0、A1，A1 偏移为 2。最后四个仍分给 F0、F1，FFN 的 EP4 和每个 DIE 的专家数不变。
 
 ### 2.3 核对权重和挂载
 
@@ -576,6 +578,69 @@ PY
 ```
 
 `rank-*.jsonl` 的 `ns` 是主机单调时钟。A 端在注入前加载 ACL，`cancel_issued` 分列拷贝提交、执行流查询和 Abort 辅助函数耗时（含内部复查，未调用为 `null`），`device_sync_end` 记录设备同步耗时，单位均为纳秒。Combine 后的 Event、Work 和执行流查询只说明采样时未完成；不能据此断言某个 HCCL 内核已开始或正停在特定 Event。全部通过也只说明本次算子级实验满足条件，不能据此宣称已支持 TP2 服务恢复。
+
+### 6.6 Step 2.1-D：Attention TP2 服务恢复
+
+在原 A3 宿主机执行这一节即可，无需重跑 44 轮 TP1 或第 6.5 节的算子探针。用本次两笔提交的代码重新构建镜像，原 debug8 镜像不含多 Worker 恢复逻辑。以下沿用第 6.4 节的基础镜像、权重、容器网络和 Eager 直发设置。仅验证 AsyncPush，关闭异步调度、DBO、投机解码和 KV 传输。
+
+**准备。** 先核对 `npu-smi info -m` 和空闲 HBM。TP2 需要额外一对空闲 DIE，示例用 10、11；按实际空闲情况调整 `TP_DIES`，每个 A 的两个 DIE 放在同一张卡上。原 6 DIE 分配留给 TP1 回归。每次只启动一个测试容器。
+
+```bash
+cd /home/cyz/afd-plugin-a3-step21
+set -euo pipefail
+umask 077
+test -z "$(git status --porcelain)"
+A3=tests/npu/afd_recovery_a3.py
+BASE=afd-a3:recovery-pinned
+MODEL=/home/cyz/DeepSeek-V4-Flash-w4a8-mtp
+TP_DIES=0,1,2,3,8,9,10,11
+TP1_DIES=0,1,2,3,8,9
+IMAGE=afd-a3:tp2-$(git rev-parse --short HEAD)
+mkdir -p afd-results
+OUT=$(mktemp -d "$PWD/afd-results/service-tp2.XXXXXXXX")
+echo "OUT=$OUT"
+git rev-parse HEAD | tee "$OUT/commit.txt"
+npu-smi info -m
+npu-smi info | tee "$OUT/host.log"
+docker image inspect "$BASE" --format '{{.Id}}' | tee "$OUT/base-image.txt"
+python3 -u "$A3" build --base-image "$BASE" --image "$IMAGE" 2>&1 | tee "$OUT/build.log"
+docker image inspect "$IMAGE" --format '{{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}}' | tee "$OUT/image.txt"
+test "$(awk '{print $2}' "$OUT/image.txt")" = "$(cat "$OUT/commit.txt")"
+run=(python3 -u "$A3" run --image "$IMAGE" --model "$MODEL" --mode push)
+tp2=("${run[@]}" --attention-tp 2 --devices "$TP_DIES")
+"${tp2[@]}" --cases F1 A1 --dry-run | tee "$OUT/plan.txt"
+```
+
+| 槽位 | 示例 DIE | 执行器 | 本地 DP / TP | 角色偏移 | CAM rank |
+| --- | --- | --- | --- | --- | --- |
+| A0 | 0,1 | mp | 1 / 2 | DP 0 | 0,1 |
+| A1 | 2,3 | mp | 1 / 2 | DP 1 | 2,3 |
+| F0 | 8,9 | uni | 2 / 1 | EP 0 | 4,5 |
+| F1 | 10,11 | uni | 2 / 1 | EP 2 | 6,7 |
+
+核对预演中四端总数均为 A4/F4、`attn_ranks_per_dp=2`。A1 的 DP 偏移为 1，F 侧仍为 TP1、全局 EP4。仅增加 DIE 数而不传 `--attention-tp 2` 仍是 TP1。
+
+**四阶段。** 在同一终端依次执行。每行一个新容器，复用 D1 的 B2 结果。每个容器都做冷启动、无效拓扑拒绝及双 A 重复问答。每阶段先确认 `summary.json` 的 `status=passed` 再继续；失败保留整个目录，定位后另建结果目录。
+
+```bash
+"${tp2[@]}" --cases F1 A1 --out "$OUT/d1" 2>&1 | tee "$OUT/d1.log"
+"${tp2[@]}" --skip-b2 --cases stream-F1 stream-A1 --out "$OUT/d2" 2>&1 | tee "$OUT/d2.log"
+"${tp2[@]}" --skip-b2 --cases cancel-F1 --out "$OUT/d3" 2>&1 | tee "$OUT/d3.log"
+"${tp2[@]}" --skip-b2 --cases A1+F1 --out "$OUT/d4-pair" 2>&1 | tee "$OUT/d4-pair.log"
+"${run[@]}" --devices "$TP1_DIES" --skip-b2 --cases F1 --out "$OUT/d4-tp1" 2>&1 | tee "$OUT/d4-tp1.log"
+cat "$OUT"/*/summary.json
+```
+
+| 阶段 | 验收要求 |
+| --- | --- |
+| D1 冷启动与空闲替换 | B2 通过；先替换 F1，再替换 A1。第二轮以第一轮结果为起点，A1 的两个 Worker 一起换代，A0 两轮复用。 |
+| D2 在途故障 | 两端收到 token 后才注入。停 F1 时两条旧流均为 `abort` 加 `[DONE]`；停 A1 时仅 A1 断连，A0 正常中止。两轮都应恢复。 |
+| D3 单 rank 超时 | 停 F1，A1 的 TP rank 0 在接受后、Cancel 拷贝前被阻塞至 240 秒期限；rank 1 在同一期限内到达 Cancel 边界。核对 `injection.json` 的两端 PID。A1 不得完成 finish 或进入退组；其余存活 rank 仅 `prepared → retained`。三个存活实例均返回 `failed` 且重放一致，存活 A 持续返回 503。这轮只计失败保护。 |
+| D4 同轮替换与回归 | A1、F1 同轮替换，A0、F0 保持原身份。另用原六 DIE、默认 TP1 单独跑一次 F1 替换。 |
+
+**正向证据。** 四端按同一 UUID 返回 `ready`，重放一致；`retirement.json` 中每个存活 CAM rank 都按 `prepared → destroying → released` 退组。两端固定问答的文本、token ID、结束原因各自匹配冷启动，人工核对答案为 42。对照 `before.json` 和 `processes.json` 的 API、EngineCore、Worker PID 与启动时刻，只有故障槽位换代。
+
+TP2 的 `00-cold/tp.json` 和每轮 `tp.json` 包含四个 A rank。测试镜像通过 [审计钩子](afd_recovery_inject.py) 在绑定、设备同步后和新会话验证后记录 `tp-*.json`。健康 Worker 的 runner、模型、原 TP ProcessGroup、HCCL 通信名与句柄、NPU 参数名及地址摘要均应一致；排空时仍是上一轮 epoch，验证后四个 A rank 共享新的非零 epoch。替代 A 只绑定并验证新组。缺记录、身份漂移或 epoch 不匹配均不通过。地址摘要不校验权重内容；在途请求不证明具体 kernel 命中点。此处不验证多 TP MegaPull、FULL、扩缩容或专家重分片。
 
 ## 7. 快速定位和重跑
 

@@ -237,6 +237,7 @@ class Slot:
     port: int
     offset: int
     devices: tuple[int, ...]
+    tp: int = 1
 
     def target(self, ip: str, port: int, device_count: int) -> dict:
         offset = "dp_rank_offset" if self.name.startswith("A") else "ep_rank_offset"
@@ -253,14 +254,20 @@ class Slot:
         return ",".join(map(str, self.devices))
 
 
-def layout(devices: tuple[int, ...]) -> dict[str, Slot]:
+def layout(devices: tuple[int, ...], attention_tp: int) -> dict[str, Slot]:
     # FFN owns 256 routed experts across four ranks in both layouts.
     width = (len(devices) - 4) // 2
     return {
         slot.name: slot
         for slot in (
-            Slot("A0", 7100, 0, devices[:width]),
-            Slot("A1", 7102, width, devices[width : 2 * width]),
+            Slot("A0", 7100, 0, devices[:width], attention_tp),
+            Slot(
+                "A1",
+                7102,
+                width // attention_tp,
+                devices[width : 2 * width],
+                attention_tp,
+            ),
             Slot("F0", 7101, 0, devices[-4:-2]),
             Slot("F1", 7103, 2, devices[-2:]),
         )
@@ -291,7 +298,7 @@ def launch_command(
         "compute_gate_on_attention": True,
         "connector_extra_config": {
             "dynamicQuant": 1,
-            "attn_ranks_per_dp": 1,
+            "attn_ranks_per_dp": args.attention_tp,
             "ffn_mega_moe": args.mode == "pull",
         },
         "control_timeout_s": control_timeout(args),
@@ -304,7 +311,8 @@ def launch_command(
         "multistream_dsv4_dsa_overlap": False,
         "afd": afd,
     }
-    dp = len(slot.devices)
+    dp = len(slot.devices) // slot.tp
+    executor = "mp" if slot.tp > 1 else "uni"
     backend = (
         "allgather_reducescatter"
         if slot.name.startswith("A")
@@ -314,8 +322,8 @@ def launch_command(
         vllm serve /model --host 127.0.0.1 --port {slot.port}
         --data-parallel-rpc-port {slot.port + DP_PORT_OFFSET}
         --served-model-name dsv4 --api-server-count 1 --enforce-eager
-        --distributed-executor-backend uni --no-async-scheduling
-        --tensor-parallel-size 1
+        --distributed-executor-backend {executor} --no-async-scheduling
+        --tensor-parallel-size {slot.tp}
         --data-parallel-size {dp} --data-parallel-size-local {dp}
         --enable-expert-parallel --all2all-backend {backend} --seed 1024
         --max-model-len 4096 --max-num-batched-tokens 512 --max-num-seqs 4
@@ -438,6 +446,8 @@ def docker_run(args: argparse.Namespace) -> None:
         "afd",
         "--mode",
         args.mode,
+        "--attention-tp",
+        str(args.attention_tp),
         "--interface",
         args.interface,
         "--timeout",
@@ -476,7 +486,7 @@ def docker_run(args: argparse.Namespace) -> None:
 
 def preview(args: argparse.Namespace) -> None:
     ip = "192.0.2.1"
-    slots = layout(args.devices)
+    slots = layout(args.devices, args.attention_tp)
     for slot in slots.values():
         print(
             slot.name,
@@ -670,6 +680,65 @@ def group_members(leader: int) -> dict[int, tuple[int, str]]:
     return members
 
 
+def tp_record(pgid: int, rank: int, phase: str, change: str | None = None) -> dict:
+    label = phase if change is None else f"{phase}-{change}"
+    path = RESULTS / f"tp-{pgid}-{rank}-{label}.json"
+    record = json.loads(path.read_text())
+    if (
+        record["pgid"] != pgid
+        or record["tp_rank"] != rank
+        or record["phase"] != phase
+        or not record["epoch"]
+        or (change and record["change_id"] != change)
+    ):
+        raise RuntimeError(f"Invalid TP evidence: {path}")
+    return record
+
+
+def tp_evidence(
+    path: Path,
+    processes: dict,
+    previous: int | None = None,
+    targets: dict | None = None,
+) -> int:
+    """Check native resources within each worker, and CAM epoch across workers."""
+    evidence = []
+    epochs = set()
+    for name in ("A0", "A1"):
+        pgid = processes[name]["leader"][0]
+        change = targets[name]["change_id"] if targets else None
+        for rank in range(2):
+            bound = tp_record(pgid, rank, "bind")
+            current = bound
+            if change:
+                current = tp_record(pgid, rank, "verified", change)
+                if bound["change_id"] == change:
+                    if bound["epoch"] != current["epoch"]:
+                        raise RuntimeError(f"Replacement {name} rebound during startup")
+                else:
+                    done = tp_record(pgid, rank, "finished", change)
+                    if done["epoch"] != previous or done["native"] != bound["native"]:
+                        raise RuntimeError(
+                            f"{name} TP{rank} did not drain on the old group"
+                        )
+                    if (
+                        done["pid"] != bound["pid"]
+                        or done["cam_rank"] != bound["cam_rank"]
+                    ):
+                        raise RuntimeError(f"{name} TP{rank} changed during drain")
+                for key in ("native", "pid", "cam_rank"):
+                    if current[key] != bound[key]:
+                        raise RuntimeError(f"{name} TP{rank} changed {key}")
+            epochs.add(current["epoch"])
+            evidence.append(current)
+    if len(epochs) != 1 or previous in epochs:
+        raise RuntimeError(
+            f"Expected one fresh CAM epoch, got {epochs} after {previous}"
+        )
+    save(path / "tp.json", evidence)
+    return epochs.pop()
+
+
 def identity(process: subprocess.Popen, slot: Slot) -> dict:
     if sys.platform != "linux":
         raise RuntimeError("Process group tracking requires Linux")
@@ -685,11 +754,20 @@ def identity(process: subprocess.Popen, slot: Slot) -> dict:
     engines = {
         p: start for p, (start, title) in members.items() if "::EngineCore" in title
     }
-    if len(engines) != len(slot.devices):
-        raise RuntimeError(
-            f"{slot.name} cannot identify uni EngineCore Workers: {members}"
-        )
-    return {"leader": [pid, members[pid][0]], "workers": engines}
+    if len(engines) != len(slot.devices) // slot.tp:
+        raise RuntimeError(f"{slot.name} cannot identify EngineCores: {members}")
+    workers = engines
+    if slot.tp > 1:
+        workers = {}
+        for rank in range(slot.tp):
+            record = tp_record(pid, rank, "bind")
+            worker = record["pid"]
+            if worker not in members or worker in engines or worker in workers:
+                raise RuntimeError(f"{slot.name} invalid TP worker: {record}")
+            if record["cam_rank"] != slot.offset * slot.tp + rank:
+                raise RuntimeError(f"{slot.name} incorrect CAM rank: {record}")
+            workers[worker] = members[worker][0]
+    return {"leader": [pid, members[pid][0]], "engines": engines, "workers": workers}
 
 
 def launch(
@@ -710,8 +788,9 @@ def launch(
         or (not joined and slot.name == "A1" and change is None)
     ):
         # RECOVER uses local DP rank; connector events use global CAM rank.
-        rank = None if joined else (0 if case == "cancel-F1" else slot.offset)
+        rank = None if joined else (0 if case == "cancel-F1" else slot.offset * slot.tp)
         env["AFD_A3_INJECTION"] = json.dumps([event, rank])
+    if slot.tp > 1 or "AFD_A3_INJECTION" in env:
         env["PYTHONPATH"] = os.pathsep.join(
             filter(None, [str(INJECTOR.parent), env.get("PYTHONPATH")])
         )
@@ -874,7 +953,7 @@ def retirement_evidence(
     stages: dict[int, list[str]] = {}
     epochs = set()
     for slot in survivors:
-        first = slot.offset
+        first = slot.offset * slot.tp
         if slot.name.startswith("F"):
             first += targets[slot.name]["target"]["num_attention_ranks"]
         if slot.name != unprepared:
@@ -928,11 +1007,12 @@ def stage_evidence(
     joined = case.startswith("joined-")
     name = "F1" if joined else "A1"
     target = targets[name]["target"]
+    tp = len(before[name]["workers"]) // len(before[name]["engines"])
     if joined:
         start = target["num_attention_ranks"] + target["ep_rank_offset"]
         ranks = list(range(start, start + len(before[name]["workers"])))
     else:
-        ranks = [0 if case == "cancel-F1" else target["dp_rank_offset"]]
+        ranks = [0 if case == "cancel-F1" else target["dp_rank_offset"] * tp]
     paths = [RESULTS / f"hit-{rank}.json" for rank in ranks]
     if not all(path.is_file() for path in paths):
         return None
@@ -946,12 +1026,28 @@ def stage_evidence(
             or hit["rank"] != rank
             or hit["pgid"] != process.pid
             or hit["pid"] not in members
-            or "::EngineCore" not in members[hit["pid"]][1]
+            or (joined and "::EngineCore" not in members[hit["pid"]][1])
+            or (not joined and hit["pid"] not in before[name]["workers"])
+            or (case == "cancel-F1" and hit["tp_rank"] not in (None, 0))
             or hit["reached"] >= hit["deadline"]
             or (case == "cancel-F1" and hit["observed"] < hit["deadline"])
         ):
             raise RuntimeError(f"Invalid {case} injection: {hit}")
     record = {"slot": name, "hits": hits}
+    if case == "cancel-F1" and tp > 1:
+        change = targets[name]["change_id"]
+        peer = json.loads((RESULTS / f"peer-{change}.json").read_text())
+        if (
+            hits[0]["tp_rank"] != 0
+            or peer["tp_rank"] != 1
+            or peer["pgid"] != process.pid
+            or peer["pid"] != tp_record(process.pid, 1, "bind")["pid"]
+            or peer["deadline"] != hits[0]["deadline"]
+            or peer["reached"] >= peer["deadline"]
+            or any(RESULTS.glob(f"tp-{process.pid}-*-finished-{change}.json"))
+        ):
+            raise RuntimeError(f"Invalid TP preparation timeout: {peer}")
+        record["peer"] = peer
     if joined:
         if len({hit["pid"] for hit in hits}) != len(ranks) or any(
             time.monotonic() >= hit["deadline"] for hit in hits
@@ -1026,7 +1122,8 @@ def verify_failure(
     injected = case not in STAGED_EVENTS
     history: dict[str, list[dict]] = {}
     connected: set[int] = set()
-    a1 = targets["A1"]["target"]["dp_rank_offset"]
+    tp = len(before["A1"]["workers"]) // len(before["A1"]["engines"])
+    a1 = targets["A1"]["target"]["dp_rank_offset"] * tp
     expected_a1 = set(range(a1, a1 + len(before["A1"]["workers"])))
     store_marker = re.compile(
         rf"AFD replacement change={change} rank=(\d+) stage=store_connected"
@@ -1246,7 +1343,8 @@ def recover(
     for name in victims:
         old, new = before[name], after[name]
         if old["leader"] == new["leader"] or (
-            old["workers"].items() & new["workers"].items()
+            old["engines"].items() & new["engines"].items()
+            or old["workers"].items() & new["workers"].items()
         ):
             raise RuntimeError(f"Incomplete replacement for {name}")
     return after
@@ -1264,7 +1362,7 @@ def inside(args: argparse.Namespace) -> None:
     if not RESULTS.is_dir() or not Path("/model/config.json").is_file():
         raise RuntimeError("Use the run subcommand on the A3 Docker host")
     ip = config_environment(args.interface, args.devices)
-    slots = layout(args.devices)
+    slots = layout(args.devices, args.attention_tp)
     processes: dict[str, subprocess.Popen] = {}
     passed: list[str] = []
     report: dict[str, Any] = {
@@ -1273,6 +1371,7 @@ def inside(args: argparse.Namespace) -> None:
         "push_only": os.environ.get("AFD_PUSH_ONLY") == "1",
         "control_timeout_s": control_timeout(args),
         "mode": args.mode,
+        "attention_tp": args.attention_tp,
         "ip": ip,
         "cases": args.cases,
         "devices": args.devices,
@@ -1294,6 +1393,7 @@ def inside(args: argparse.Namespace) -> None:
         for slot in slots.values():
             processes[slot.name] = launch(args, slot, ip, cold)
         before = await_ready(slots, processes, cold, time.monotonic() + args.timeout)
+        epoch = tp_evidence(cold, before) if args.attention_tp > 1 else None
         rejections = {}
         for name, slot in slots.items():
             target = slot.target(ip, INITIAL_STORE_PORT + 1, len(args.devices))
@@ -1328,6 +1428,8 @@ def inside(args: argparse.Namespace) -> None:
             if case not in FAILURE_CASES and answers(slots, path, "after") != baseline:
                 raise RuntimeError(f"Output differs from cold baseline after {case}")
             if case not in FAILURE_CASES:
+                if epoch is not None:
+                    epoch = tp_evidence(path, before, epoch, targets)
                 victims = failed_slots(case)
                 survivors = [s for s in slots.values() if s.name not in victims]
                 evidence = retirement_evidence(
@@ -1400,6 +1502,7 @@ def main() -> None:
         host,
         commands.add_parser("inside", help="Internal container entry point"),
     ):
+        sub.add_argument("--attention-tp", type=int, choices=(1, 2), default=1)
         sub.add_argument("--mode", choices=("push", "pull"), default="push")
         sub.add_argument("--devices", type=device_list, default="0,1,2,3,4,5")
         sub.add_argument(
@@ -1432,6 +1535,8 @@ def main() -> None:
         )
     elif args.action == "build":
         build(args)
+    elif args.attention_tp == 2 and (args.mode != "push" or len(args.devices) != 8):
+        parser.error("Attention TP2 requires AsyncPush and eight distinct DIEs")
     elif args.timeout <= 0 or (
         len(args.cases) > 1
         and any(case in ("cold", *FAILURE_CASES, *PAIR_CASES) for case in args.cases)
