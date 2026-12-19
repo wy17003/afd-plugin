@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Probe TP2 reuse after Eager AsyncPush cancellation in one fresh A3 container."""
+"""Probe TP2 reuse and AsyncPush graph recovery in fresh A3 containers."""
 
 from __future__ import annotations
 
@@ -28,7 +28,9 @@ else:
 
 ABORT_CASES = ("cam", "matched", "event", "asymmetric", "busy-matched")
 DRAIN_CASES = ("cancel-cam", "cancel-matched", "cancel-event", "delayed", "gather")
-CASES = ABORT_CASES + DRAIN_CASES
+GRAPH_CASES = ("graph-drain", "graph-binding", "graph-recapture")
+GRAPH_FILES = ("afd_graph_recovery_a3.py", "async_cam_runtime.py")
+CASES = ABORT_CASES + DRAIN_CASES + GRAPH_CASES
 TP_RANKS = (0, 1)
 PROBE_ROUNDS = 8
 GATHER_LENGTHS = (7, 7)
@@ -260,27 +262,26 @@ def worker(config: HarnessConfig, args: argparse.Namespace) -> None:
             raise AssertionError(f"CAM baseline failed: {baseline}")
         trace("cam_checked")
         local: dict = {"rank": h.rank}
-        if h.rank in TP_RANKS:
-            # Keep first-time ACL loading out of the cancel-to-abort window.
-            import acl
+        if h.rank in TP_RANKS or args.case in GRAPH_CASES:
+            if args.case in ABORT_CASES:
+                import acl
 
-            if args.case in ABORT_CASES and not callable(acl.rt.stream_abort):
-                raise RuntimeError("acl.rt.stream_abort is unavailable")
+                if not callable(acl.rt.stream_abort):
+                    raise RuntimeError("acl.rt.stream_abort is unavailable")
             with h.torch.npu.stream(h.torch.npu.Stream(device=h.device)):
-                check_tp(h, group, 0)
-                before = tp_identity(h, group)
-                trace("tp_ready", identity=before)
-                local = interrupt(h, group, control, args.case, args.payload_mb)
-                if tp_identity(h, group) != before:
-                    raise AssertionError("TP identity changed before reuse")
-                # No new TP operation until *both* devices have drained.
-                h.dist.barrier(group=control)
-                for step in range(1, PROBE_ROUNDS + 1):
-                    check_tp(h, group, step)
-                after = tp_identity(h, group)
-                if before != after:
-                    raise AssertionError(f"TP identity changed: {before} -> {after}")
-                local.update(before=before, after=after, rounds=PROBE_ROUNDS)
+                if h.rank in TP_RANKS:
+                    check_tp(h, group, 0)
+                    before = tp_identity(h, group)
+                    trace("tp_ready", identity=before)
+                if args.case in GRAPH_CASES:
+                    from afd_graph_recovery_a3 import probe
+
+                    with h.torch.inference_mode():
+                        local = probe(h, group, args.case, trace)
+                else:
+                    local = interrupt(h, group, control, args.case, args.payload_mb)
+                if h.rank in TP_RANKS:
+                    local.update(verify_reuse(h, group, control, before))
         reports = h.gather_reports(local)
         if h.rank in TP_RANKS:
             h.dist.destroy_process_group(group)
@@ -289,6 +290,19 @@ def worker(config: HarnessConfig, args: argparse.Namespace) -> None:
     trace("finished")
     if h.rank == 0:
         save(RESULTS / "evidence.json", {"baseline": baseline, "ranks": reports})
+
+
+def verify_reuse(h: NativeHarness, group, control, before: dict) -> dict:
+    if tp_identity(h, group) != before:
+        raise AssertionError("TP identity changed before reuse")
+    # No new TP operation until *both* devices have drained.
+    h.dist.barrier(group=control)
+    for step in range(1, PROBE_ROUNDS + 1):
+        check_tp(h, group, step)
+    after = tp_identity(h, group)
+    if before != after:
+        raise AssertionError(f"TP identity changed: {before} -> {after}")
+    return dict(before=before, after=after, rounds=PROBE_ROUNDS)
 
 
 def docker_command(args: argparse.Namespace, name: str, image: str) -> list[str]:
@@ -319,6 +333,12 @@ def docker_command(args: argparse.Namespace, name: str, image: str) -> list[str]
     ):
         cmd += ["-v", f"{path}:{path}:ro"]
     smi = shutil.which("npu-smi") or "/usr/local/bin/npu-smi"
+    if args.case in GRAPH_CASES:
+        for filename in GRAPH_FILES:
+            cmd += [
+                "-v",
+                f"{SCRIPT.with_name(filename)}:/opt/afd-plugin/tests/npu/{filename}:ro",
+            ]
     return cmd + [
         "-v",
         f"{smi}:/usr/local/bin/npu-smi:ro",
@@ -348,7 +368,7 @@ def run(args: argparse.Namespace) -> int:
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", image) or not re.fullmatch(
         r"[0-9a-f]{40}", revision
     ):
-        raise ValueError("expected the image.txt from AFD_RECOVERY_A3.md section 6.4")
+        raise ValueError("expected a recovery image.txt with image ID and revision")
     name = "afd-tp-" + uuid4().hex
     cmd = docker_command(args, name, image)
     print(shlex.join(cmd), flush=True)
@@ -369,6 +389,13 @@ def run(args: argparse.Namespace) -> int:
         "container": name,
         "status": "failed",
     }
+    if args.case in GRAPH_CASES:
+        report["fixture_sha256"] = {
+            filename: hashlib.sha256(
+                SCRIPT.with_name(filename).read_bytes()
+            ).hexdigest()
+            for filename in GRAPH_FILES
+        }
     try:
         with (out / "torchrun.log").open("w") as log:
             result = subprocess.run(
@@ -377,7 +404,14 @@ def run(args: argparse.Namespace) -> int:
         report["exit_code"] = result.returncode
         if result.returncode == 0:
             evidence = json.loads((out / "evidence.json").read_text())
-            ranks = [evidence["ranks"][rank] for rank in TP_RANKS]
+            if args.case in GRAPH_CASES:
+                ranks = evidence["ranks"]
+                if [r["rank"] for r in ranks] != list(range(len(args.devices))):
+                    raise RuntimeError("missing graph rank evidence")
+                if args.case == "graph-binding":
+                    report["binding"] = [r["binding"] for r in ranks]
+            else:
+                ranks = [evidence["ranks"][rank] for rank in TP_RANKS]
             report["hit_ranks"] = [r["rank"] for r in ranks if r["hit"]]
             report["aborted_ranks"] = [r["rank"] for r in ranks if r["aborted"]]
             report["status"] = (
@@ -414,7 +448,7 @@ def main() -> int:
         type=int,
         help="FP32 AllReduce MiB (busy-matched: 1024; else 256)",
     )
-    parser.add_argument("--image-record", type=Path, help="Section 6.4 image.txt")
+    parser.add_argument("--image-record", type=Path, help="Recovery image.txt")
     parser.add_argument("--out", type=Path, help="New per-case directory")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
@@ -432,7 +466,9 @@ def main() -> int:
     ):
         parser.error("use distinct DIEs, a positive timeout and a 1..1024 MiB payload")
     config = HarnessConfig(
-        lengths=GATHER_LENGTHS if args.case == "gather" else HarnessConfig.lengths,
+        lengths=GATHER_LENGTHS
+        if args.case in ("gather", *GRAPH_CASES)
+        else HarnessConfig.lengths,
         dtype="bf16",
         dynamic_quant=1,
         cancel_receives=True,

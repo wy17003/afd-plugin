@@ -677,6 +677,55 @@ docker run --rm -v "$ROUND:/trace" --entrypoint /bin/bash "$IMAGE" -ec '
 
 采集成功仅标记 `device_timeline=needs_review`。按 UUID、旧 epoch、PID、rank 和流关联 `skew.json`、`retirement.json` 与 CANN/HCCL 时间线；先将设备时间对齐到主机 `wall_ns`，核对目标 AllGather 和 Cancel，再检查旧 Dispatch/Combine 最后一次写入完成时间。六条 `candidate` 记录均在全员屏障之前，取最早时间作为保守界限：计入对时误差后，最后旧写入早于该界限即可证明早于存活端旧组销毁。若晚于界限，需对照实际销毁时间判断，不能直接判失败。只看到 CPU 提交、无法覆盖远端写入（包括被杀 F1 已发出的写入）或时钟无法对齐时，结论为证据不足；确认旧写入晚于销毁则判失败。
 
+### 6.8 AsyncPush 图恢复预研
+
+在原 A3 宿主机上单独执行本节。复用第 6.7 节 debug9 的完整镜像，宿主机同步本次测试提交即可。无需重建镜像、加载模型或启动服务。三个实验共用四个空闲 DIE，按设备顺序分给 A 的两个 TP rank 和 F 的两个专家分片（各 TP1）。每例独立启动一个容器，不并行。
+
+**准备与预演。** 若批次已归档，将 `SOURCE` 指向保留原 `image.txt` 的目录。核对镜像版本、设备空闲状态和只读挂载的[启动器](afd_tp_recovery_a3.py)、[图探针](afd_graph_recovery_a3.py)与[合成权重](async_cam_runtime.py)。预演不启动容器。
+
+```bash
+cd /home/cyz/afd-plugin-a3-step21
+set -euo pipefail
+umask 077
+SOURCE="$PWD/afd-results/service-tp2.9BTMD0Eo"
+read -r IMAGE_ID IMAGE_REV < "$SOURCE/image.txt"
+test "$IMAGE_REV" = 1d5f32bbf3300b131cd5a7a4e928eeec378d1912
+test "$(docker image inspect "$IMAGE_ID" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$IMAGE_REV"
+test "$(docker image inspect "$IMAGE_ID" --format '{{index .Config.Labels "afd.recovery.push-only"}}')" = 0
+docker ps
+npu-smi info
+GRAPH_OUT=$(mktemp -d "$PWD/afd-results/graph.XXXXXXXX")
+echo "GRAPH_OUT=$GRAPH_OUT"
+git rev-parse HEAD > "$GRAPH_OUT/commit.txt"
+cp "$SOURCE/image.txt" "$GRAPH_OUT/image.txt"
+graph=(python3 -u tests/npu/afd_tp_recovery_a3.py run
+       --image-record "$GRAPH_OUT/image.txt" --devices 0,1,2,3 --timeout 240)
+for c in graph-drain graph-binding graph-recapture; do
+  "${graph[@]}" --case "$c" --out "$GRAPH_OUT/$c" --dry-run
+done
+```
+
+**逐例执行。** 每例完成后检查结果和设备释放情况，再执行下一条。非零退出时保留当前目录，查看 `summary.json`、`torchrun.log` 和各 `rank-*.jsonl`。超时会尝试按唯一容器名清理本例，核对 `cleanup.log` 和 `docker ps`；重跑使用新目录。
+
+```bash
+"${graph[@]}" --case graph-drain --out "$GRAPH_OUT/graph-drain"
+"${graph[@]}" --case graph-binding --out "$GRAPH_OUT/graph-binding"
+"${graph[@]}" --case graph-recapture --out "$GRAPH_OUT/graph-recapture"
+cat "$GRAPH_OUT"/*/summary.json
+```
+
+**共同判据。** 每例要求 `status=passed`、四个 rank 证据齐全、`aborted_ranks=[]`。先校验一次 BF16 动态量化 Push 与 CPU 参考值，结束后核对 `evidence.json` 中 A 的 PID、原 TP 组、HCCL 通信名、句柄、通信流和执行流身份不变，原组连续 8 轮 AllReduce 和 AllGather 正确。未命中、超时或缺证据不计通过。各例的通过含义如下：
+
+| 用例 | 操作及判据 |
+| --- | --- |
+| G1 `graph-drain` | 没有匹配发送，A 捕获 CR → TP AllGather，F 捕获 DR，各排队 3 次 Replay。四端均在 Cancel 前观测到前置 Event 完成、3 个尾部 Event 未完成。独立流发 Cancel，设备同步后全部完成，图内尾部计数均为 3；A 每次 CR、AllGather 输出均为零。 |
+| G2 `graph-binding` | 先捕获并验证旧图。保留旧组，切换 Python 侧组和会话，确认新旧窗口无重叠、取消字地址不同，新组 Eager 收发正确。旧 A 图配显式旧组 Eager F，再反向测试旧 F 图配显式旧组 Eager A。两次均匹配参考值才记 `binding=old`。**通过表示仅切换会话不能让旧图迁移到新组。** 超时不能反推已迁移。 |
+| G3 `graph-recapture` | 旧图正常收发后，F 暂停回复，A 提交一次 DS → CR → TP AllGather。确认 A 两端尾部 Event 未完成，四端 Cancel、同步、重置旧图；创建独立新组后才销毁旧组。新组配对预热，F 先捕图并以 Replay 服务 A 的 Eager 请求，再由 A 捕图。新图双端 Replay 正确，追加 4 轮交替输入均与原 Eager 参考逐元素一致，F 权重、缩放和偏置地址不变。 |
+
+G2、G3 使用真实的 DR → W4A8 Layered GMM → CS 和 A 侧 DS → CR → TP AllGather；两档输入在不同 A rank 上取不同值。按日志中的 `capture_begin`、`capture_end`、`transaction` 和 `checked_output` 核对捕图顺序和数值。旧组销毁后绝不 Replay 旧图。
+
+**结论边界。** 这里直接捕获支持取消的原生算子子图。被取消的 DR 不保证返回有效路由元数据，因此 G1 不把它送入 GMM/CS，G3 注入时 F 不提交旧图。三例均通过也不能证明生产 F 整图可安全取消，或 vLLM FULL 多桶图、真实服务替换已可恢复。此处不验证 MegaPull、远端写入的设备时间线或 Stream Abort。
+
 ## 7. 快速定位和重跑
 
 `OUT` 是本次检查的宿主机目录。容器里的 `/results` 对应单次 `--out`，例如 `$OUT/push`。如果换了终端，请用第 2 节打印的绝对路径恢复 `OUT`。日志一直写在服务**最近一次启动**时的目录中，第 2 轮存活的 F1 仍向 `01-F1/F1.log` 写日志。
