@@ -9,6 +9,7 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, Literal
+from uuid import UUID
 
 from afd_plugin.config_utils import coerce_extra_bool as _coerce_bool
 from afd_plugin.config_utils import coerce_extra_int as _coerce_int
@@ -81,6 +82,10 @@ class AFDConfig:
     dp_rank_offset: int | None = None
     ep_rank_offset: int | None = None
 
+    # Frontend control metadata. Neither value changes the captured model graph.
+    change_id: str | None = None
+    control_timeout_s: int = 30
+
     @property
     def role_rank_offset(self) -> int | None:
         return self.dp_rank_offset if self.is_attention_server else self.ep_rank_offset
@@ -140,6 +145,10 @@ def _normalize_mapping(
     valid_fields = set(AFDConfig.__dataclass_fields__)  # type: ignore[attr-defined]
 
     for key, value in raw.items():
+        if key in ("addr", "peer_control_addrs"):
+            raise ValueError(
+                f"{key} is obsolete. Use /afd/topology and a fresh Store instead"
+            )
         normalized_key = _ALIASES.get(key, key)
         if normalized_key == "connector_extra_config":
             if not isinstance(value, Mapping):
@@ -180,11 +189,9 @@ def _normalize_mapping(
         if key in normalized and normalized[key] is None:
             raise ValueError(f"{key} must be a nonnegative integer")
 
-    if "afd_process_group_timeout_s" in normalized:
-        normalized["afd_process_group_timeout_s"] = _coerce_positive_int(
-            normalized["afd_process_group_timeout_s"],
-            field_name="afd_process_group_timeout_s",
-        )
+    for key in ("afd_process_group_timeout_s", "control_timeout_s"):
+        if key in normalized:
+            normalized[key] = _coerce_positive_int(normalized[key], field_name=key)
 
     if "compute_gate_on_attention" in normalized:
         normalized["compute_gate_on_attention"] = _coerce_bool(
@@ -206,6 +213,12 @@ def afd_config_from_mapping(
             f"AFD config must be a mapping, got {type(raw).__name__}",
         )
     normalized, connector_extra_config = _normalize_mapping(raw)
+    change_id = normalized.get("change_id")
+    if isinstance(change_id, str):
+        try:
+            normalized["change_id"] = str(UUID(change_id))
+        except ValueError as exc:
+            raise ValueError("change_id must be a UUID string") from exc
     config = AFDConfig(**normalized, connector_extra_config=connector_extra_config)
 
     if validate:
@@ -385,6 +398,94 @@ def validate_afd_config(
         raise ValueError(
             f"num_ffn_ranks must be positive, got {config.num_ffn_ranks}",
         )
+    if type(config.control_timeout_s) is not int or config.control_timeout_s <= 0:
+        raise ValueError("control_timeout_s must be a positive integer")
+    if config.change_id is not None:
+        if not isinstance(config.change_id, str):
+            raise ValueError("change_id must be a UUID string")
+        try:
+            UUID(config.change_id)
+        except ValueError as exc:
+            raise ValueError("change_id must be a UUID string") from exc
+        validate_recovery_config(config)
+
+
+def validate_recovery_runtime(config: VllmConfig, afd: AFDConfig) -> None:
+    """Shared startup restrictions for the frontend and EngineCore."""
+    parallel = config.parallel_config
+    extra = afd.connector_extra_config
+    width = _coerce_positive_int(
+        extra.get("attn_ranks_per_dp", 1), field_name="attn_ranks_per_dp"
+    )
+    if (
+        parallel._api_process_count != 1
+        or parallel.tensor_parallel_size != (width if afd.is_attention_server else 1)
+        or parallel.data_parallel_size_local != parallel.data_parallel_size
+        or parallel.enable_dbo
+        or parallel.use_ubatching
+    ):
+        raise ValueError(
+            "AFD recovery requires a single frontend, local execution "
+            "without DBO or ubatching, matching Attention TP and FFN TP1"
+        )
+    graph = not config.model_config.enforce_eager
+    if graph:
+        compilation = config.compilation_config
+        modes = {"FULL", "FULL_DECODE_ONLY"} if afd.is_attention_server else {"FULL"}
+        if (
+            width not in (1, 2)
+            or compilation.cudagraph_mode.name not in modes
+            or compilation.mode != 0
+            or config.model_config.hf_text_config.model_type != "deepseek_v4"
+            or config.lora_config is not None
+            or config.speculative_config is not None
+            or config.kv_transfer_config is not None
+            or config.scheduler_config.async_scheduling
+            or parallel.enable_eplb
+            or (afd.is_attention_server and config.cache_config.enable_prefix_caching)
+            or _coerce_positive_int(
+                extra.get("dynamicQuant", 0), field_name="dynamicQuant"
+            )
+            != 1
+        ):
+            raise ValueError(
+                "AFD graph recovery requires synchronous DeepSeek-V4 AsyncPush "
+                "TP1/TP2, dynamicQuant=1, mode 0 FULL (A also FULL_DECODE_ONLY), "
+                "no prefix caching, LoRA, speculation, EPLB or KV transfer"
+            )
+    if width == 1 and not graph:
+        return
+    if afd.num_attention_ranks % width or _coerce_bool(
+        extra.get("ffn_mega_moe", False), field_name="ffn_mega_moe"
+    ):
+        raise ValueError(
+            "graph or multi-TP recovery requires complete AsyncPush TP domains"
+        )
+    if afd.is_attention_server and (
+        (width > 1 and parallel.distributed_executor_backend != "mp")
+        or parallel.nnodes_within_dp != 1
+        or parallel.pipeline_parallel_size != 1
+        or parallel.prefill_context_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
+        or parallel.use_sequence_parallel_moe
+        or config.scheduler_config.async_scheduling
+        or config.speculative_config is not None
+        or config.kv_transfer_config is not None
+    ):
+        raise ValueError(
+            "multi-TP recovery requires local mp, synchronous scheduling and "
+            "no PP, CP, SP MoE, speculative decoding or KV transfer"
+        )
+
+
+def validate_recovery_config(config: AFDConfig) -> None:
+    """Require an independently numbered Async CAM service for control operations."""
+    if (
+        config.connector != AFD_ASYNC_CONNECTOR
+        or not config.async_dp
+        or config.role_rank_offset is None
+    ):
+        raise ValueError("AFD recovery requires Async CAM with a rank offset")
 
 
 __all__ = [

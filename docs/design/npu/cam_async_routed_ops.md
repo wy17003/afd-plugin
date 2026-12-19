@@ -12,6 +12,7 @@ related_code_paths:
   - "csrc/npu/ascend_kernels/afd_async_dispatch_recv/**"
   - "csrc/npu/ascend_kernels/afd_async_combine_send/**"
   - "csrc/npu/ascend_kernels/afd_async_combine_recv/**"
+  - "csrc/npu/ascend_kernels/utils/op_kernel/afd_async_comm_args.h"
   - "csrc/npu/pybind/afd_async_bindings.cpp"
   - "afd_plugin/compat/npu/ops.py"
   - "afd_plugin/connectors/npu/async_cam.py"
@@ -34,7 +35,7 @@ verified_platform_refs:
   - "Ascend A3/910C routed-only CAM operator checks in tests/npu/README.md"
 related_issues:
   - "#369"
-last_reviewed: 2026-12-07
+last_reviewed: 2026-12-12
 ---
 
 # Routed-only CAM asynchronous operators
@@ -147,10 +148,9 @@ expert count per MoE rank, and `T` the Attention TP size.
 - `expert_ids` is `int32[B, K]`; combine weights are
   `float32[B, K]`. Routing values themselves must satisfy the protocol;
   shape checks do not validate every device-side expert ID.
-- `comm_id` is a retained reserved argument and is not used to select
-  communication resources. `comm_args` remains a float16 tensor placeholder;
-  the kernels obtain communication windows through the HCCL context selected
-  by `group_name`.
+- `group_name` selects the HCCL context. Ordinary Push keeps `comm_id=0`
+  and an unused FP16 placeholder. Only recovery receives interpret
+  `comm_args` as a [cancellation word](#push-receive-cancellation).
 - All participating ranks must use the same protocol, topology, quantization,
   dimensions, window configuration, and lifetime rules.
 
@@ -194,6 +194,40 @@ with the same allocation logic, and rejects gradient-bearing inputs instead
 of importing the candidate's placeholder autograd backward. Meta execution
 checks registration, shapes, and allocation contracts; it performs no
 communication and proves no device correctness or graph support.
+
+## Push receive cancellation
+
+Both Push modes use `comm_id=0`. Push tiling enables cancellation only
+for a one-dimensional `float16[2]` input. Ordinary Push uses `float16[1]`
+and its contents are never read. [Recoverable Push sessions](../module/connector_contracts.md#cam-session-recovery)
+reserve the two elements for a single 4-byte aligned, zero-initialized word.
+The session copies integer one into that word on a separate stream. Raw
+callers must reserve this shape for cancellation. Rebuild the PyTorch
+extension and ACLNN package together. Older kernels ignore the signal.
+
+DS and CS use a local workspace word per launch. AIV 0 samples cancellation
+by DMA and broadcasts the decision before remote payload and again before
+publishing readiness. No core takes an independent early exit. A transaction
+admitted before the write became visible can still have transfers in flight.
+Local synchronization and the retirement handshake precede group destruction;
+the remote completion guarantee needs independent hardware evidence.
+
+In recovery mode the DR leader selects a complete TP source or cancellation
+for all cores. A selected transaction completes its reads; a later cancel is
+handled at CS. On cancellation DR writes zero payload, unit scales, zero counts
+and compact metadata with only the first valid MoE layer populated. The optional
+`empty_layer_id` binding uses the reserved DR scalar in the vendor ABI.
+The following layered GMMs therefore see a legal zero-work transaction even
+when replaying old output buffers. CS checks cancellation independently, even
+on a single-expert shard. A normal empty transaction can still publish readiness.
+
+CR keeps its per-core polling and zero placeholders. A race with ready data
+can leave mixed rows; the complete output is discarded after the native TP
+sequence finishes.
+
+The [two-device check](../../../tests/npu/README.md#push-receive-cancellation)
+exercises these waits. In-flight remote writes, stream aborts, group
+retirement and safe device reuse require separate failure tests.
 
 ## Validation
 

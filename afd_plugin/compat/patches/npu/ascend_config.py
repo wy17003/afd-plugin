@@ -18,6 +18,8 @@ from vllm_ascend.ascend_config import (
     validate_additional_config_bool,
 )
 
+from afd_plugin.compat.patches import load_recovery_plugins_in_child
+
 # Module-level aliases in the pinned target; later lazy imports use the factory.
 _ASCEND_CONFIG_ALIAS_MODULES = (
     "vllm_ascend.platform",
@@ -234,7 +236,8 @@ def apply_afd_ascend_config_patch() -> None:
 # general plugins in the spawned process, so AFD's config namespace fails
 # strict validation before register_afd can install the namespace factory.
 # Patch functionality: install the AFD namespace factory in the child, then
-# run Ascend's complete EngineCore entry point unchanged.
+# install opt-in recovery before constructing an FFN engine, then run
+# Ascend's complete EngineCore entry point.
 # Signature: matches the upstream process target; no added parameters.
 # Removal plan: remove once Ascend initializes plugin config after general
 # plugins have loaded in every DP child.
@@ -248,6 +251,7 @@ def run_afd_ascend_engine_core(
 
     # ### PATCH START: AFD namespace before Ascend child config validation
     apply_afd_ascend_config_patch()
+    load_recovery_plugins_in_child()
     # ### PATCH END: AFD namespace before Ascend child config validation
     return patch_engine_core._run_engine_core_patch_func(
         *args, dp_rank=dp_rank, local_dp_rank=local_dp_rank, **kwargs

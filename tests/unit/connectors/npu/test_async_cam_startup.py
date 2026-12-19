@@ -7,6 +7,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -27,16 +28,18 @@ def test_startup_import_needs_no_torch_or_vllm_in_clean_process():
         [
             sys.executable,
             "-c",
-            "import sys; "
-            "sys.modules.update(torch=None, vllm=None, "
-            "torch_npu=None, vllm_ascend=None); "
-            "from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup "
-            "import AsyncCAMGraphStartup; "
-            "from afd_plugin.connectors.npu.async_cam_runtime.async_cam_session "
-            "import PullCAMSession, PushCAMSession; "
-            "assert AsyncCAMGraphStartup(0, 1, 2).mode == 'eager'; "
-            "assert PullCAMSession.requires_drain; "
-            "assert not PushCAMSession.requires_drain",
+            (
+                "import sys; "
+                "sys.modules.update(torch=None, vllm=None, "
+                "torch_npu=None, vllm_ascend=None); "
+                "from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup "
+                "import AsyncCAMGraphStartup; "
+                "from afd_plugin.connectors.npu.async_cam_runtime.async_cam_session "
+                "import PullCAMSession, PushCAMSession; "
+                "assert AsyncCAMGraphStartup(0, 1, 2).mode == 'eager'; "
+                "assert PullCAMSession.requires_drain; "
+                "assert not PushCAMSession.requires_drain"
+            ),
         ],
         capture_output=True,
         text=True,
@@ -126,6 +129,25 @@ def test_shared_failure_survives_compatibility_write_failure(monkeypatch):
         owners[-1].check_failure()
 
 
+@pytest.mark.parametrize(
+    "epochs",
+    [(1, 2), (1, None, 2, None), (None, None, None, None)],
+    ids=["conflicting", "conflicting-with-replacements", "no-survivors"],
+)
+def test_retirement_requires_one_shared_survivor_epoch(epochs):
+    owners = startup_world(1, len(epochs) - 1)
+    with ThreadPoolExecutor(max_workers=len(owners)) as pool:
+        tasks = [
+            pool.submit(
+                owner.confirm_retirement, epoch, startup_module.time.monotonic() + 3
+            )
+            for epoch, owner in zip(epochs, owners, strict=True)
+        ]
+        for task in tasks:
+            with pytest.raises(RuntimeError, match="retired session"):
+                task.result(timeout=4)
+
+
 def test_mixed_requested_modes_are_not_silently_downgraded():
     with pytest.raises(ValueError, match="same execution mode"):
         resolve_ffn_mode([full_plan(), FFNGraphPlan()])
@@ -142,6 +164,30 @@ def test_executor_error_reaches_all_attention_and_ffn_ranks(mode):
         and "unsupported FFN weights" in str(error)
         for error in errors
     ), errors
+
+
+@pytest.mark.parametrize(
+    ("attention_graph", "ffn_graph", "mode"),
+    [
+        (True, True, "full"),
+        (False, True, "full"),
+        (True, True, "eager"),
+        (False, False, "full"),
+    ],
+)
+def test_recovery_negotiates_graph_capability_and_ffn_plan(
+    attention_graph, ffn_graph, mode
+):
+    owners = startup_world(1, 1)
+    for owner, graph in zip(owners, [attention_graph, ffn_graph], strict=True):
+        owner.recovery = True
+        owner.graph_recovery = graph
+    errors = negotiate(owners, [None, full_plan(requested=mode)], ["wire"] * 2)
+    if attention_graph and ffn_graph and mode == "full":
+        assert errors == [None, None]
+        assert all(owner.mode == "full" for owner in owners)
+    else:
+        assert all("graph modes differ" in str(exc) for exc in errors)
 
 
 def test_whole_world_agrees_before_service_readiness():
@@ -242,6 +288,22 @@ def test_phase_requires_all_ranks_and_failure_wins_over_ready(monkeypatch, stage
         owners[-1].phase(stage)
     with pytest.raises(RuntimeError, match="peer failed"):
         owners[-1].service_ready()
+
+
+def test_probe_phase_waits_only_until_recovery_deadline(monkeypatch):
+    owner = startup_world()[0]
+    elapsed = 0.0
+
+    def sleep(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    clock = SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep)
+    monkeypatch.setattr(startup_module, "time", clock)
+    deadline = startup_module.POLL_SECONDS / 2
+    with pytest.raises(TimeoutError, match="deadline expired"):
+        owner.phase("probe", deadline)
+    assert elapsed == deadline
 
 
 def test_attention_waits_for_every_ffn_service(monkeypatch):
