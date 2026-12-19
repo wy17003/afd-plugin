@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""The AFD sentinel's independent RECOVER channel to its local TP1 worker."""
+"""The AFD sentinel's independent RECOVER channel to all local workers."""
 
 from __future__ import annotations
 
@@ -14,9 +14,10 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 from functools import partial
 from multiprocessing import Pipe
+from multiprocessing.connection import wait
 from multiprocessing.reduction import ForkingPickler
 from threading import Thread
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 if sys.platform == "win32":
     from multiprocessing.connection import PipeConnection as Connection
@@ -45,10 +46,12 @@ class RecoverCommand:
 class WorkerReply:
     command: RecoverCommand
     pid: int
-    phase: Literal["ACCEPTED", "PREPARED", "FAILED"]
+    phase: Literal["ACCEPTED", "CANCEL_ISSUED", "PREPARED", "FAILED"]
 
 
 class RecoveryWorker(Protocol):
+    rank: int
+
     def bind_afd_recovery(self, rank: int) -> None: ...
 
     @property
@@ -57,11 +60,13 @@ class RecoveryWorker(Protocol):
     def prepare_afd_recovery(
         self, command: RecoverCommand, accepted: Callable[[], None]
     ) -> None:
-        """Call accepted after fencing submissions. Return only after quiescing."""
+        """Acknowledge the CAM fence. TP workers drain later on the executor."""
         ...
 
 
-def _run_worker_control(worker: RecoveryWorker, rank: int, channel: Connection) -> None:
+def _run_worker_control(
+    worker: RecoveryWorker, rank: int, channel: Connection, cooperative: bool
+) -> None:
     pid = os.getpid()
     # A failed preparation never retries in place. The generation therefore
     # also sequences commands within this worker process.
@@ -94,25 +99,35 @@ def _run_worker_control(worker: RecoveryWorker, rank: int, channel: Connection) 
                     )
                     channel.send(WorkerReply(command, pid, "FAILED"))
                 else:
-                    channel.send(WorkerReply(command, pid, "PREPARED"))
+                    channel.send(
+                        WorkerReply(
+                            command, pid, "CANCEL_ISSUED" if cooperative else "PREPARED"
+                        )
+                    )
         except (EOFError, OSError):
             # The sentinel closed its end of the pipe.
             return
 
 
 def _start_worker_control(
-    worker: RecoveryWorker, rank: int, endpoint: bytes | Connection
+    worker: RecoveryWorker, rank: int, endpoints: tuple[bytes, ...] | Connection
 ) -> int:
-    channel = (
-        ForkingPickler.loads(endpoint) if isinstance(endpoint, bytes) else endpoint
-    )
+    # The MP broadcast must not unpickle another rank's one-use descriptor.
+    cooperative = isinstance(endpoints, tuple) and len(endpoints) > 1
+    if isinstance(endpoints, tuple):
+        index = worker.rank if cooperative else 0
+        if not 0 <= index < len(endpoints):
+            raise ValueError("invalid executor rank for AFD control")
+        channel = ForkingPickler.loads(endpoints[index])
+    else:
+        channel = endpoints
     # A successful startup probe must imply that the worker can receive
     # RECOVER. Bind its runner before the control thread or FFN loop starts.
     try:
         worker.bind_afd_recovery(rank)
         Thread(
             target=_run_worker_control,
-            args=(worker, rank, channel),
+            args=(worker, rank, channel, cooperative),
             name=f"AFDWorkerControl-{rank}",
             daemon=True,
         ).start()
@@ -125,35 +140,43 @@ def _start_worker_control(
 class AFDWorkerControlChannel:
     """Keep cancellation and acknowledgements off both ordinary RPC queues."""
 
-    def __init__(self, channel: Connection, pid: int) -> None:
-        self._channel = channel
-        self._pid = pid
+    def __init__(self, channels: dict[Connection, int]) -> None:
+        self._channels = channels
 
     @classmethod
     def bind(
-        cls, executor: Executor, rank: int, worker_pid: int
+        cls, executor: Executor, rank: int, worker_pids: tuple[int, ...]
     ) -> AFDWorkerControlChannel:
-        """Run a single setup RPC before the engine accepts any traffic.
-
-        vLLM MP broadcasts pickled arguments to an already spawned process.
-        Use the multiprocessing pipe reducer to transfer a one-use handle
-        (DupFd on Linux) instead of pickling a process-local descriptor.
-        The uni executor hands the endpoint to its own worker directly.
-        """
-        parent, child = Pipe()
-        local = worker_pid == os.getpid()
+        """Transfer one pipe per executor rank with one broadcast setup RPC."""
+        if not worker_pids or len(set(worker_pids)) != len(worker_pids):
+            raise ValueError("invalid AFD worker identities")
+        local = worker_pids == (os.getpid(),)
+        channels: dict[Connection, int] = {}
+        children: list[Connection] = []
         try:
-            endpoint = child if local else bytes(ForkingPickler.dumps(child))
-            pids = executor.collective_rpc(_start_worker_control, args=(rank, endpoint))
-            if pids != [worker_pid]:
+            for pid in worker_pids:
+                parent, child = Pipe()
+                channels[parent] = pid
+                children.append(child)
+            endpoints = (
+                children[0]
+                if local
+                else tuple(bytes(ForkingPickler.dumps(child)) for child in children)
+            )
+            pids = executor.collective_rpc(
+                _start_worker_control, args=(rank, endpoints)
+            )
+            if pids != list(worker_pids):
                 raise RuntimeError("unexpected AFD worker identity")
-            return cls(parent, worker_pid)
+            return cls(channels)
         except BaseException:
-            parent.close()
+            for parent in channels:
+                parent.close()
             raise
         finally:
-            if not local or parent.closed:
-                child.close()
+            if not local or any(parent.closed for parent in channels):
+                for child in children:
+                    child.close()
 
     def recover(
         self, command: RecoverCommand, accepted: Callable[[], None]
@@ -164,23 +187,50 @@ class AFDWorkerControlChannel:
         def collect() -> None:
             try:
                 command.remaining()
-                self._channel.send(command)
-                fenced = False
-                while self._channel.poll(command.remaining()):
-                    reply: WorkerReply = self._channel.recv()
-                    if reply.pid != self._pid or reply.command != command:
-                        continue
-                    command.remaining()
-                    if reply.phase == "ACCEPTED":
-                        if not fenced:
-                            fenced = True
-                            accepted()
-                    elif reply.phase == "PREPARED" and fenced:
-                        result.set_result(command.rank)
-                        return
-                    else:
-                        raise RuntimeError(f"rank {command.rank} failed to prepare")
-                raise TimeoutError(f"rank {command.rank} missing PREPARED")
+                # Dispatch to every reachable worker before waiting for any reply.
+                failure = None
+                for channel in self._channels:
+                    try:
+                        channel.send(command)
+                    except OSError as exc:
+                        failure = exc
+                if failure is not None:
+                    raise failure
+                remaining = set(self._channels)
+                fenced: set[Connection] = set()
+                terminal = "CANCEL_ISSUED" if len(remaining) > 1 else "PREPARED"
+                # wait returns a subset of its inputs. Typeshed also permits
+                # sockets and handles, and omits Windows PipeConnection.
+                wait_pipes = cast(
+                    Callable[[list[Connection], float], list[Connection]], wait
+                )
+                while remaining:
+                    readable = wait_pipes(list(remaining), command.remaining())
+                    if not readable:
+                        raise TimeoutError(f"rank {command.rank} missing {terminal}")
+                    for channel in readable:
+                        reply: WorkerReply = channel.recv()
+                        command.remaining()
+                        if (
+                            reply.pid != self._channels[channel]
+                            or reply.command != command
+                        ):
+                            continue
+                        if reply.phase == "ACCEPTED":
+                            if channel in fenced:
+                                continue
+                            fenced.add(channel)
+                            if len(fenced) == len(self._channels):
+                                accepted()
+                        elif reply.phase == terminal and channel in fenced:
+                            remaining.remove(channel)
+                        else:
+                            raise RuntimeError(
+                                f"rank {command.rank} worker {reply.pid} "
+                                "failed to prepare"
+                            )
+                command.remaining()
+                result.set_result(command.rank)
             except Exception as exc:
                 result.set_exception(exc)
 
@@ -188,4 +238,5 @@ class AFDWorkerControlChannel:
         return result
 
     def close(self) -> None:
-        self._channel.close()
+        for channel in self._channels:
+            channel.close()

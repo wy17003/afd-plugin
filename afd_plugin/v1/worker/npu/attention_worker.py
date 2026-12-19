@@ -121,6 +121,14 @@ class AFDNPUAttentionWorker(NPUWorker):
     ) -> None:
         recovery.prepare_afd_recovery(self, command, accepted)
 
+    def finish_afd_execution(
+        self, change_id: str, generation: int, deadline: float
+    ) -> int:
+        command = RecoverCommand(
+            change_id, generation, self.parallel_config.data_parallel_rank, deadline
+        )
+        return recovery.finish_afd_execution(self, command)
+
     def rebuild_afd_group(
         self, change_id: str, generation: int, host: str, port: int, deadline: float
     ) -> int:
@@ -180,6 +188,14 @@ class AFDNPUAttentionWorker(NPUWorker):
         try:
             with state.operation(runner.main_stream, dependencies=streams):
                 output = run()
+                # Preserve None: EngineCore uses it to broadcast sample_tokens.
+                # Drop non-empty old results only after native TP work ran.
+                if (
+                    state.tp_rank is not None
+                    and state.command is not None
+                    and output is not None
+                ):
+                    return _cancelled_output(state, session, self._afd_req_ids, output)
                 if isinstance(output, AsyncModelRunnerOutput):
                     return _RecoveryOutput(
                         output, state, runner.output_copy_stream, self._afd_req_ids

@@ -21,6 +21,12 @@ from vllm.v1.executor.uniproc_executor import UniProcExecutor  # noqa: E402
 from vllm.v1.outputs import KVConnectorOutput  # noqa: E402
 
 from afd_plugin.compat.patches.engine_core import _with_ffn_engine_init  # noqa: E402
+from afd_plugin.v1.fault_tolerance.engine_core_sentinel import (  # noqa: E402
+    AFDEngineCoreSentinel,
+)
+from afd_plugin.v1.fault_tolerance.worker_control_channel import (  # noqa: E402
+    AFDWorkerControlChannel,
+)
 
 WAIT = 10
 
@@ -150,6 +156,54 @@ def test_progress_is_independent_and_rebuild_waits_for_the_main_loop(engine):
     resumed = _reply(engine)
     assert resumed.call_id == FT_STATUS_CALL_ID
     assert resumed.result.result["status"] == "healthy"
+
+
+@pytest.mark.parametrize("replies", [[0, 1], [0], [1, 1], [False, 1]])
+def test_tp_fence_orders_both_executor_rpcs_and_requires_every_rank(
+    engine, monkeypatch, replies
+):
+    wire = []
+
+    def recover(command, accepted):
+        accepted()
+        future: Future[int] = Future()
+        future.set_result(command.rank)
+        return future
+
+    def broadcast(method, args, timeout):
+        wire.append((method, args))
+        return replies
+
+    monkeypatch.setattr(
+        AFDWorkerControlChannel,
+        "bind",
+        lambda *_: SimpleNamespace(recover=recover, close=lambda: None),
+    )
+    monkeypatch.setattr(engine.model_executor, "collective_rpc", broadcast)
+    engine.step_fn = lambda: ({}, True)
+    sentinel = AFDEngineCoreSentinel(engine, (101, 102), engine.output_queue, None)
+    engine.ft_sentinel.shutdown()
+    engine.ft_sentinel = sentinel
+    args = str(CHANGE), 0, time.monotonic() + WAIT
+    _recover(engine, args[-1])
+    assert engine.step_fn() == ({}, False)
+    sentinel.pause()
+    with pytest.raises(RuntimeError, match="not prepared"):
+        sentinel.rebuild(*args, "store", 12502)
+    if replies != [0, 1] or replies[0] is False:
+        with pytest.raises(RuntimeError, match="invalid AFD worker reply"):
+            sentinel.barrier(*args)
+        with pytest.raises(RuntimeError, match="not prepared"):
+            sentinel.rebuild(*args, "store", 12502)
+        return
+    assert sentinel.barrier(*args) == 1
+    assert sentinel.rebuild(*args, "store", 12502) == 1
+    assert wire == [
+        ("finish_afd_execution", args),
+        ("rebuild_afd_group", (*args[:2], "store", 12502, args[-1])),
+    ]
+    assert sentinel.resume(*args) == 1
+    assert engine.step_fn() == ({}, True)
 
 
 def test_only_live_adds_receive_an_abort_before_worker_acknowledgement(engine):

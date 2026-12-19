@@ -58,21 +58,35 @@ class AFDEngineCoreSentinel:
     def __init__(
         self,
         engine: EngineCoreProc,
-        worker_pid: int,
+        worker_pids: tuple[int, ...],
         attention_output_queue: AFDAttentionOutputQueue | None,
         replacement_id: str | None,
     ) -> None:
         self.engine = engine
         self.control = AFDWorkerControlChannel.bind(
-            engine.model_executor, engine.engine_index, worker_pid
+            engine.model_executor, engine.engine_index, worker_pids
         )
+        self._worker_count = len(worker_pids)
         self.attention_output_queue = attention_output_queue
         self._replacement_id = replacement_id
         self._generation = 0
         self._current: RecoverCommand | None = None
-        self._prepared: Future[int] | None = None
+        self._prepare_reply: Future[int] | None = None
         self._paused = False
         self._rebuilt = False
+        self._finished = False
+        if self._worker_count > 1:
+            # Linearize admission at entry to the complete native step, never
+            # between execute_model and sample_tokens. PAUSED_ALL still permits
+            # native cleanup-only batches once the main loop has paused.
+            step = engine.step_fn
+
+            def gated_step() -> tuple[dict[int, EngineCoreOutputs], bool]:
+                if self._current is not None and not self._paused:
+                    return {}, False
+                return step()
+
+            engine.step_fn = gated_step
 
     def shutdown(self) -> None:
         """Release the worker control channel before executor teardown."""
@@ -116,7 +130,7 @@ class AFDEngineCoreSentinel:
             if self.attention_output_queue is not None:
                 self.attention_output_queue.close()
 
-            self._prepared = self.control.recover(
+            self._prepare_reply = self.control.recover(
                 command, partial(self._push_status, command, "ACCEPTED")
             )
             # The pin has no FT_PAUSE request type. This local utility is
@@ -127,7 +141,7 @@ class AFDEngineCoreSentinel:
                     (client_idx, FT_STATUS_CALL_ID, "afd_pause", ()),
                 )
             )
-            return self._prepared
+            return self._prepare_reply
 
         self.engine._invoke_utility_method(
             RECOVER, start, UtilityOutput(call_id), partial(self._enqueue, client_idx)
@@ -176,10 +190,18 @@ class AFDEngineCoreSentinel:
         return command
 
     def barrier(self, change_id: str, generation: int, deadline: float) -> int:
-        self._match(change_id, generation, deadline)
-        if self._prepared is None or not self._prepared.done():
+        command = self._match(change_id, generation, deadline)
+        if self._prepare_reply is None or not self._prepare_reply.done():
             raise RuntimeError("AFD worker is not prepared")
-        return self._prepared.result()
+        self._prepare_reply.result()
+        self._prepare_reply = None
+        # This utility runs on the engine loop after the last complete step.
+        # The FIFO broadcast follows all its execute and sample RPCs, even on
+        # ranks that did not return inference output.
+        if self._worker_count > 1:
+            self._worker_rpc("finish_afd_execution", command)
+        self._finished = True
+        return command.rank
 
     def _worker_rpc(
         self, method: str, command: RecoverCommand, *args: str | int
@@ -190,18 +212,23 @@ class AFDEngineCoreSentinel:
             timeout=command.remaining(),
         )
         command.remaining()
-        if ranks != [command.rank] or type(ranks[0]) is not int:
+        expected = (
+            [command.rank]
+            if self._worker_count == 1
+            else list(range(self._worker_count))
+        )
+        if ranks != expected or any(type(rank) is not int for rank in ranks):
             raise RuntimeError(f"invalid AFD worker reply for {method}")
         return command.rank
 
     def rebuild(
         self, change_id: str, generation: int, deadline: float, host: str, port: int
     ) -> int:
-        self.barrier(change_id, generation, deadline)
-        assert self._current is not None
-        # Consume before entering the blocking RPC. A failed call stays fenced.
-        self._prepared = None
-        rank = self._worker_rpc("rebuild_afd_group", self._current, host, port)
+        command = self._match(change_id, generation, deadline)
+        if not self._finished:
+            raise RuntimeError("AFD worker is not prepared")
+        self._finished = False
+        rank = self._worker_rpc("rebuild_afd_group", command, host, port)
         self._rebuilt = True
         return rank
 

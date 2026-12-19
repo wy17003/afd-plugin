@@ -158,22 +158,29 @@ for unfinished requests after any queued results. Control messages continue
 to flow. The FFN daemon retains its ordinary queues.
 
 Each `EngineCoreProc` stores its `AFDEngineCoreSentinel` in `ft_sentinel`.
-The sentinel creates and owns one `AFDWorkerControlChannel` with a duplex
-pipe to the local TP1 worker. The uni executor passes the worker endpoint
-directly. The multiprocessing executor sends
-a one-use `DupFd` capability through the setup RPC after spawning its worker.
-A dedicated thread calls `prepare_afd_recovery(command, accepted)`. The
-worker calls `accepted()` after fencing old submissions and returns only
-when quiescent. The generation also sequences commands because each worker
-can prepare at most once per generation. The receiver checks the PID and
-command, sends progress via vLLM's status channel, and completes the original
-utility once. During engine shutdown, the AFD sentinel closes its end of
-the pipe before the executor stops. This releases the idle worker reader.
+The sentinel owns one duplex pipe per local Worker. One setup RPC transfers
+the endpoint directly for uni, or broadcasts a tuple of serialized one-use
+descriptors for mp. Each Worker opens only its executor rank's descriptor.
+The sentinel checks the ordered PID list against the executor at startup
+and closes all pipes before executor shutdown.
 
-An ordinary utility checks that each main loop has paused and drained old
-outputs. Only then does the manager initiate `rebuild_afd_group` through
-the normal executor RPC. The frontend waits for every rank before asking
-engines to resume. A failed round leaves HTTP admission closed.
+For Attention TP > 1 the sentinel stops new steps at the native step entry,
+never between forward and sampling. The channel sends the same command to
+all Workers before waiting on any of them. It matches the entire command
+and PID on each pipe, reports ACCEPTED after all old CAM submissions are
+fenced, and completes the utility after every Worker reports CANCEL_ISSUED.
+TP1 instead completes preparation on its control thread and reports PREPARED.
+Neither path waits on the blocked inference RPC to deliver cancellation.
+
+The ordinary `afd_pause` utility runs after the admitted step and pauses
+the scheduler. The existing manager barrier then runs the first of two
+multi-TP executor broadcasts, `finish_afd_execution`. FIFO ordering places
+it after all admitted execute/sample RPCs, even on non-output ranks.
+All ranks must finish device synchronization before the barrier succeeds.
+Only then may `rebuild_afd_group` consume preparation. Each broadcast
+requires exactly the ordered TP ranks and returns one EngineCore rank to
+the manager. Replacements only verify their new session. A failed or
+expired round leaves admission closed and cannot retry partial retirement.
 
 ## Registration lifecycle
 

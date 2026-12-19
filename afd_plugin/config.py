@@ -410,20 +410,45 @@ def validate_afd_config(
         validate_recovery_config(config)
 
 
-def validate_recovery_runtime(config: VllmConfig) -> None:
+def validate_recovery_runtime(config: VllmConfig, afd: AFDConfig) -> None:
     """Shared startup restrictions for the frontend and EngineCore."""
     parallel = config.parallel_config
+    extra = afd.connector_extra_config
+    width = _coerce_positive_int(
+        extra.get("attn_ranks_per_dp", 1), field_name="attn_ranks_per_dp"
+    )
     if (
         parallel._api_process_count != 1
-        or parallel.tensor_parallel_size != 1
+        or parallel.tensor_parallel_size != (width if afd.is_attention_server else 1)
         or parallel.data_parallel_size_local != parallel.data_parallel_size
         or parallel.enable_dbo
         or parallel.use_ubatching
         or not config.model_config.enforce_eager
     ):
         raise ValueError(
-            "AFD recovery requires a single frontend and local TP1 eager "
-            "without DBO or ubatching"
+            "AFD recovery requires a single frontend, local eager execution "
+            "without DBO or ubatching, matching Attention TP and FFN TP1"
+        )
+    if width == 1:
+        return
+    if afd.num_attention_ranks % width or _coerce_bool(
+        extra.get("ffn_mega_moe", False), field_name="ffn_mega_moe"
+    ):
+        raise ValueError("multi-TP recovery requires complete AsyncPush TP domains")
+    if afd.is_attention_server and (
+        parallel.distributed_executor_backend != "mp"
+        or parallel.nnodes_within_dp != 1
+        or parallel.pipeline_parallel_size != 1
+        or parallel.prefill_context_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
+        or parallel.use_sequence_parallel_moe
+        or config.scheduler_config.async_scheduling
+        or config.speculative_config is not None
+        or config.kv_transfer_config is not None
+    ):
+        raise ValueError(
+            "multi-TP recovery requires local mp, synchronous scheduling and "
+            "no PP, CP, SP MoE, speculative decoding or KV transfer"
         )
 
 

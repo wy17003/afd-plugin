@@ -63,7 +63,9 @@ checks. DSpark, Attention TP2 and FULL are not covered.
 These results cover cold starts. The experimental
 [fixed-slot recovery path](configuration.md#fixed-slot-recovery) supports
 same-slot A or F replacement only. Healthy workers keep their weights and
-native groups. Resizing and expert redistribution are unsupported.
+native groups. Multi-TP Attention admission is experimental and limited to
+eager AsyncPush with FFN TP1. Operator probes and CPU tests do not establish
+TP2 service recovery on A3. Resizing and expert redistribution are unsupported.
 The [unmatched receive test](../tests/npu/README.md#push-receive-cancellation)
 covers local polling only.
 

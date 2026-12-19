@@ -133,7 +133,7 @@ class AFDTopologyEndpoints:
         afd = parse_optional_afd_config(config)
         if afd is None or afd.role_rank_offset is None:
             return
-        validate_recovery_runtime(config)
+        validate_recovery_runtime(config, afd)
         # vLLM serve supplies AsyncLLM. Reuse its managed engine sockets.
         state.afd_topology_manager = await AFDTopologyManager.connect(
             afd,

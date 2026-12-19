@@ -264,7 +264,7 @@ def _cam_recovery(config: AFDConfig, vllm_config: VllmConfig) -> _CAMRecovery | 
     if "afd_recovery" not in (envs.VLLM_PLUGINS or ()):
         return None
     validate_recovery_config(config)
-    validate_recovery_runtime(vllm_config)
+    validate_recovery_runtime(vllm_config, config)
     return _CAMRecovery(str(UUID(config.change_id)) if config.change_id else None)
 
 

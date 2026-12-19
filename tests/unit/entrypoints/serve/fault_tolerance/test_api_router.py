@@ -24,6 +24,49 @@ from tests.unit.fakes.fault_tolerance import anyio_backend as anyio_backend
 pytestmark = pytest.mark.anyio
 
 
+@pytest.fixture
+def tp_service():
+    config = service_config()
+    config.additional_config["afd"].update(
+        num_attention_ranks=4, connector_extra_config={"attn_ranks_per_dp": 2}
+    )
+    config.parallel_config.tensor_parallel_size = 2
+    config.parallel_config.nnodes_within_dp = 1
+    config.parallel_config.distributed_executor_backend = "mp"
+    config.scheduler_config.async_scheduling = False
+    return config
+
+
+@pytest.mark.parametrize("role", ["attention", "ffn"])
+async def test_tp_width_does_not_change_frontend_engine_count(tp_service, role):
+    if role == "ffn":
+        afd = tp_service.additional_config["afd"]
+        del afd["dp_rank_offset"]
+        afd.update(role=role, ep_rank_offset=0)
+        tp_service.parallel_config.tensor_parallel_size = 1
+    async with await client_for(tp_service) as client:
+        assert (await client.get(f"/afd/changes/{CHANGE}")).status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("section", "key", "value"),
+    [
+        ("parallel_config", "distributed_executor_backend", "uni"),
+        ("parallel_config", "nnodes_within_dp", 2),
+        ("parallel_config", "use_sequence_parallel_moe", True),
+        ("scheduler_config", "async_scheduling", True),
+        ("connector_extra_config", "ffn_mega_moe", True),
+    ],
+)
+async def test_tp_rejects_uncoordinated_execution(tp_service, section, key, value):
+    if section == "connector_extra_config":
+        tp_service.additional_config["afd"][section][key] = value
+    else:
+        setattr(getattr(tp_service, section), key, value)
+    with pytest.raises(ValueError, match="multi-TP recovery"):
+        await client_for(tp_service)
+
+
 async def client_for(config, *, core=None):
     app = FastAPI()
 

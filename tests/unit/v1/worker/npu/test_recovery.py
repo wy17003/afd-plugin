@@ -108,7 +108,7 @@ def workers(monkeypatch):
     acl = SimpleNamespace(stream_abort=lambda handle: 0)
     monkeypatch.setitem(sys.modules, "acl", SimpleNamespace(rt=acl))
 
-    def make(*, receiver=False, replacement=None, bind=True):
+    def make(*, receiver=False, replacement=None, bind=True, tp_rank=None):
         connector = Connector()
         if receiver:
             worker = ffn.AFDNPUFFNWorker.__new__(ffn.AFDNPUFFNWorker)
@@ -151,7 +151,11 @@ def workers(monkeypatch):
         model.afd_config = SimpleNamespace(change_id=replacement)
         worker.device = "npu:0"
         worker.model_runner = model
-        worker.parallel_config = SimpleNamespace(data_parallel_rank=RANK)
+        worker.rank = tp_rank or 0
+        worker.parallel_config = SimpleNamespace(
+            data_parallel_rank=RANK,
+            tensor_parallel_size=2 if tp_rank is not None else 1,
+        )
         worker.synchronize_device = lambda: connector.events.append("sync")
         if bind:
             worker.bind_afd_recovery(RANK)
@@ -289,6 +293,82 @@ def test_attention_cancels_between_forward_and_sampling_and_rejects_late_output(
     assert runner.execute_model_state is None
     assert not runner.req_states.req_id_to_index
     assert worker.sample_tokens(None).result == "fresh"
+
+
+@pytest.mark.parametrize("before_forward", [True, False])
+def test_tp_cancel_preserves_paired_execution_until_ordered_finish(
+    workers, command, before_forward
+):
+    worker = workers.make(tp_rank=0)
+    runner = worker.model_runner
+    workers.acl.stream_abort = lambda _: pytest.fail("TP streams must drain naturally")
+    events = runner.connector.events
+    runner.execute_model = lambda _: events.append("forward")
+
+    def sample(_):
+        events.append("sample")
+        return SimpleNamespace(kv_connector_output="kv", sampled_token_ids=[[7]])
+
+    runner.sample_tokens = sample
+    step = SimpleNamespace(num_scheduled_tokens={"old": 1})
+    if before_forward:
+        prepare(worker, command)
+    assert worker.execute_model(step) is None
+    if not before_forward:
+        prepare(worker, command)
+    result = worker.sample_tokens(None)
+    assert (result.req_ids, result.kv_connector_output) == (["old"], "kv")
+    assert not getattr(result, "sampled_token_ids", None)
+    assert events.index("forward") < events.index("sample")
+    assert "copy" in events and "sync" not in events
+    with pytest.raises(RuntimeError, match="PREPARED"):
+        rebuild(worker, command)
+    args = command.change_id, command.generation, command.deadline
+    assert worker.finish_afd_execution(*args) == 0
+    assert events[-1] == "sync"
+    with pytest.raises(RuntimeError, match="matching cancellation"):
+        worker.finish_afd_execution(*args)
+    assert rebuild(worker, command) == 0
+    assert worker.sample_tokens(None).sampled_token_ids == [[7]]
+
+
+def test_tp_prepare_failure_cannot_skip_an_already_broadcast_forward(workers, command):
+    worker = workers.make(tp_rank=1)
+    runner = worker.model_runner
+
+    def fail():
+        raise RuntimeError("cancel copy failed")
+
+    runner.connector.session.issue_cancel_copy = fail
+    with pytest.raises(RuntimeError, match="cancel copy failed"):
+        prepare(worker, command)
+    assert (
+        worker.execute_model(SimpleNamespace(num_scheduled_tokens={"old": 1})) is None
+    )
+    with pytest.raises(RuntimeError, match="cancel copy failed"):
+        worker.finish_afd_execution(
+            command.change_id, command.generation, command.deadline
+        )
+    with pytest.raises(RuntimeError, match="PREPARED"):
+        rebuild(worker, command)
+
+
+def test_tp_finish_propagates_non_output_rank_execution_failure(workers, command):
+    worker = workers.make(tp_rank=1)
+    prepare(worker, command)
+
+    def fail(_):
+        raise RuntimeError("collective failed")
+
+    worker.model_runner.sample_tokens = fail
+    with pytest.raises(RuntimeError, match="collective failed"):
+        worker.sample_tokens(None)
+    with pytest.raises(RuntimeError, match="collective failed"):
+        worker.finish_afd_execution(
+            command.change_id, command.generation, command.deadline
+        )
+    with pytest.raises(RuntimeError, match="PREPARED"):
+        rebuild(worker, command)
 
 
 def test_receiver_exits_without_close_then_restarts_once_on_new_session(

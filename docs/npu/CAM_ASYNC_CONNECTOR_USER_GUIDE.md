@@ -322,7 +322,9 @@ actual vendor library path. Missing source operators fail startup.
 ## Current limitations
 
 - [Fixed-slot recovery](../configuration.md#fixed-slot-recovery) provides
-  experimental HTTP endpoints for TP1 eager AsyncPush and MegaPull.
+  experimental HTTP endpoints for eager AsyncPush and TP1 MegaPull.
+  For multi-TP Attention, keep all TP ranks in one service, use the local
+  mp executor and set the same Attention width on the TP1 FFN services.
   Rebuild both native components before following the
   [single-container recovery procedure](../../tests/npu/AFD_RECOVERY_A3.md).
   Keep rank totals and offsets fixed. Each survivor receives its own target;

@@ -336,7 +336,11 @@ With [NPU worker recovery](execution_platforms.md#npu-worker-recovery)
 bound, the Attention worker records the model and output-copy streams on
 the submitting thread, including dependent token-count and draft streams
 when used. It guards both execution and sampling because the executor
-may submit them separately. A delayed output keeps the original session
+may submit them separately. On multi-TP AsyncPush, a forward returning
+`None` still triggers native sampling. Refused CAM combines supply zeros
+while the normal model path submits the remaining matching TP collectives.
+An old sample is discarded and asynchronous storage stays alive through
+device synchronization. A delayed output keeps the original session
 identity. A cancelled step returns only the request IDs needed by the
 scheduler and any available KV completion data. A stale output cannot
 wait on a retired copy event. Recovery clears pending forward state and releases all

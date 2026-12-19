@@ -92,16 +92,25 @@ requires `torch_npu.npu.get_task_queue_enable()` to return zero. An enabled
 host queue could post old operations after a stream abort. Recovery leaves
 this setting unchanged.
 
-The worker fences execution and calls `session.stop_submitting()` before
+The worker calls `session.stop_submitting()` before
 acknowledging acceptance. Before issuing cancellation it emits the
 `afd.worker.cancel` Python audit event (change UUID, local EngineCore rank,
 monotonic deadline) and rechecks the deadline. A delayed control thread
 cannot issue a late copy or report preparation after expiry.
 The session's `issue_cancel_copy()` starts an
-asynchronous write and returns its dedicated stream. The control thread
-aborts each distinct busy or unconfirmed execution stream, excluding that
-copy stream. It waits for producers to leave, requires
-`session.wait_submissions_stopped(deadline)` to return true and rechecks
+asynchronous write and returns its dedicated stream.
+
+On TP1, Prepare also fences model execution, aborts each distinct busy or
+unconfirmed execution stream except the cancellation stream and finishes
+inline. With multiple Attention ranks, Prepare leaves already broadcast
+model work runnable, even when cancellation fails locally. It never aborts
+execution or HCCL streams. Only the ordered `finish_afd_execution` RPC
+fences the Worker. No control thread issues a compensating collective.
+The `afd.worker.tp` audit event exposes the phase, change ID and Worker at
+binding, successful device sync and session verification for A3 diagnostics.
+
+Both paths wait for producers to leave, require
+`session.wait_submissions_stopped(deadline)` to return true and recheck
 direct launch. After [Attention output waits](attention_runtime.md#failure-and-cleanup-behavior)
 or the [FFN receiver](ffn_runtime.md#failure-propagation-and-shutdown) exit,
 the worker synchronizes its device once. Preparation remains invalid until

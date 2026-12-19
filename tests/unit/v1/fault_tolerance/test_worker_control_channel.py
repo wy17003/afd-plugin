@@ -28,7 +28,8 @@ WAIT = 10
 class Worker:
     afd_generation = 0
 
-    def __init__(self, preparing, release):
+    def __init__(self, preparing, release, rank=0):
+        self.rank = rank
         self.preparing = preparing
         self.release = release
 
@@ -37,10 +38,10 @@ class Worker:
         assert unblock.wait(WAIT)
 
     def bind_afd_recovery(self, rank):
-        self.rank = rank
+        self.engine = rank
 
     def prepare_afd_recovery(self, command, accepted):
-        assert command.rank == self.rank
+        assert command.rank == self.engine
         accepted()
         self.preparing.set()
         if not self.release.wait(WAIT):
@@ -55,51 +56,59 @@ def _worker_main(connection, worker, blocked, unblock):
 
 
 class Executor:
-    def __init__(self, worker, connection):
+    def __init__(self, worker, connections):
         self.worker = worker
-        self.connection = connection
+        self.connections = connections
 
     def collective_rpc(self, method, args):
-        if self.connection is None:
+        if not self.connections:
             return [method(self.worker, *args)]
-        self.connection.send_bytes(pickle.dumps((method, args)))
-        assert self.connection.poll(WAIT)
-        return self.connection.recv()
+        message = pickle.dumps((method, args))
+        for connection in self.connections:
+            connection.send_bytes(message)
+        results = []
+        for connection in self.connections:
+            assert connection.poll(WAIT)
+            results.extend(connection.recv())
+        return results
 
 
-@pytest.fixture(params=["uni", "mp"])
+@pytest.fixture(params=[0, 1, 2], ids=["uni", "mp", "tp2"])
 def blocked_executor(request):
     ctx = multiprocessing.get_context("spawn")
-    blocked, unblock, preparing, release = (ctx.Event() for _ in range(4))
-    worker = Worker(preparing, release)
-    process = None
-    parent = None
-    pid = os.getpid()
-    if request.param == "mp":
-        parent, child = ctx.Pipe()
-        process = ctx.Process(
-            target=_worker_main, args=(child, worker, blocked, unblock)
-        )
-        process.start()
-        child.close()
-        assert process.pid is not None
-        pid = process.pid
-    executor = Executor(worker, parent)
-    control = AFDWorkerControlChannel.bind(executor, 1, pid)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        if process is None:
-            pool.submit(
-                executor.collective_rpc, Worker.execute_model, (blocked, unblock)
+    unblock, release = ctx.Event(), ctx.Event()
+    blocked, preparing, parents, processes = [], [], [], []
+    for rank in range(request.param or 1):
+        blocked.append(ctx.Event())
+        preparing.append(ctx.Event())
+        worker = Worker(preparing[-1], release, rank)
+        if request.param:
+            parent, child = ctx.Pipe()
+            process = ctx.Process(
+                target=_worker_main, args=(child, worker, blocked[-1], unblock)
             )
+            process.start()
+            child.close()
+            parents.append(parent)
+            processes.append(process)
+    executor = Executor(worker, parents)
+    pids = tuple(process.pid for process in processes) or (os.getpid(),)
+    with ThreadPoolExecutor(max_workers=1) as pool:
         try:
-            assert blocked.wait(WAIT)
-            yield control, preparing, release
+            control = AFDWorkerControlChannel.bind(executor, 1, pids)
+            if not processes:
+                pool.submit(
+                    executor.collective_rpc, Worker.execute_model, (blocked[0], unblock)
+                )
+            try:
+                assert all(event.wait(WAIT) for event in blocked)
+                yield control, preparing, release
+            finally:
+                control.close()
         finally:
             release.set()
-            control.close()
             unblock.set()
-            if process is not None:
-                assert parent is not None
+            for parent, process in zip(parents, processes, strict=True):
                 parent.close()
                 process.join(WAIT)
                 assert process.exitcode == 0
@@ -111,7 +120,7 @@ def test_worker_binding_failure_stops_startup():
 
     worker = SimpleNamespace(bind_afd_recovery=unsupported)
     with pytest.raises(RuntimeError, match="unsupported connector"):
-        AFDWorkerControlChannel.bind(Executor(worker, None), 0, os.getpid())
+        AFDWorkerControlChannel.bind(Executor(worker, None), 0, (os.getpid(),))
 
 
 def test_blocked_rpc_cannot_delay_recover_or_either_acknowledgement(blocked_executor):
@@ -119,7 +128,7 @@ def test_blocked_rpc_cannot_delay_recover_or_either_acknowledgement(blocked_exec
     accepted = Event()
     command = RecoverCommand(str(CHANGE), 0, 1, time.monotonic() + WAIT)
     result = control.recover(command, accepted.set)
-    assert preparing.wait(WAIT)
+    assert all(event.wait(WAIT) for event in preparing)
     assert accepted.wait(WAIT)
     assert not result.done()
     release.set()
@@ -131,7 +140,7 @@ def test_wrong_generation_cannot_cancel_the_current_session(blocked_executor):
     command = RecoverCommand(str(CHANGE), 1, 1, time.monotonic() + WAIT)
     with pytest.raises(RuntimeError, match="rank 1"):
         control.recover(command, Event().set).result(WAIT)
-    assert not preparing.is_set()
+    assert not any(event.is_set() for event in preparing)
 
 
 def test_stale_replies_cannot_mask_the_active_workers_failure():
@@ -139,7 +148,7 @@ def test_stale_replies_cannot_mask_the_active_workers_failure():
     with channel, peer:
         pid = os.getpid()
         command = RecoverCommand(str(CHANGE), 2, 1, time.monotonic() + WAIT)
-        control = AFDWorkerControlChannel(channel, pid)
+        control = AFDWorkerControlChannel({channel: pid})
         result = control.recover(command, Event().set)
         assert peer.poll(WAIT) and peer.recv() == command
         peer.send(WorkerReply(command, pid, "ACCEPTED"))
@@ -170,7 +179,7 @@ def test_accepted_cannot_extend_the_deadline(monkeypatch):
     )
     channel, peer = multiprocessing.Pipe()
     with channel, peer:
-        result = AFDWorkerControlChannel(channel, pid).recover(command, accepted)
+        result = AFDWorkerControlChannel({channel: pid}).recover(command, accepted)
         assert peer.poll(WAIT) and peer.recv() == command
         peer.send(WorkerReply(command, pid, "ACCEPTED"))
         peer.send(WorkerReply(command, pid, "PREPARED"))

@@ -74,9 +74,17 @@ Keep `change_id` unset for normal cold starts. Do not configure the retired
 vLLM loads the endpoints only when its plugin allowlist explicitly includes
 `afd_recovery` (for example, `VLLM_PLUGINS=ascend,afd,afd_recovery`). They use the
 existing service HTTP port. The intended deployment uses `--api-server-count 1`,
-two Attention and two FFN services with TP1, eager execution, local `uni`
-or `mp` executors, native vLLM fault tolerance disabled,
-and no DBO or ubatching. Use the existing AFD rank offsets and role totals.
+two Attention and two FFN services, eager execution, native vLLM fault
+tolerance disabled, and no DBO or ubatching. TP1 supports local `uni` or
+`mp` executors. FFN remains TP1 with EP.
+
+For experimental multi-TP Attention use AsyncPush, a complete local TP
+domain per EngineCore, `--distributed-executor-backend mp` and
+`--no-async-scheduling`. Disable PP, CP, SP MoE, speculation and KV transfer.
+Set `connector_extra_config.attn_ranks_per_dp` to the Attention TP width on
+both roles. The Attention offset counts DP replicas, not devices:
+`CAM rank = (dp_rank_offset + local DP rank) × TP + TP rank`.
+Keep offsets, widths and global role totals fixed on restart.
 The launcher owns membership, validates full rank coverage and serializes rounds.
 
 Restrict access to `/afd/topology` and `/afd/changes/` to Motor at the

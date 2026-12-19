@@ -548,26 +548,33 @@ def _install_afd_recovery(self) -> None:
     )
 
     validate_recovery_config(afd)
-    validate_recovery_runtime(config)
+    validate_recovery_runtime(config, afd)
     parallel = config.parallel_config
-    if parallel.enable_fault_tolerance or parallel.world_size != 1:
+    if (
+        parallel.enable_fault_tolerance
+        or parallel.world_size != parallel.tensor_parallel_size
+    ):
         raise ValueError(
-            "AFD recovery requires one Worker per engine and native FT disabled"
+            "AFD recovery requires a local TP domain and native FT disabled"
         )
     executor = self.model_executor
     if isinstance(executor, MultiprocExecutor):
-        (worker,) = executor.workers
-        pid = worker.proc.pid
-        if worker.rank != 0 or pid is None:
-            raise RuntimeError("invalid AFD worker identity")
-    elif isinstance(executor, UniProcExecutor):
-        pid = os.getpid()
+        pids: list[int] = []
+        for index, worker in enumerate(executor.workers):
+            pid = worker.proc.pid
+            if worker.rank != index or pid is None:
+                raise RuntimeError("invalid AFD worker identity")
+            pids.append(pid)
+        if len(pids) != parallel.world_size:
+            raise ValueError("AFD recovery requires all TP workers on this host")
+    elif isinstance(executor, UniProcExecutor) and parallel.world_size == 1:
+        pids = [os.getpid()]
     else:
         raise ValueError("AFD recovery requires a local uni or mp executor")
     output_queue = AFDAttentionOutputQueue() if afd.is_attention_server else None
     sentinel = AFDEngineCoreSentinel(
         self,
-        worker_pid=pid,
+        worker_pids=tuple(pids),
         attention_output_queue=output_queue,
         replacement_id=afd.change_id,
     )

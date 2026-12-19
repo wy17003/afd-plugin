@@ -394,7 +394,9 @@ for capture-address reuse and eager-cache regression coverage.
 ## CAM session recovery
 
 An explicit [recovery configuration](../../configuration.md#fixed-slot-recovery)
-selects TP1 eager execution for AsyncPush or MegaPull. The opt-in applies to
+selects eager AsyncPush or TP1 eager MegaPull. Multi-TP Attention requires
+AsyncPush on both roles; Pull's local cancellation exception could skip
+a peer's pending collective. The opt-in applies to
 all ranks in the same world. Independently numbered Attention services also
 run a startup transfer on a cold start. A replacement defers its probe until
 the receiver is running on every FFN rank.
