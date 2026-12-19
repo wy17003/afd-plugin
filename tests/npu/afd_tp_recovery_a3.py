@@ -26,9 +26,14 @@ else:
     from afd_async_common import MIB, HarnessConfig, NativeHarness, validate_config
     from afd_recovery_a3 import CANN_ENV, RESULTS, config_environment, save
 
-CASES = ("cam", "matched", "event", "asymmetric")
+ABORT_CASES = ("cam", "matched", "event", "asymmetric", "busy-matched")
+DRAIN_CASES = ("cancel-cam", "cancel-matched", "cancel-event", "delayed", "gather")
+CASES = ABORT_CASES + DRAIN_CASES
 TP_RANKS = (0, 1)
 PROBE_ROUNDS = 8
+GATHER_LENGTHS = (7, 7)
+DEFAULT_PAYLOAD_MB = 256
+MAX_PAYLOAD_MB = 1024
 SCRIPT = Path(__file__).resolve()
 MOUNT = f"/opt/afd-plugin/tests/npu/{SCRIPT.name}"
 CLEANUP_TIMEOUT = 30
@@ -77,19 +82,83 @@ def check_tp(h: NativeHarness, group, step: int) -> None:
     trace("checked", step=step, reduced=sum(values), gathered=values)
 
 
-def interrupt(h: NativeHarness, group, control, case: str, payload_mb: int) -> dict:
+def cancel_execution(h: NativeHarness, case: str, stream, work) -> tuple:
     from afd_plugin.v1.worker.npu.recovery_streams import abort_recovery_streams
 
+    h.session.stop_submitting()
+    start = time.monotonic_ns()
+    cancel = h.session.issue_cancel_copy()
+    issued = time.monotonic_ns()
+    busy = not stream.query()
+    queried = time.monotonic_ns()
+    # T4 must catch a pending collective, not just a busy execution stream.
+    tp_pending = not work.is_completed() if case == "busy-matched" else None
+    before_abort = time.monotonic_ns()
+    aborted = abort_recovery_streams([stream], cancel) if case in ABORT_CASES else set()
+    end = time.monotonic_ns()
+    timing = {
+        "copy_enqueue_ns": issued - start,
+        "stream_query_ns": queried - issued,
+        "busy_after_copy": busy,
+        "tp_pending_before_abort": tp_pending,
+        "abort_helper_ns": end - before_abort if case in ABORT_CASES else None,
+    }
+    trace("cancel_issued", aborted=sorted(aborted), **timing)
+    return cancel, aborted, timing
+
+
+def match_delayed_peer(h: NativeHarness, group, control, marker, work, data):
+    # TP0 must not wait for device completion before TP1 can submit its side.
+    if h.rank == 0:
+        if work.is_completed():
+            raise RuntimeError("TP0 work completed without a matching peer")
+        trace("waiting_for_peer")
+    else:
+        trace("wait_combine_exit")
+        marker.synchronize()
+        trace("combine_exited")
+    # Both copies have been issued and TP1's Combine has exited. Only the
+    # original execution path submits TP1's matching work, never a probe.
+    h.dist.barrier(group=control)
+    if h.rank == 1:
+        trace("submit_delayed_tp")
+        work = h.dist.all_reduce(data, group=group, async_op=True)
+        trace("delayed_tp_submitted")
+        work.wait()
+    return work
+
+
+def interrupt(h: NativeHarness, group, control, case: str, payload_mb: int) -> dict:
     torch = h.torch
     stream = torch.npu.current_stream()
-    receive = case in ("cam", "event") or (case == "asymmetric" and h.rank == 1)
-    collective = case in ("matched", "event") or (case == "asymmetric" and h.rank == 0)
+    scenario = case.removeprefix("cancel-")
+    staggered = scenario in ("asymmetric", "delayed")
+    receive = scenario in ("cam", "event", "gather") or (staggered and h.rank == 1)
+    reduce = scenario in ("matched", "busy-matched", "event") or (
+        staggered and h.rank == 0
+    )
     # Allocate before the unmatched receive; never allocate the collective input
     # or perform a host read behind a blocked device operation.
-    if collective:
+    data = gathered = None
+    if reduce or case == "delayed":
         data = torch.full(
             (payload_mb * MIB // 4,), h.rank + 1, device=h.device, dtype=torch.float32
         )
+    if case == "gather":
+        # Non-SP restore gathers equal-size rank-local rows along dimension 0.
+        gathered = torch.empty(
+            (sum(h.config.lengths), h.config.hidden_size),
+            device=h.device,
+            dtype=h.dtype,
+        )
+        # Warm the precise BF16 path before blocking the stream. Leave distinct
+        # nonzero rows in the destination so a skipped write cannot pass.
+        sample = torch.full_like(gathered[: h.config.lengths[h.rank]], h.rank + 1)
+        h.dist.all_gather_into_tensor(gathered, sample, group=group)
+        for rank, rows in enumerate(gathered.cpu().chunk(len(TP_RANKS))):
+            if not (rows == rank + 1).all().item():
+                raise AssertionError("invalid baseline AllGather row order")
+        trace("gather_ready", shape=list(gathered.shape))
     torch.npu.synchronize()
     h.dist.barrier(group=control)
     marker = work = output = None
@@ -102,25 +171,35 @@ def interrupt(h: NativeHarness, group, control, case: str, payload_mb: int) -> d
         trace("launch_combine")
         output = h.operations[name](*arguments)
         marker.record()
-    if collective:
-        trace("submit_tp")
-        work = h.dist.all_reduce(data, group=group, async_op=True)
+    if reduce or case == "gather":
+        trace("submit_tp", op="all_reduce" if reduce else "all_gather_into_tensor")
+        if reduce:
+            work = h.dist.all_reduce(data, group=group, async_op=True)
+        else:
+            if output is None:
+                raise RuntimeError("AllGather requires a submitted Combine")
+            work = h.dist.all_gather_into_tensor(
+                gathered, output.contiguous(), group=group, async_op=True
+            )
         trace("tp_submitted")
         # Mirror a synchronous collective's dependency on the execution stream.
         work.wait()
-    trace("armed", receive=receive, collective=collective)
+    trace("armed", receive=receive, collective=work is not None)
     h.dist.barrier(group=control)
     pending = {
         "combine": not marker.query() if marker is not None else None,
         "tp": not work.is_completed() if work is not None else None,
         "execution": not stream.query(),
     }
-    trace("cancel_begin", pending=pending)
-    h.session.stop_submitting()
-    cancel = h.session.issue_cancel_copy()
-    aborted = abort_recovery_streams([stream], cancel)
+    trace("cancel_begin", pending=pending, abort_enabled=case in ABORT_CASES)
+    cancel, aborted, timing = cancel_execution(h, case, stream, work)
+    if case == "delayed":
+        work = match_delayed_peer(h, group, control, marker, work, data)
     trace("device_sync_begin", pending=pending, aborted=sorted(aborted))
+    start = time.monotonic_ns()
     torch.npu.synchronize()
+    timing["device_sync_ns"] = time.monotonic_ns() - start
+    trace("device_sync_end", device_sync_ns=timing["device_sync_ns"])
     if not stream.query() or not cancel.query():
         raise RuntimeError("stream still busy after device synchronization")
     if work is not None:
@@ -129,11 +208,38 @@ def interrupt(h: NativeHarness, group, control, case: str, payload_mb: int) -> d
         # HCCL also reports is_completed() on exceptions.
         if not work.is_success():
             raise RuntimeError("old TP work failed")
-    # Keep all buffers alive until the fence. An aborted marker need not fire.
-    del output
-    hit = False not in pending.values() and stream.npu_stream in aborted
+    hit = False not in pending.values()
+    if case in DRAIN_CASES:
+        # Unlike an aborted stream, a drained stream must execute its marker
+        # and preserve the defined output of each submitted operation.
+        if receive and (
+            marker is None or not marker.query() or torch.count_nonzero(output).item()
+        ):
+            raise AssertionError("cancelled Combine did not finish with zero rows")
+        if gathered is not None and torch.count_nonzero(gathered).item():
+            raise AssertionError("AllGather did not restore the cancelled zero rows")
+        if data is not None and not (data == sum(r + 1 for r in TP_RANKS)).all().item():
+            raise AssertionError("old AllReduce produced incorrect values")
+        trace(
+            "old_outputs_checked",
+            combine=receive,
+            gather=gathered is not None,
+            reduce=data is not None,
+        )
+    else:
+        hit = hit and stream.npu_stream in aborted
+        if case == "busy-matched":
+            hit = (
+                hit and timing["tp_pending_before_abort"] and timing["busy_after_copy"]
+            )
     trace("drained", hit=hit)
-    return {"rank": h.rank, "pending": pending, "aborted": sorted(aborted), "hit": hit}
+    return {
+        "rank": h.rank,
+        "pending": pending,
+        "aborted": sorted(aborted),
+        "timing": timing,
+        "hit": hit,
+    }
 
 
 def worker(config: HarnessConfig, args: argparse.Namespace) -> None:
@@ -155,6 +261,11 @@ def worker(config: HarnessConfig, args: argparse.Namespace) -> None:
         trace("cam_checked")
         local: dict = {"rank": h.rank}
         if h.rank in TP_RANKS:
+            # Keep first-time ACL loading out of the cancel-to-abort window.
+            import acl
+
+            if args.case in ABORT_CASES and not callable(acl.rt.stream_abort):
+                raise RuntimeError("acl.rt.stream_abort is unavailable")
             with h.torch.npu.stream(h.torch.npu.Stream(device=h.device)):
                 check_tp(h, group, 0)
                 before = tp_identity(h, group)
@@ -248,6 +359,7 @@ def run(args: argparse.Namespace) -> int:
     (out / "docker.txt").write_text(shlex.join(cmd) + "\n")
     report = {
         "case": args.case,
+        "abort_enabled": args.case in ABORT_CASES,
         "devices": args.devices,
         "timeout": args.timeout,
         "payload_mb": args.payload_mb,
@@ -265,8 +377,12 @@ def run(args: argparse.Namespace) -> int:
         report["exit_code"] = result.returncode
         if result.returncode == 0:
             evidence = json.loads((out / "evidence.json").read_text())
-            hits = [evidence["ranks"][rank]["hit"] for rank in TP_RANKS]
-            report["status"] = "passed" if all(hits) else "inconclusive"
+            ranks = [evidence["ranks"][rank] for rank in TP_RANKS]
+            report["hit_ranks"] = [r["rank"] for r in ranks if r["hit"]]
+            report["aborted_ranks"] = [r["rank"] for r in ranks if r["aborted"]]
+            report["status"] = (
+                "passed" if all(r["hit"] for r in ranks) else "inconclusive"
+            )
     except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
         report["status"] = (
             "timeout" if isinstance(exc, subprocess.TimeoutExpired) else "interrupted"
@@ -294,22 +410,29 @@ def main() -> int:
         "--timeout", type=int, default=240, help="Container deadline (s)"
     )
     parser.add_argument(
-        "--payload-mb", type=int, default=256, help="FP32 AllReduce MiB"
+        "--payload-mb",
+        type=int,
+        help="FP32 AllReduce MiB (busy-matched: 1024; else 256)",
     )
     parser.add_argument("--image-record", type=Path, help="Section 6.4 image.txt")
     parser.add_argument("--out", type=Path, help="New per-case directory")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
+    if args.payload_mb is None:
+        args.payload_mb = (
+            MAX_PAYLOAD_MB if args.case == "busy-matched" else DEFAULT_PAYLOAD_MB
+        )
     if not re.fullmatch(r"[0-9]+(,[0-9]+){3}", args.devices):
         parser.error("provide four comma-separated DIE indices")
     args.devices = tuple(map(int, args.devices.split(",")))
     if (
         len(set(args.devices)) != 4
         or args.timeout <= 0
-        or not 1 <= args.payload_mb <= 1024
+        or not 1 <= args.payload_mb <= MAX_PAYLOAD_MB
     ):
         parser.error("use distinct DIEs, a positive timeout and a 1..1024 MiB payload")
     config = HarnessConfig(
+        lengths=GATHER_LENGTHS if args.case == "gather" else HarnessConfig.lengths,
         dtype="bf16",
         dynamic_quant=1,
         cancel_receives=True,
@@ -324,7 +447,7 @@ def main() -> int:
         parser.error("--dry-run is only valid for run")
     if args.action == "inside":
         config_environment("eth0", args.devices)
-        os.environ["HCCL_BLOCKING_WAIT"] = "0"
+        os.environ["TORCH_HCCL_BLOCKING_WAIT"] = "0"
         os.execvp(
             "torchrun",
             [
