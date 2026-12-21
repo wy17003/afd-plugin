@@ -1,5 +1,7 @@
 # 在 A3 上验证 DeepSeek-V4-Flash 的 AFD 独立恢复
 
+**D5 双端 DS/CS 算子取证直接执行[第 6.18 节](#618-d5双端-dscs-算子取证)，无需重建镜像或启动服务。**
+
 **AsyncPush FULL 图恢复执行第 6.10 节；debug11 之后的四项 TP2 补测直接执行第 6.11 节。**
 
 **Attention TP2 服务验收执行第 6.6 节；只补测真实模型 rank 进度不一致时，执行第 6.7 节。** 第 6.5 节是独立的算子预研，前面的 TP1 操作仅供单独复现。
@@ -1187,10 +1189,73 @@ python3 "$EVIDENCE" "$OUT/h8/01-stream-F1" | tee "$OUT/h8.recheck.json"
 2. 发送或接收进程异常退出时，已提交写如何完成或不可逆撤销？失败如何通知存活 Worker？哪些错误意味着不能再复用设备或原生组？
 3. `MTE3_S`、算子返回、发送端 `torch.npu.synchronize()` 和旧组销毁分别保证源缓冲可复用、目标可见或跨代隔离中的哪一项？是否有故障路径适用的完成确认接口？
 
-明确覆盖上述故障路径且满足隔离要求时，按适用版本记录依据。若明确不支持，停止该组合的安全放行，评估底层正式支持的映射保留或撤销能力。若说明不足，仅在能取得下述事件时安排双端算子验证，不重复 H6/H8 服务轮次：
+明确覆盖上述故障路径且满足隔离要求时，按适用版本记录依据。若明确不支持，停止该组合的安全放行，评估底层正式支持的映射保留或撤销能力。等待答复期间可先做第 6.18 节的可观测行为取证。若依靠实验判定跨代隔离，仍需取得下述事件，不重复 H6/H8 服务轮次：
 
 - 分别覆盖 A → F 的 DS（包括零 token 头）和 F → A 的 CS。保留正常对照，分别在有可确认的在途写时终止目标端或发送端。按旧 epoch、源/目标 DIE、映射身份、偏移和事务关联提交、远端完成或不可逆撤销、解除映射及首次复用。不得用已释放地址主动探测。
 - 对每条旧写核对时间误差上界：写入在相应映射失效前完成，或传输层可证明失效时已阻断旧访问且复用后不能落入新对象。发现跨代写入即失败。未命中竞态、缺事件、仅有本地同步或采样摘要均记为证据不足。若只能确定存活端旧组的销毁时间，不据此给被杀端判通过。
+
+### 6.18 D5：双端 DS/CS 算子取证
+
+本节可先于厂商答复执行。用[独立探针](afd_peer_loss_a3.py)观察目标端或发送端被杀时的发布、取消和排空，不重跑 H6/H8。每例一个隔离容器，一次正常对照和一次条件注入。复用 debug12 的 Push-only 镜像、原生算子和 `NativeHarness`，只读挂载新启动器和探针。不加载权重，不启动服务，不换代、重建组或复用窗口。
+
+**准备。** 在原 A3 宿主机同步本次提交。核对镜像及驱动环境，确认目标 DIE 空闲并独占。以下命令只预演，不启动容器。设备按物理 ID 递增，映射到同序 rank；实测前保存固件、驱动、CANN、HCCL 版本和互连信息。
+
+```bash
+cd /home/cyz/afd-plugin-a3-step21
+set -euo pipefail
+umask 077
+test -z "$(git status --porcelain)"
+ID=sha256:11c7b8912a7a291dab7fe56c6dcc5898befbae8f15292dea70db5278337cfed9
+REV=489900b19bc526975fdaac79b8311d5a74134934
+test "$(docker image inspect "$ID" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$REV"
+mkdir -p afd-results
+OUT=$(mktemp -d "$PWD/afd-results/d5.XXXXXXXX")
+echo "OUT=$OUT"
+git rev-parse HEAD | tee "$OUT/commit.txt"
+echo "$ID $REV" | tee "$OUT/image.txt"
+docker ps
+npu-smi info | tee "$OUT/devices.before.txt"
+probe=(python3 -u tests/npu/afd_tp_recovery_a3.py run
+       --image-record "$OUT/image.txt" --timeout 240)
+for c in ds-target cs-source ds-source cs-target ds-empty-target ds-empty-source; do
+    dies=0,1
+    if [[ "$c" == ds-empty-* ]]; then dies=0,1,2; fi
+    "${probe[@]}" --case "$c" --devices "$dies" --out "$OUT/$c" --dry-run
+done
+```
+
+| 顺序 / `case` | 通信与进度见证 | 条件命中后被杀的 rank | 仍可观察 |
+| --- | --- | --- | --- |
+| 1 · `ds-target` | A0 → F0，F0 见证 | 1 / F0 | A 的尾事件、Cancel 与设备同步；无法再观察 F0 窗口 |
+| 2 · `cs-source` | F0 → A0，A0 见证 | 1 / F0 | A 的 CS 发布与载荷 |
+| 3 · `ds-source` | A0 → F0，F0 见证 | 0 / A0 | F 的 DS 头、载荷与索引 |
+| 4 · `cs-target` | F0 → A0，A0 见证 | 0 / A0 | F 的尾事件、Cancel 与设备同步 |
+| 5 · `ds-empty-target` | A0 → F0 + F1，F0 见证 | 2 / F1 | A 和 F0；F1 仅有正常对照 |
+| 6 · `ds-empty-source` | 同上 | 0 / A0 | F0 的完整路径和 F1 的零 token 头 |
+
+**单例实测。** 先执行第 1 例。每次只按表改 `c` 和 `dies`，前四例用 `0,1`，末两例用 `0,1,2`。检查结果及设备健康后再手工执行下一例，每例使用新目录。不要并发或循环注入。
+
+```bash
+c=ds-target
+dies=0,1
+rc=0
+"${probe[@]}" --case "$c" --devices "$dies" --out "$OUT/$c" || rc=$?
+echo "exit=$rc"
+cat "$OUT/$c/summary.json"
+npu-smi info | tee "$OUT/$c/devices.after.txt"
+```
+
+**触发与边界。** A、F 各 TP1；32768 行、隐藏维度 2048、top-k 1。DS 发送动态量化的全 1 输入（约 65 MiB，另有索引和头），CS 使用合法单专家批次元数据及 128 MiB BF16 全 1 载荷。DS 不能传空批次，故另用 1A2F 把全部 token 路由到 F0，让 F1 只收零 token 元数据。先对照 Eager 预热与正常 Replay 的发布和完整有效数据；全员同步的空闲期只清理接收端自有布局，排除旧值。
+
+- 父进程独立托管本轮子进程。观察端就绪后仅提交一次单算子 Replay。接收端本地看到与对照一致的首 32 字节且随后读取的 ready 仍为 0，发送端再确认图尾 Event pending，时间顺序成立才向指定子进程发 SIGKILL。无后置延迟算子。未命中不注入，正常排空并对照。空目标两例的 `other_destination` 只证明同一 DS 的 F0 路径有进度，不能证明 F1 头部写入已提交。
+- 发信号后立即通知存活端停止提交、复制 Cancel 字并做本地设备同步。父进程核对被杀子进程退出码 `-9`，确认存活端全体同步完成后，仍存活的接收端才做两次完整本地采样。注入后不调用跨端 collective，不主动销毁旧组，不读取故障端地址。探针持有组和图至采样结束，随后退出隔离进程。这里不验证生产退组或新分配。
+- 观察、Event 查询、发信号、进程退出和设备资源撤销是不同事件。首块出现不表示其余块仍在途，Event pending 不等于远端写未完成，`reaped` 是父进程确认退出的时刻。D2H 非原子，两次摘要相同也不能排除同值写、瞬态变化或更晚的写。rank 0 兼任测试进程组 Store 所有者，关联日志时单列断连与设备错误。
+
+**判读和回传。** 保存整个 `$OUT`（包括异常与未命中），按故障时间另附宿主机设备日志。不要把本节计入服务恢复成功率。
+
+- `summary.json` 的 `observed`（退出码 0）只表示命中上述触发条件、被杀进程身份与退出码符合预期、存活端同步和可采样检查完成。检查 `timing` 的查询至发信号间隔、信号后及 Cancel 复制后的 pending；没有观察到 pending 不能反推写入完成。对照 `matches_control`、未发布 `not_published` 和被杀端不可观察 `victim_unobservable` 分开记录。
+- `inconclusive` 表示未命中；`needs_review` 表示采样间变化或发布不符。两者及任何非零退出均先停测。设备异常、超时或清理失败时保留原现场，确认容器退出和设备恢复前不继续。不要靠固定等待、增加 Replay 或反复重试获取命中。
+- `evidence.json` 分阶段保存 trial、物理 DIE、容器 PID、通信组、本地地址范围与偏移、对照、触发和退出时序；`rank-*.jsonl`、`supervisor.log`、`plog/`（如生成）用于定位同步卡点和首错。时间以同机单调时钟 ns 排序，用 `wall_ns` 对齐外部日志。trial 不是服务 epoch，虚拟地址不是映射身份。缺少第 6.17 节的底层事件时始终为 `remote_write_completion=unproven`，不能据此放行 D5。
 
 ## 7. 快速定位和重跑
 
