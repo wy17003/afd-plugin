@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -45,6 +45,10 @@ SCRIPT = "tests/npu/afd_recovery_a3.py"
 INJECTOR = Path("/opt/afd-inject/sitecustomize.py")
 RESULTS = Path("/results")
 INITIAL_STORE_PORT = 12499
+NATIVE_TP_CASE = "native-tp"
+NATIVE_TP_WIDTH = 2
+DEVICE_SAMPLE_SECONDS = 10
+SMI_TIMEOUT_SECONDS = 15
 DP_PORT_OFFSET = 10000
 SLOTS = ("A0", "A1", "F0", "F1")
 PAIR_CASES = (
@@ -507,6 +511,8 @@ def docker_run(args: argparse.Namespace) -> None:
         cmd.append("--all-buckets")
     if args.diagnose_graph:
         cmd.append("--diagnose-graph")
+    if args.collect_plog:
+        cmd.append("--collect-plog")
     if args.skip_b2:
         cmd.append("--skip-b2")
     if args.msprof:
@@ -537,6 +543,12 @@ def docker_run(args: argparse.Namespace) -> None:
 
 
 def preview(args: argparse.Namespace) -> None:
+    if args.cases == [NATIVE_TP_CASE]:
+        print(
+            f"Native vLLM TP2 on DIEs {args.devices}: AllReduce + AllGather, "
+            "SIGKILL both ranks, recreate on the same pair and check again; no CAM"
+        )
+        return
     ip = "192.0.2.1"
     slots = layout(args.devices, args.attention_tp)
     for slot in slots.values():
@@ -738,6 +750,115 @@ def group_members(leader: int) -> dict[int, tuple[int, str]]:
     return members
 
 
+def sample_devices(stop: Event) -> None:
+    """Keep sampling across worker loss without delaying the replacement."""
+    with (RESULTS / "devices-timeline.log").open("w") as log:
+        while not stop.is_set():
+            print(
+                f"ns={time.monotonic_ns()} wall_ns={time.time_ns()}",
+                file=log,
+                flush=True,
+            )
+            try:
+                subprocess.run(
+                    ["npu-smi", "info"],
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    timeout=SMI_TIMEOUT_SECONDS,
+                    check=True,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                print(f"sample failed: {exc}", file=log, flush=True)
+            stop.wait(DEVICE_SAMPLE_SECONDS)
+
+
+def native_tp_restart(args: argparse.Namespace, ip: str) -> None:
+    """Replace a killed TP pair with new processes, never reuse a live group."""
+    if sys.platform != "linux":
+        raise RuntimeError("Native TP restart requires the Linux test container")
+    env = {**os.environ, "VLLM_PLUGINS": "ascend"}
+    for generation, label in enumerate(("00-native", "01-native")):
+        folder = RESULTS / label
+        folder.mkdir()
+        # Use a fresh rendezvous per generation, independent of any CAM Store.
+        with socket.socket() as sock:
+            sock.bind((ip, 0))
+            address = f"tcp://{ip}:{sock.getsockname()[1]}"
+        ranks: list[subprocess.Popen] = []
+        deadline = time.monotonic() + args.timeout
+        try:
+            for rank in range(NATIVE_TP_WIDTH):
+                with (folder / f"rank-{rank}.log").open("w") as log:
+                    ranks.append(
+                        subprocess.Popen(
+                            [
+                                sys.executable,
+                                "-u",
+                                str(INJECTOR),
+                                str(rank),
+                                str(generation),
+                                address,
+                                str(folder),
+                            ],
+                            env=env,
+                            start_new_session=True,
+                            stdout=log,
+                            stderr=subprocess.STDOUT,
+                        )
+                    )
+            print(label, address, "rank PIDs", [p.pid for p in ranks], flush=True)
+            for rank, proc in enumerate(ranks):
+                path = folder / f"rank-{rank}.json"
+                while not path.exists():
+                    for peer in ranks:
+                        if peer.poll() is not None and (
+                            not generation or peer.returncode
+                        ):
+                            raise RuntimeError(
+                                f"{label} PID {peer.pid} exited {peer.returncode}"
+                            )
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Missing TP check: {path}")
+                    time.sleep(0.1)
+                row = json.loads(path.read_text())
+                if (row["pid"], row["rank"], row["generation"], row["die"]) != (
+                    proc.pid,
+                    rank,
+                    generation,
+                    args.devices[rank],
+                ):
+                    raise RuntimeError(f"Invalid TP identity: {row}")
+            if generation == 0:
+                if any(p.poll() is not None for p in ranks):
+                    raise RuntimeError("Original TP rank exited before SIGKILL")
+                sent = time.monotonic_ns()
+                for proc in ranks:
+                    os.killpg(proc.pid, signal.SIGKILL)
+            for proc in ranks:
+                if proc.wait(timeout=max(0, deadline - time.monotonic())) != (
+                    0 if generation else -signal.SIGKILL
+                ):
+                    raise RuntimeError(f"Unexpected {label} exit: {proc.returncode}")
+                while group_members(proc.pid):
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"TP group {proc.pid} still present")
+                    time.sleep(0.1)
+            if generation == 0:
+                save(
+                    folder / "stopped.json",
+                    dict(
+                        sent_ns=sent,
+                        empty_ns=time.monotonic_ns(),
+                        pids=[p.pid for p in ranks],
+                        exits=[p.returncode for p in ranks],
+                    ),
+                )
+        finally:
+            for proc in ranks:
+                if proc.poll() is None:
+                    proc.kill()
+
+
 def tp_record(pgid: int, rank: int, phase: str, change: str | None = None) -> dict:
     label = phase if change is None else f"{phase}-{change}"
     path = RESULTS / f"tp-{pgid}-{rank}-{label}.json"
@@ -824,6 +945,8 @@ def identity(process: subprocess.Popen, slot: Slot) -> dict:
                 raise RuntimeError(f"{slot.name} invalid TP worker: {record}")
             if record["cam_rank"] != slot.offset * slot.tp + rank:
                 raise RuntimeError(f"{slot.name} incorrect CAM rank: {record}")
+            if "die" in record and record["die"] != slot.devices[rank]:
+                raise RuntimeError(f"{slot.name} incorrect TP device: {record}")
             workers[worker] = members[worker][0]
     return {"leader": [pid, members[pid][0]], "engines": engines, "workers": workers}
 
@@ -838,6 +961,8 @@ def launch(
 ) -> subprocess.Popen:
     command = launch_command(args, slot, ip, port, change)
     env = {**os.environ, "ASCEND_RT_VISIBLE_DEVICES": slot.visible}
+    if args.collect_plog:
+        env["AFD_A3_CHECK_DIE"] = "1"
     case = args.cases[0]
     event = STAGED_EVENTS.get(case)
     if case == skew.CASE and slot.name != "F1":
@@ -858,7 +983,6 @@ def launch(
         env["AFD_A3_GRAPH"] = args.graph
     if args.diagnose_graph:
         env["AFD_A3_DIAGNOSE_GRAPH"] = slot.name
-        env["ASCEND_PROCESS_LOG_PATH"] = str(RESULTS / "plog")
         # Reuse the compact layout calculator shipped in the A3 test image.
         env["PYTHONPATH"] = os.pathsep.join(
             filter(None, [str((ROOT / SCRIPT).parent), env.get("PYTHONPATH")])
@@ -995,6 +1119,13 @@ def graph_evidence(
                 current["verified"] = verified
             else:
                 current = load_record("captured-*")
+            if (
+                args.collect_plog
+                and current["native"]["die"] != slot.devices[rank - first]
+            ):
+                raise RuntimeError(
+                    f"{name} rank {rank} incorrect graph device: {current}"
+                )
             epoch = current["epoch"]
             epochs.add(epoch)
             if current["mode"] not in (
@@ -1615,7 +1746,7 @@ def recover(
         for name, proc in lost.items():
             print(f"SIGKILL {name} pgid={proc.pid}, change_id={change}")
             stopped[name] = {"pgid": proc.pid, "sent": time.monotonic()}
-            if case == skew.CASE or args.msprof:
+            if case == skew.CASE or args.msprof or args.collect_plog:
                 stopped[name]["sent_ns"] = time.monotonic_ns()
                 stopped[name]["sent_wall_ns"] = time.time_ns()
             os.killpg(proc.pid, signal.SIGKILL)
@@ -1627,7 +1758,7 @@ def recover(
                     raise TimeoutError(f"Old {name} group still present")
                 time.sleep(0.5)
             stopped[name].update(exit=proc.returncode, empty=time.monotonic())
-            if case == skew.CASE or args.msprof:
+            if case == skew.CASE or args.msprof or args.collect_plog:
                 stopped[name]["empty_ns"] = time.monotonic_ns()
                 stopped[name]["empty_wall_ns"] = time.time_ns()
         save(path / "stopped.json", {"change_id": change, "groups": stopped})
@@ -1700,7 +1831,6 @@ def inside(args: argparse.Namespace) -> None:
     if not RESULTS.is_dir() or not Path("/model/config.json").is_file():
         raise RuntimeError("Use the run subcommand on the A3 Docker host")
     ip = config_environment(args.interface, args.devices)
-    slots = layout(args.devices, args.attention_tp)
     processes: dict[str, subprocess.Popen] = {}
     passed: list[str] = []
     report: dict[str, Any] = {
@@ -1713,6 +1843,7 @@ def inside(args: argparse.Namespace) -> None:
         "attention_tp": args.attention_tp,
         "graph_requested": args.graph,
         "diagnose_graph": args.diagnose_graph,
+        "collect_plog": args.collect_plog or args.diagnose_graph,
         "all_buckets": args.all_buckets,
         "ip": ip,
         "cases": args.cases,
@@ -1722,10 +1853,24 @@ def inside(args: argparse.Namespace) -> None:
     }
     summary = RESULTS / "summary.json"
     save(summary, report)
+    stop = Event()
+    sampler = None
     try:
         if args.msprof and not shutil.which("msprof"):
             raise RuntimeError("Missing msprof in the A3 image")
         run_check("devices", ["npu-smi", "info"], 30)
+        if report["collect_plog"]:
+            (RESULTS / "plog").mkdir()
+            os.environ["ASCEND_PROCESS_LOG_PATH"] = str(RESULTS / "plog")
+        if args.collect_plog:
+            sampler = Thread(target=sample_devices, args=(stop,), daemon=True)
+            sampler.start()
+        if args.cases == [NATIVE_TP_CASE]:
+            native_tp_restart(args, ip)
+            passed.append(NATIVE_TP_CASE)
+            report["status"] = "passed"
+            return
+        slots = layout(args.devices, args.attention_tp)
         run_check(
             "preflight",
             [sys.executable, "-c", PREFLIGHT],
@@ -1738,8 +1883,6 @@ def inside(args: argparse.Namespace) -> None:
             passed.append("B2")
         cold = RESULTS / "00-cold"
         cold.mkdir()
-        if args.diagnose_graph:
-            (RESULTS / "plog").mkdir()
         for slot in slots.values():
             processes[slot.name] = launch(args, slot, ip, cold)
         before = await_ready(slots, processes, cold, time.monotonic() + args.timeout)
@@ -1833,23 +1976,26 @@ def inside(args: argparse.Namespace) -> None:
         report.update(status="failed", error=str(exc))
         raise
     finally:
+        stop.set()
         save(summary, report)
         print(json.dumps(report, ensure_ascii=False))
         # Docker --init tears down this dedicated container after evidence is saved.
         for process in processes.values():
             if process.poll() is None:
                 process.terminate()
+        if sampler is not None:
+            sampler.join(timeout=SMI_TIMEOUT_SECONDS + 1)
 
 
 def device_list(value: str) -> tuple[int, ...]:
     devices = tuple(int(d) for d in value.split(","))
     if (
-        len(devices) not in (6, 8)
+        len(devices) not in (NATIVE_TP_WIDTH, 6, 8)
         or len(set(devices)) != len(devices)
         or min(devices) < 0
     ):
         raise argparse.ArgumentTypeError(
-            "Provide six or eight distinct nonnegative DIE IDs"
+            "Provide two (native-tp only), six or eight distinct nonnegative DIE IDs"
         )
     return devices
 
@@ -1902,6 +2048,11 @@ def main() -> None:
         )
         sub.add_argument("--attention-tp", type=int, choices=(1, 2), default=1)
         sub.add_argument(
+            "--collect-plog",
+            action="store_true",
+            help="Collect CANN process logs and periodic npu-smi without graph hooks",
+        )
+        sub.add_argument(
             "--diagnose-graph",
             action="store_true",
             help="Trace new-session verification for one graph A0 or A1 replacement",
@@ -1935,9 +2086,9 @@ def main() -> None:
         sub.add_argument(
             "--cases",
             nargs="+",
-            choices=("cold", *CASES, *FAILURE_CASES),
+            choices=("cold", NATIVE_TP_CASE, *CASES, *FAILURE_CASES),
             default=["F1", "A1"],
-            help="A1+F1 stops both in one round. Run pairs, failures or cold alone.",
+            help="Run pairs, failures, cold or standalone native-tp alone.",
         )
     args = parser.parse_args()
     if args.action == "check-pull":
@@ -1946,8 +2097,30 @@ def main() -> None:
             built=args.built_image is not None,
             dry_run=args.dry_run,
         )
+        return
     elif args.action == "build":
         build(args)
+        return
+    elif NATIVE_TP_CASE in args.cases:
+        if (
+            args.cases != [NATIVE_TP_CASE]
+            or args.mode != "push"
+            or args.attention_tp != NATIVE_TP_WIDTH
+            or len(args.devices) != NATIVE_TP_WIDTH
+            or args.graph
+            or args.all_buckets
+            or args.diagnose_graph
+            or args.msprof
+            or args.timeout <= 0
+        ):
+            parser.error(
+                "Run native-tp alone with --attention-tp 2, two DIEs, "
+                "positive timeout and no graph or profiling options"
+            )
+        args.collect_plog = True
+        args.skip_b2 = True
+    elif len(args.devices) == NATIVE_TP_WIDTH:
+        parser.error("Two DIEs are only valid for native-tp")
     elif args.all_buckets and not args.graph:
         parser.error("--all-buckets requires --graph")
     elif args.diagnose_graph and (not args.graph or args.cases not in (["A0"], ["A1"])):
@@ -1976,7 +2149,7 @@ def main() -> None:
         and any(case in ("cold", *FAILURE_CASES, *PAIR_CASES) for case in args.cases)
     ):
         parser.error("Use a positive timeout and run cold, failures or pairs alone")
-    elif args.action == "run":
+    if args.action == "run":
         docker_run(args)
     else:
         inside(args)

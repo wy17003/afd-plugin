@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Loaded as sitecustomize only in the selected A3 service's process tree."""
+"""A3 service sitecustomize, or a standalone native TP rank when run directly."""
 
 import ctypes
 import hashlib
@@ -22,6 +22,102 @@ STALL_SAMPLE_SECONDS = 45
 STALL_SAMPLES = 2
 DISPATCH_HEADER = struct.Struct("<5q")
 ACL_MEMCPY_DEVICE_TO_HOST = 2
+TP_WIDTH = 2
+TP_PROBE_ELEMENTS = 32
+
+
+def physical_die() -> int:
+    import torch
+    from vllm.platforms import current_platform
+
+    return current_platform.visible_device_id_to_physical_device_id(
+        torch.npu.current_device()
+    )
+
+
+def native_tp_rank(rank: int, generation: int, address: str, folder: Path) -> None:
+    """Exercise a real vLLM TP group without loading weights or joining CAM."""
+    import torch
+    import torch_npu  # noqa: F401
+    from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
+    from vllm.distributed import parallel_state
+    from vllm_ascend.ascend_config import init_ascend_config
+
+    if sys.platform != "linux":
+        raise RuntimeError("Native TP rank requires the Linux test container")
+    record: dict = dict(
+        pid=os.getpid(), rank=rank, generation=generation, address=address
+    )
+
+    def trace(stage: str) -> None:
+        row = dict(record, stage=stage, ns=time.monotonic_ns(), wall_ns=time.time_ns())
+        print(json.dumps(row), flush=True)
+
+    trace("device.begin")
+    torch.npu.set_device(rank)
+    device = torch.device("npu", rank)
+    record["die"] = physical_die()
+    if record["die"] != int(os.environ["ASCEND_RT_VISIBLE_DEVICES"].split(",")[rank]):
+        raise RuntimeError(f"Unexpected physical DIE: {record}")
+    config = VllmConfig(
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=TP_WIDTH,
+            distributed_executor_backend="mp",
+            disable_custom_all_reduce=True,
+        )
+    )
+    with set_current_vllm_config(config):
+        init_ascend_config(config)
+        trace("world.begin")
+        parallel_state.init_distributed_environment(
+            TP_WIDTH, rank, address, rank, backend="hccl"
+        )
+        trace("tp.begin")
+        parallel_state.initialize_model_parallel(TP_WIDTH, backend="hccl")
+        tp = parallel_state.get_tp_group()
+        if tp.world_size != TP_WIDTH or tp.rank_in_group != rank:
+            raise RuntimeError("Unexpected native TP assignment")
+        trace("tp.created")
+        values = [generation * TP_WIDTH + i + 1 for i in range(TP_WIDTH)]
+        local = torch.full(
+            (TP_PROBE_ELEMENTS,), values[rank], dtype=torch.bfloat16, device=device
+        )
+        torch.npu.synchronize()
+        trace("all_reduce.begin")
+        reduced = tp.all_reduce(local.clone())
+        torch.npu.synchronize()
+        if reduced.cpu().tolist() != [sum(values)] * TP_PROBE_ELEMENTS:
+            raise RuntimeError("Native TP AllReduce mismatch")
+        trace("all_gather.begin")
+        gathered = tp.all_gather(local, dim=0)
+        torch.npu.synchronize()
+        if gathered.cpu().tolist() != [
+            v for v in values for _ in range(TP_PROBE_ELEMENTS)
+        ]:
+            raise RuntimeError("Native TP AllGather mismatch")
+        backend = tp.device_group._get_backend(device)
+        comm = backend.get_hccl_comm_name(rank, init_comm=False)
+        if not comm:
+            raise RuntimeError("No HCCL communicator after TP collectives")
+        record.update(
+            comm=comm,
+            stream=backend.get_coll_stream_id(device),
+            reduced=sum(values),
+            gathered=values,
+            ns=time.monotonic_ns(),
+        )
+        trace("checked")
+        path = folder / f"rank-{rank}.json"
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(record) + "\n")
+        tmp.replace(path)
+        if generation == 0:
+            # Keep the first communicator alive until both ranks are SIGKILLed.
+            signal.pause()
+            raise RuntimeError("Unexpected wakeup of original TP rank")
+        parallel_state.destroy_model_parallel()
+        parallel_state.destroy_distributed_environment()
+        trace("closed")
 
 
 def mark(stage: str, rank: int, change: str, **details) -> None:
@@ -202,6 +298,8 @@ def record_tp(phase, change, worker) -> int:
             "addresses": hashlib.sha256(repr(addresses).encode()).hexdigest(),
         },
     }
+    if os.environ.get("AFD_A3_CHECK_DIE") and phase == "bind":
+        record["die"] = physical_die()
     label = phase if phase == "bind" else f"{phase}-{change}"
     path = Path("/results") / f"tp-{os.getpgrp()}-{rank}-{label}.json"
     with path.open("x") as stream:
@@ -233,6 +331,8 @@ def graph_capture(runner, rank, epoch):
 
     attention = runner.afd_expected_role == "attention"
     native: dict[str, int | str] = dict(runner=id(runner), model=id(runner.model))
+    if os.environ.get("AFD_A3_CHECK_DIE"):
+        native["die"] = physical_die()
     config = runner.vllm_config.compilation_config
     if attention:
         manager = runner.cudagraph_manager
@@ -605,3 +705,5 @@ def install(event: str | None, selected_rank: int | None) -> None:
 
 if __name__ == "sitecustomize":
     install(*json.loads(os.environ.get("AFD_A3_INJECTION", "[null, null]")))
+elif __name__ == "__main__":
+    native_tp_rank(int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], Path(sys.argv[4]))

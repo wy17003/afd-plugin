@@ -1003,6 +1003,62 @@ python3 -u tests/npu/afd_recovery_a3.py run --image "$ID" --mount-harness \
 - 全员：`_publish.end` 表示本 rank 的 probe 已写入，`phase.end` 表示全员屏障完成。先找未发布的 rank，再结合其最后事件定位。外层 `verify_session.end` 和 `verified` 才表示后续校验也已返回。
 - 若捕图后仍未验证完成，后台约每 45 秒保存一次 `stall` 线程栈，最多两次。F 在 pending 时仅尝试读取本地新窗口各来源的 5 个 int64 头字段，`headers.end` 按 A 的 CAM rank 排列。结合 TP 域对比首字、层号、末字及两次采样变化；非原子快照不能单独证明 DR 阻塞或远端写入完成。只有 `headers.begin` 或出现 `headers.error` 时，按缺少窗口证据处理，不推断为空事务。
 
+### 6.13 H6 诊断：物理 DIE 交叉与原生 TP2 重建
+
+`graph-extra.8gwHB7GU` 的替代 A0 在捕图前的 `profile_run` 暴露 507899，清理时又报 507018（AICPU allreduce）。与八端捕图后 F 报 507011 的故障分开判读。先隔离原生 TP，再对调两个 A 的物理设备；本节不增加服务恢复中的 collective、屏障或重试。
+
+同步本次测试提交，在原 A3 宿主机**重新执行第 6.11 节第一个准备代码块**，复用原 Push-only 镜像和只读脚本挂载。保留 `OUT`、`ID`、`MODEL`，不执行 H5～H8。接着在同一 Bash 终端定义：
+
+```bash
+probe() {
+  local name=$1 tp=$2 devices=$3 case_name=$4
+  shift 4
+  local cmd=(python3 -u tests/npu/afd_recovery_a3.py run --image "$ID" --mount-harness
+             --model "$MODEL" --mode push --skip-b2 --collect-plog --attention-tp "$tp"
+             --devices "$devices" --cases "$case_name" --out "$OUT/$name" "$@")
+  "${cmd[@]}" --dry-run | tee "$OUT/$name.plan"
+  "${cmd[@]}" 2>&1 | tee "$OUT/$name.log"
+  cat "$OUT/$name/summary.json"
+}
+normal=0,1,2,3,4,5,6,7
+swapped=2,3,0,1,4,5,6,7
+graph=(--graph FULL_DECODE_ONLY --all-buckets)
+npu-smi info -m | tee "$OUT/mapping.log"
+```
+
+以下每条单独执行，每次使用新容器，确认所需 DIE 空闲且健康。失败先留存目录并检查设备，勿自动循环；若终端因 `set -e` 退出，重新准备新目录，再执行尚未完成的对照。
+
+**P0a · 原生 TP2 独立对照。** 先跑 2,3，再跑 0,1。
+
+```bash
+probe native-23 2 2,3 native-tp
+probe native-01 2 0,1 native-tp
+```
+
+- 只使用所选两个 DIE。沿用驱动的镜像、模型目录检查和脚本哈希校验；不加载模型、不启 AFD 服务、不建 CAM、不捕图。两个进程用 vLLM 的 HCCL TP 组执行 BF16 AllReduce、AllGather，逐项同步并检查全部元素。待两端均完成，强杀旧进程，确认退出及进程组清空，在原 DIE 上用新进程重新建组。每代独立超时，第二代正常退组。
+- 要求 `summary.json` 为 `passed`，`00-native/stopped.json` 两个退出码均为 -9。对照两代 `00-native/`、`01-native/` 的 `rank-{0,1}.json`：物理 DIE 正确，PID 换代，结果依次为 3 与 [1,2]、7 与 [3,4]。通信名与流号可在不同进程中复用。失败查看各自 `rank-*.log` 的最后阶段及异常；`tp.created` 只表示建组 API 返回，不能代替设备通信成功。
+- 首代失败说明基线未建立；只有首代成功、次代失败才支持重建相关的判断。若同一对 DIE 在无 CAM 时也复现相同设备错误，优先排查驱动、设备与原生通信。通过仅覆盖轻载、空闲时强杀的 TP 路径，不能排除模型内存压力、其他组或并发时序的影响，不计入服务验收轮次。
+
+**P0b · 服务交叉对照。** 仅交换两个 A 的 DIE，F0=4,5、F1=6,7，A0 仍为 CAM Store 所有者。先测交换布局；原布局用于相同采集条件下的配对对照。
+
+```bash
+probe swap-a0 2 "$swapped" A0 "${graph[@]}"  # 替换 2,3
+probe swap-a1 2 "$swapped" A1 "${graph[@]}"  # 替换 0,1
+probe base-a1 2 "$normal"  A1 "${graph[@]}"  # 替换 2,3
+probe base-a0 2 "$normal"  A0 "${graph[@]}"  # 替换 0,1
+```
+
+**P1 · 若仍需区分 TP 和图路径。** TP1 保持 A0 在 DIE 0、A1 在 DIE 2，F 不挪卡；TP2 Eager 沿用原布局。
+
+```bash
+probe graph-tp1-a0 1 0,2,4,5,6,7 A0 "${graph[@]}"
+probe eager-tp2-a0 2 "$normal" A0
+```
+
+服务轮沿用原 B1、正向恢复、推理及相应图模式判据。单独启用 `--collect-plog` 从启动起保留 `plog/`，后台约每 10 秒向 `devices-timeline.log` 追加带时间戳的 `npu-smi info`，不启用 `--diagnose-graph` 的方法包装。核对 `*.launch.json`、`tp-*-bind.json` 的 `die`、`graph.json` 的 `native.die` 和 `stopped.json`。若替代进程在绑定或捕图前失败，用其启动日志、PID、plog 及设备时间线定位首个错误。快照可能错过瞬态，缺日志按证据不足处理。
+
+仅比较**同一阶段、同一报错**：两种角色都在同一物理对失败，优先查该设备对；A0 跨设备失败且 A1 对照正常，优先查 A0 特有路径，不能直接断定 Store 故障。TP2 Eager 同样失败则不依赖捕图；TP1 通过只表明缩小 TP 后未复现。全部通过记为未复现，不据此认定已修复。
+
 ## 7. 快速定位和重跑
 
 `OUT` 是本次检查的宿主机目录。容器里的 `/results` 对应单次 `--out`，例如 `$OUT/push`。如果换了终端，请用第 2 节打印的绝对路径恢复 `OUT`。日志一直写在服务**最近一次启动**时的目录中，第 2 轮存活的 F1 仍向 `01-F1/F1.log` 写日志。
