@@ -5,20 +5,25 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import ctypes
 import hashlib
 import json
+import math
 import os
 import re
+import signal
 import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from functools import wraps
 from importlib.machinery import PathFinder
+from itertools import pairwise
 from pathlib import Path
 
 RESULTS = Path("/results")
@@ -28,7 +33,11 @@ ATTENTION_MODULE = "afd_plugin.v1.worker.npu.attention_worker"
 ACL_D2H = 2
 SYSTEM_SECONDS = 180
 PROFILER_START_SECONDS = 15
-PROFILER_EXIT_SECONDS = SYSTEM_SECONDS + 30
+# CANN exports the full system trace automatically, after sampling ends.
+# Bound that work separately; this is not a service or recovery deadline.
+EXPORT_BUDGET_SECONDS = 15 * 60
+MAX_SAMPLE_GAP_US = 1_000_000
+REVIEW_BYTES = 32 * 1024 * 1024
 
 
 def stamp():
@@ -425,14 +434,16 @@ def system_profile(path):
         f"--sys-devices={devices}",
         f"--sys-period={SYSTEM_SECONDS}",
         "--sys-hardware-mem=on",
-        "--clear=off",
     ]
     events = folder / "collector.jsonl"
     append(events, stage="launch", command=cmd)
+    deadline = time.monotonic() + SYSTEM_SECONDS + EXPORT_BUDGET_SECONDS
     with (folder / "msprof.log").open("wb") as log:
         process = subprocess.Popen(
             cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
         )
+        reason = "observation_interrupted"
+        monitor = None
         try:
             # Wait outside the injection interval. The output directory is
             # only a startup observation, not evidence of a device sample.
@@ -457,14 +468,21 @@ def system_profile(path):
 
             monitor = threading.Thread(target=wait_for_exit, daemon=True)
             monitor.start()
-            try:
-                yield
-            finally:
-                monitor.join(timeout=PROFILER_EXIT_SECONDS)
+            yield
+            monitor.join(timeout=max(0, deadline - time.monotonic()))
+            reason = "profiler_deadline"
         finally:
             if process.poll() is None:
-                process.kill()
-                process.wait()
+                append(events, stage="kill_requested", pid=process.pid, reason=reason)
+                # msprof also starts exporter children in this private session.
+                if sys.platform == "linux":
+                    with suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                else:
+                    process.kill()
+            process.wait()
+            if monitor is not None:
+                monitor.join()
             append(
                 events, stage="reaped", pid=process.pid, returncode=process.returncode
             )
@@ -524,9 +542,11 @@ def device_signals(root, change):
                 if match := connected.search(line):
                     store[match[2]] = match[1]
                 if not re.search(
-                    r"\b507(?:011|899|018)\b|halMemCreate failed|pc start:|"
+                    r"""\berr(?:or)?[ _]?code["']?\s*(?:is\s+|[:=]\s*["']?)"""
+                    r"507(?:011|899|018)\b(?!\.\d)|halMemCreate failed|pc start:|"
                     r"RunAicpuRpcSrvLaunchV2_allreduce|Connection reset by peer",
                     line,
+                    re.I,
                 ):
                     continue
                 pid = re.search(r"(?:PID: |pid=)(\d+)", line)
@@ -715,7 +735,89 @@ def window_changes(path, timeline, worker):
         quiescent_to_candidate=delta(quiet, candidate),
         first_read_after_all_sync=local["begin_ns"] >= last_sync,
         destroy_call_ns=[begin["ns"], end["ns"]],
+        destroy_returned_wall_ns=end["wall_ns"],
     )
+
+
+def export_status(log, profile):
+    if not log.is_file():
+        return "not_recorded"
+    text = log.read_text(encoding="utf-8", errors="replace")
+    if f"Export all data in {profile} done." in text:
+        return "completed"
+    if f"Start export data in {profile}." in text:
+        return "started_without_completion"
+    return "unconfirmed"
+
+
+def system_samples(path, timeline, windows, gaps):
+    """Only classify observed memory counters, never DMA or mapping lifetime."""
+    workers = timeline["workers"]
+    profiles = {name for w in workers for name in w["profiles"]}
+    devices = {w["device"] for w in workers}
+    if len(profiles) != 1 or len(devices) != len(workers):
+        gaps.append("ambiguous or missing system profile / DIE mapping")
+        return {}
+    profile = profiles.pop()
+    if not re.fullmatch(r"PROF_[A-Za-z0-9_]+", profile):
+        raise ValueError("Invalid system profile name")
+    system = path / "system"
+    exports = dict(
+        automatic=export_status(system / "msprof.log", profile),
+        independent=export_status(path.parent.parent / "h8-export.log", profile),
+    )
+    report = dict(profile=profile, exports=exports, coverage="incomplete")
+    if "completed" not in exports.values():
+        gaps.append("no confirmed export for this profile")
+    output = system / profile / "mindstudio_profiler_output"
+    files = sorted(output.glob("npu_mem_*.csv"))
+    if not files:
+        gaps.append("missing exported npu_mem CSV")
+        return report
+    # Do not combine different export attempts or infer coverage from raw files.
+    samples: dict[int, list[float]] = {device: [] for device in devices}
+    try:
+        with files[-1].open(encoding="utf-8-sig", newline="") as stream:
+            for row in csv.DictReader(stream):
+                if row["event"] == "Device":
+                    timestamp = float(row["timestamp(us)"])
+                    if not math.isfinite(timestamp) or int(row["hbm(KB)"]) < 0:
+                        raise ValueError("invalid memory sample")
+                    samples[int(row["Device_id"])].append(timestamp)
+    except (OSError, csv.Error, KeyError, TypeError, ValueError) as exc:
+        gaps.append(f"invalid {files[-1].name}: {exc}")
+        return report
+    if any("gap" in window for window in windows.values()):
+        gaps.append("missing old group destruction boundary")
+        return report
+    start = timeline["fault"]["sent_wall_ns"] / 1000
+    end = max(window["destroy_returned_wall_ns"] for window in windows.values()) / 1000
+    ranges = {}
+    for device, times in sorted(samples.items()):
+        times.sort()
+        # Check only intervals intersecting the requested window.
+        gap = max(
+            (b - a for a, b in pairwise(times) if a < end and b > start), default=None
+        )
+        covered = bool(
+            times
+            and times[0] <= start < end <= times[-1]
+            and gap is not None
+            and gap <= MAX_SAMPLE_GAP_US
+        )
+        ranges[device] = dict(
+            samples=len(times),
+            max_gap_us=gap,
+            covered=covered,
+            first_us=times[0] if times else None,
+            last_us=times[-1] if times else None,
+        )
+        if not covered:
+            gaps.append(f"insufficient counter coverage for DIE {device}")
+    report.update(csv=files[-1].name, devices=ranges, start_us=start, end_us=end)
+    if all(item["covered"] for item in ranges.values()):
+        report["coverage"] = "counters_only"
+    return report
 
 
 def h8_report(path):
@@ -779,25 +881,31 @@ def h8_report(path):
     collector = path / "system/collector.jsonl"
     events = read_rows(collector) if collector.is_file() else []
     stages = {row["stage"]: row for row in events}
+    exited = stages.get("exit", stages.get("reaped", {}))
+    requested = stages.get("kill_requested")
+    profiler = dict(
+        returncode=exited.get("returncode"),
+        termination_request=requested,
+    )
     last_sync = max(w["finished"]["ns"] for w in timeline["workers"] if "finished" in w)
     if not (
         "armed" in stages
-        and "exit" in stages
-        and stages["armed"]["pid"] == stages["exit"]["pid"]
+        and stages["armed"]["pid"] == exited.get("pid")
         and stages["armed"]["ns"]
         < fault["sent_ns"]
         < fault["empty_ns"]
         < last_sync
-        < stages["exit"]["ns"]
-        and stages["exit"]["returncode"] == 0
+        < exited["ns"]
     ):
         gaps.append("no independent collector spanning F1 exit and survivor drain")
     elif any(
-        sample["destroy_call_ns"][1] >= stages["exit"]["ns"]
+        sample["destroy_call_ns"][1] >= exited["ns"]
         for sample in windows.values()
         if "destroy_call_ns" in sample
     ):
         gaps.append("collector ended before old group destruction returned")
+    if timeline.get("collector") == "system":
+        profiler.update(system_samples(path, timeline, windows, gaps))
     return dict(
         change_id=change,
         service=service,
@@ -813,16 +921,85 @@ def h8_report(path):
         ],
         victim_host_tail=victims,
         collector=events,
+        profiler=profiler,
         remote_write_completion="unproven",
         device_timeline="incomplete" if gaps else "needs_review",
     )
 
 
+def system_archive_report(archive):
+    """Stage only the small H8 records needed by the directory reader."""
+    allowed = re.compile(
+        r"[^/]+/(h8-export\.log|h8/(?:summary\.json|00-cold/graph\.json|"
+        r"startup-[\da-f-]+\.jsonl|01-stream-F1/(?:"
+        r"(?:target|stopped|timeline)\.json|victim-\d+-\d+\.jsonl|"
+        r"system/(?:collector\.jsonl|msprof\.log|"
+        r"PROF_[\w]+/mindstudio_profiler_output/npu_mem_\d+\.csv))))"
+    )
+    remaining = REVIEW_BYTES
+    with tempfile.TemporaryDirectory() as folder:
+        for entry in archive:
+            match = allowed.fullmatch(entry.name)
+            if not match or not entry.isfile():
+                continue
+            remaining -= entry.size
+            if remaining < 0:
+                raise ValueError("Oversize H8 review; select the round directory")
+            target = Path(folder) / match[1]
+            target.parent.mkdir(exist_ok=True, parents=True)
+            handle = archive.extractfile(entry)
+            if handle is None:
+                raise ValueError(f"Unreadable evidence: {entry.name}")
+            with handle, target.open("xb") as output:
+                output.write(handle.read())
+        return h8_report(Path(folder) / "h8/01-stream-F1")
+
+
+def review_events(path, report):
+    """Recheck only the supplied error candidates, not the original multi-GB trace."""
+    with tarfile.open(path, "r:gz") as archive:
+        records = {}
+        for entry in archive:
+            key = Path(entry.name).name
+            if key not in ("summary.json", "examples-error.json") or not entry.isfile():
+                continue
+            if key in records or entry.size > REVIEW_BYTES:
+                raise ValueError(f"Ambiguous or oversize event review: {key}")
+            handle = archive.extractfile(entry)
+            if handle is None:
+                raise ValueError(f"Unreadable evidence: {entry.name}")
+            with handle:
+                records[key] = json.load(handle)
+    summary = records["summary.json"]
+    if any(summary[k] != report[k] for k in ("change_id", "old_epoch", "new_epoch")):
+        raise ValueError("msprof review belongs to a different CAM change")
+    examples = records["examples-error.json"]
+    errors = []
+    for item in examples:
+        event = item["event"]
+        if event.get("ph") in ("C", "M"):
+            continue
+        for key, value in {**event, **event.get("args", {})}.items():
+            if re.fullmatch(r"(?:acl)?err(?:or)?[ _]?code", key, re.I) and re.fullmatch(
+                r"507(?:011|899|018)", str(value)
+            ):
+                errors.append(item)
+                break
+    return dict(
+        phases=summary["phases"],
+        candidates=summary["matches"]["error"],
+        inspected=len(examples),
+        structured_errors=errors,
+    )
+
+
 def archive_report(path):
-    """Audit an existing trimmed dynamic capture without extracting device data."""
+    """Review a compact system or dynamic capture, never unpack raw device data."""
     exports = {}
     timeline = None
     with tarfile.open(path, "r:gz") as archive:
+        if any(a.name.endswith("/h8/01-stream-F1/timeline.json") for a in archive):
+            return system_archive_report(archive)
         for entry in archive:
             if not entry.isfile() or entry.size > 1024 * 1024:
                 continue
@@ -871,13 +1048,22 @@ def main():
     parser.add_argument(
         "round", type=Path, help="One H6/H8 round directory or an H8 review tar.gz"
     )
+    parser.add_argument(
+        "--msprof-review", type=Path, help="Matching H8 event review tar.gz"
+    )
     args = parser.parse_args()
-    if args.round.name.endswith(".tar.gz"):
-        print(json.dumps(archive_report(args.round), indent=2))
+    if args.round.name.endswith(".tar.gz") or args.round.name == "01-stream-F1":
+        report = (
+            h8_report(args.round) if args.round.is_dir() else archive_report(args.round)
+        )
+        if args.msprof_review:
+            if "old_epoch" not in report:
+                parser.error("--msprof-review requires the H8 system timeline")
+            report["event_review"] = review_events(args.msprof_review, report)
+        print(json.dumps(report, indent=2))
         return
-    if args.round.name == "01-stream-F1":
-        print(json.dumps(h8_report(args.round), indent=2))
-        return
+    if args.msprof_review:
+        parser.error("--msprof-review is only valid for H8")
     if (
         args.round.name not in ("01-A0", "01-A1")
         or len(list(args.round.parent.glob("*/target.json"))) != 1

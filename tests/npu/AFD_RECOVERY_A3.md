@@ -1128,7 +1128,17 @@ collect h6-a0 A0 0,1,2,3,4,5,6,7
 
 ### 6.16 H8：独立系统采集和旧窗口比对
 
-在同一 Bash 环境沿用第 6.15 节的准备命令及 `collect` 定义，两项 H6 用例无需重跑。只做一轮在途 F1 硬杀。确认 0～7 号 DIE 空闲且没有其他 profiler。此模式独占系统采集，不叠加 `--msprof` 的动态附加，也不依赖旧 F1 退出时刷新 trace。
+**已有取证包直接离线复核，无需重跑 H6/H8。** 在仓库根目录设置 `DEBUG12` 为两份压缩包的所在目录：
+
+```bash
+EVIDENCE=tests/npu/afd_recovery_evidence.py
+python3 "$EVIDENCE" "$DEBUG12/h68-review.dI5ZQEEL.tar.gz" \
+  --msprof-review "$DEBUG12/h8-msprof-review.kJVCZbLE.tar.gz"
+```
+
+主包只将指定的 H8 记录和内存 CSV 暂存到临时目录，合计上限 32 MiB。可选的第二个包按 UUID 和新旧 epoch 核对。只复核 `examples-error.json` 中的候选，排除 C 计数器和 M 元数据；仅从错误码字段识别 507011、507899、507018。比较 `inspected` 和 `candidates`，不能把抽样复核当作扫描完整 trace。原始服务结论保留在 `service`。
+
+**仅在需要新采集时**，在同一 Bash 环境沿用第 6.15 节的准备命令及 `collect` 定义，两项 H6 用例无需重跑。只做一轮在途 F1 硬杀。确认 0～7 号 DIE 空闲且没有其他 profiler。此模式独占系统采集，不叠加 `--msprof` 的动态附加，也不依赖旧 F1 退出时刷新 trace。
 
 ```bash
 docker run --rm --entrypoint /bin/bash "$ID" -c '
@@ -1136,11 +1146,18 @@ docker run --rm --entrypoint /bin/bash "$ID" -c '
     if [[ -f $env ]]; then source "$env"; break; fi
   done
   command -v msprof && msprof --help' > "$OUT/msprof-help.txt" 2>&1
-for opt in sys-devices sys-period sys-hardware-mem clear; do
+for opt in sys-devices sys-period sys-hardware-mem; do
   grep -F -- "--$opt" "$OUT/msprof-help.txt"
 done
 collect h8 stream-F1 0,1,2,3,4,5,6,7
 cat "$OUT/h8.json"
+```
+
+系统采集后 msprof 会自动导出，系统模式下 `--clear` 无效。脚本先检查恢复后推理，再等待采集器退出。自启动起给 180 秒采样另加 15 分钟导出预算，正常退出立即收尾。达到上限或观测中断时，脚本在终止独立进程组前记录 `kill_requested`、PID、时间及原因。历史记录中没有该标记的 `-9` 不能推断信号来源。
+
+若自动导出未完成或缺少内存 CSV，保留原数据，仅对本轮独立导出并重新生成报告：
+
+```bash
 docker run --rm -v "$OUT/h8/01-stream-F1/system:/capture" --entrypoint /bin/bash "$ID" -ec '
   for env in /usr/local/Ascend/{cann,ascend-toolkit}/set_env.sh; do
     if [[ -f "$env" ]]; then source "$env"; break; fi
@@ -1149,9 +1166,10 @@ docker run --rm -v "$OUT/h8/01-stream-F1/system:/capture" --entrypoint /bin/bash
     test -d "$p"
     msprof --export=on --clear=off --output="$p"
   done' 2>&1 | tee "$OUT/h8-export.log"
+python3 "$EVIDENCE" "$OUT/h8/01-stream-F1" | tee "$OUT/h8.recheck.json"
 ```
 
-**采集与服务分开判定。** 独立进程在两条流开始前启动，采集 180 秒的设备级内存活动，目标覆盖 SIGKILL、存活端排空和旧组销毁（历史首个旧图释放约在故障后 106 秒）。检查 `01-stream-F1/system/{collector.jsonl,msprof.log,PROF_*}`。核对返回码、DIE 编号及设备样本时间是否跨越上述区间，不能仅凭采集进程存活认定覆盖。工具不支持、缺 `device_N/data`、进程组或映射错误及 D2H 读取失败均需先排查实验环境。服务是否通过按原流式恢复和推理判据独立记录。原动态采集也改为要求对应 DIE 的原始数据，只有元数据的目录不再计作有效。
+**采集与服务分开判定。** 检查 `01-stream-F1/system/{collector.jsonl,msprof.log,PROF_*}`。原始 `summary.json` 只检查各 DIE 是否有原始数据。离线报告的 `profiler` 分别给出进程返回码、终止请求、同一 PROF 目录的自动和独立导出完成标记、各 DIE 的计数器时间范围。仅使用该目录最新的 `npu_mem_*.csv`，以主机墙钟对齐 SIGKILL 至最后一个存活端旧组销毁返回。八个 DIE 均覆盖该区间且区间内相邻样本最大间隔不超过 1 秒，才记 `coverage=counters_only`；此阈值只筛查采样中断。缺采样、导出未确认或主机证据残缺时为 `incomplete`。独立导出可补全证据，非零返回码单独保留；证据齐全仍仅为 `needs_review`。设备占用变化不定位某个映射的释放时间。服务是否通过按原流式恢复和推理判据独立记录。
 
 **旧会话证据。** `victim-*.jsonl` 是旧 F1 进入批次完成等待及其同步返回的主机边界，最后一行可能截断。`startup-*.jsonl` 记录每个存活 Worker 在本地同步后、既有全员排空确认及新组创建后、旧图释放后且 candidate 发布前的三次本地旧窗口快照。只读本地有效范围，仅写出分区摘要和就绪字；不接触已退出的进程或销毁后的地址。记录旧组 destroy 调用起止，不把旧图释放或函数返回视为物理解除映射时刻。读取和记录会扰动时序。
 
@@ -1160,6 +1178,19 @@ docker run --rm -v "$OUT/h8/01-stream-F1/system:/capture" --entrypoint /bin/bash
 - `remote_write_completion=unproven` 表示仍需驱动或厂商提供带旧映射身份、写入完成和解除映射或复用时刻的记录。只有可关联且时钟误差可界定的 DS/CS 和映射事件才能判定先后。系统内存采样、算子计数和恢复成功都不能代替这些记录。
 
 离线复核已有精简包可执行 `python3 "$EVIDENCE" /path/to/h8-review.9gjYGeF8.tar.gz`，只读检查时间线及被杀端的短导出，不解包。新一轮用 `python3 "$EVIDENCE" "$OUT/h8/01-stream-F1"`，保留容器原始目录。
+
+### 6.17 D5：故障端窗口的安全条件
+
+先取得适用于目标版本的 CANN/HCCL 和驱动说明，记录硬件、互连、固件、驱动、HCCL 与 CANN 实际版本、镜像 ID、答复来源和限制。不能用工具版本代替已加载库版本。以下问题针对使用 HCCL `windowsIn` 的 Ascend C `DataCopy` / `DataCopyPad`，普通 collective 的完成语义不能替代。
+
+1. 接收进程被 SIGKILL 后，存活端持有的旧映射何时失效？失效前已准入但尚未提交的写能否命中新分配？旧映射的引用、撤销和物理页复用分别由谁保证？
+2. 发送或接收进程异常退出时，已提交写如何完成或不可逆撤销？失败如何通知存活 Worker？哪些错误意味着不能再复用设备或原生组？
+3. `MTE3_S`、算子返回、发送端 `torch.npu.synchronize()` 和旧组销毁分别保证源缓冲可复用、目标可见或跨代隔离中的哪一项？是否有故障路径适用的完成确认接口？
+
+明确覆盖上述故障路径且满足隔离要求时，按适用版本记录依据。若明确不支持，停止该组合的安全放行，评估底层正式支持的映射保留或撤销能力。若说明不足，仅在能取得下述事件时安排双端算子验证，不重复 H6/H8 服务轮次：
+
+- 分别覆盖 A → F 的 DS（包括零 token 头）和 F → A 的 CS。保留正常对照，分别在有可确认的在途写时终止目标端或发送端。按旧 epoch、源/目标 DIE、映射身份、偏移和事务关联提交、远端完成或不可逆撤销、解除映射及首次复用。不得用已释放地址主动探测。
+- 对每条旧写核对时间误差上界：写入在相应映射失效前完成，或传输层可证明失效时已阻断旧访问且复用后不能落入新对象。发现跨代写入即失败。未命中竞态、缺事件、仅有本地同步或采样摘要均记为证据不足。若只能确定存活端旧组的销毁时间，不据此给被杀端判通过。
 
 ## 7. 快速定位和重跑
 

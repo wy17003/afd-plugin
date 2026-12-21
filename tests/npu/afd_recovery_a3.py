@@ -2066,19 +2066,25 @@ def inside(args: argparse.Namespace) -> None:
                 from afd_recovery_evidence import observe_round
 
                 observe = observe_round(path, targets, case)
-            with observe, capture:
-                after = recover(args, case, slots, processes, before, targets, path)
-            if case == skew.CASE:
-                skew.verify_skew(path, targets["A0"]["change_id"], before, args.msprof)
-                report["device_timeline"] = (
-                    "needs_review" if args.msprof else "not_collected"
-                )
-            before = after
-            if (
-                case not in FAILURE_CASES
-                and answers(slots, path, "after", args) != baseline
-            ):
-                raise RuntimeError(f"Output differs from cold baseline after {case}")
+            with observe:
+                with capture:
+                    after = recover(args, case, slots, processes, before, targets, path)
+                if case == skew.CASE:
+                    skew.verify_skew(
+                        path, targets["A0"]["change_id"], before, args.msprof
+                    )
+                    report["device_timeline"] = (
+                        "needs_review" if args.msprof else "not_collected"
+                    )
+                before = after
+                # Do not delay post-ready inference behind msprof's automatic export.
+                if (
+                    case not in FAILURE_CASES
+                    and answers(slots, path, "after", args) != baseline
+                ):
+                    raise RuntimeError(
+                        f"Output differs from cold baseline after {case}"
+                    )
             if case not in FAILURE_CASES:
                 if args.graph:
                     graphs = graph_evidence(
