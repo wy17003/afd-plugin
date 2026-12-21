@@ -63,7 +63,10 @@ PAIR_CASES = (
 )
 CASES = SLOTS + tuple(f"stream-{name}" for name in SLOTS) + PAIR_CASES + (skew.CASE,)
 GRAPH_MODES = ("FULL", "FULL_DECODE_ONLY")
+PROPAGATION_CASES = ("receiver-F1", "profile-A0")
+PROPAGATION_LIMIT_SECONDS = 30
 GRAPH_CASES = (
+    *PROPAGATION_CASES,
     "cold",
     "A0",
     "A1",
@@ -76,6 +79,7 @@ GRAPH_CASES = (
 GRAPH_BUCKETS = (1, 2, 4)
 DEFAULT_BATCHES = (1, 4)
 STAGED_EVENTS = {
+    **{case: case for case in PROPAGATION_CASES},
     "recapture-F1": "afd.graph.recapture",
     "joined-F1": "afd.cam.candidate",
     "joined-A1+F1": "afd.cam.candidate",
@@ -160,7 +164,7 @@ if os.environ["AFD_A3_MODE"] == "pull":
 
 def control_timeout(args: argparse.Namespace) -> int:
     case = args.cases[0]
-    if case == "recapture-F1":
+    if case == "recapture-F1" or case in PROPAGATION_CASES:
         return args.timeout
     if case in STAGED_EVENTS or case == "timeout-A1+F1":
         # Allow real replacement loading and HCCL initialization before injection.
@@ -983,7 +987,13 @@ def launch(
         if args.graph:
             env["AFD_A3_TRACE_GRAPH"] = "1"
     joined = case.startswith("joined-")
-    if event and (
+    if case in PROPAGATION_CASES:
+        env["AFD_A3_PROPAGATION"] = case
+        if case == "receiver-F1" and slot.name == "F0":
+            env["AFD_A3_INJECTION"] = json.dumps([event, len(args.devices) - 4])
+        elif case == "profile-A0" and slot.name == "A0" and change:
+            env["AFD_A3_INJECTION"] = json.dumps([event, 0])
+    elif event and (
         (joined and slot.name == "F1" and change is not None)
         or (not joined and slot.name == "A1" and change is None)
     ):
@@ -1467,10 +1477,12 @@ def stage_evidence(
 ) -> dict | None:
     """Only count a fault at the requested boundary in this round's worker."""
     joined = case.startswith("joined-")
-    name = "F1" if joined else "A1"
+    name = {"receiver-F1": "F0", "profile-A0": "A0"}.get(case, "F1" if joined else "A1")
     target = targets[name]["target"]
     tp = len(before[name]["workers"]) // len(before[name]["engines"])
-    if joined:
+    if case == "receiver-F1":
+        ranks = [target["num_attention_ranks"]]
+    elif joined:
         start = target["num_attention_ranks"] + target["ep_rank_offset"]
         ranks = list(range(start, start + len(before[name]["workers"])))
     else:
@@ -1489,7 +1501,12 @@ def stage_evidence(
             or hit["pgid"] != process.pid
             or hit["pid"] not in members
             or (joined and "::EngineCore" not in members[hit["pid"]][1])
-            or (not joined and hit["pid"] not in before[name]["workers"])
+            or (
+                not joined
+                and case != "profile-A0"
+                and hit["pid"] not in before[name]["workers"]
+            )
+            or (case == "profile-A0" and "::EngineCore" not in members[hit["pid"]][1])
             or (case == "cancel-F1" and hit["tp_rank"] not in (None, 0))
             or hit["reached"] >= hit["deadline"]
             or (case == "cancel-F1" and hit["observed"] < hit["deadline"])
@@ -1564,6 +1581,59 @@ def observe_replacements(
     return errors
 
 
+def propagation_evidence(case, hit, survivors, before, targets, path):
+    """A timeout, a disconnected owner or a failed HTTP request cannot pass."""
+    change = hit["change_id"]
+    source = hit["rank"]
+    pgid = hit["pgid"]
+    profile = case == "profile-A0"
+    label = "holding" if profile else "probing"
+    origin = graph_record(
+        f"graph-{pgid}-{source}-", pgid, source, {hit["pid"]: True}, f"{label}-{change}"
+    )
+    if profile:
+        if hit["pid"] not in group_members(pgid):
+            raise RuntimeError("Replacement Store owner exited before verification")
+    elif not origin["pending"] or not origin["replays"]:
+        raise RuntimeError("No outstanding receiver batch during injection")
+    received = {}
+    for slot in survivors:
+        processes = before[slot.name]
+        leader = processes["leader"][0]
+        first = slot.offset * slot.tp
+        if slot.name.startswith("F"):
+            first += targets[slot.name]["target"]["num_attention_ranks"]
+        for rank in range(first, first + len(slot.devices)):
+            if rank == source:
+                continue
+            record = graph_record(
+                f"graph-{leader}-{rank}-",
+                leader,
+                rank,
+                processes["workers"],
+                f"received-{change}",
+            )
+            if (
+                record["error"] != f"A3 injected failure: {case}"
+                or record["epoch"] != origin["epoch"]
+                or record["ns"] < hit["reached"] * 1e9
+            ):
+                raise RuntimeError(f"Unexpected propagation evidence: {record}")
+            received[rank] = record
+    now = time.monotonic()
+    elapsed = now - hit["reached"]
+    if elapsed >= PROPAGATION_LIMIT_SECONDS or now >= hit["deadline"]:
+        raise RuntimeError(f"Late failure propagation: {elapsed:.3f}s")
+    if any(RESULTS.glob(f"graph-*-verified-{change}.json")):
+        raise RuntimeError("Failed startup emitted verified")
+    save(
+        path / "propagation.json",
+        dict(origin=origin, received=received, elapsed_s=elapsed),
+    )
+    if profile:
+        (RESULTS / f"release-{change}").touch()
+
+
 def verify_failure(
     case: str,
     survivors: list[Slot],
@@ -1582,6 +1652,7 @@ def verify_failure(
     paused_samples = {slot.name: 0 for slot in survivors if slot.name.startswith("A")}
     confirmed = False
     injected = case not in STAGED_EVENTS
+    propagation_hit = None
     history: dict[str, list[dict]] = {}
     connected: set[int] = set()
     tp = len(before["A1"]["workers"]) // len(before["A1"]["engines"])
@@ -1600,11 +1671,16 @@ def verify_failure(
             if record is not None:
                 save(path / "injection.json", record)
                 injected = True
+                if case in PROPAGATION_CASES:
+                    propagation_hit = record["hits"][0]
+                    deadline = min(
+                        deadline, propagation_hit["reached"] + PROPAGATION_LIMIT_SECONDS
+                    )
         statuses = {}
         paused = {}
         after = {}
         errors = []
-        if len(victims) > 1 or case == "recapture-F1":
+        if len(victims) > 1 or case == "recapture-F1" or case in PROPAGATION_CASES:
             errors.extend(
                 observe_replacements(case, victims, processes, change, path, history)
             )
@@ -1663,7 +1739,7 @@ def verify_failure(
                 errors.append("Missing post-replay observation")
         # Warmup tests a failed probe after successful retirement. A delayed
         # Worker prevents its entire service from reaching the local barrier.
-        warmup = case in ("warmup-F1", "recapture-F1")
+        warmup = case in ("warmup-F1", "recapture-F1", *PROPAGATION_CASES)
         if case == "cancel-F1" and any(RESULTS.glob(f"graph-*-released-{change}.json")):
             errors.append("Graph released before all workers finished")
         evidence = retirement_evidence(
@@ -1702,6 +1778,10 @@ def verify_failure(
             and (case in STAGED_EVENTS or now >= deadline - FAILURE_GRACE_SECONDS)
         ):
             if confirmed and not evidence["errors"]:
+                if propagation_hit is not None:
+                    propagation_evidence(
+                        case, propagation_hit, survivors, before, targets, path
+                    )
                 return
             confirmed = True
         time.sleep(1)
@@ -2138,6 +2218,14 @@ def main() -> None:
         parser.error("--all-buckets requires --graph")
     elif args.diagnose_graph and (not args.graph or args.cases not in (["A0"], ["A1"])):
         parser.error("--diagnose-graph requires --graph and a single A0 or A1 case")
+    elif args.cases[0] in PROPAGATION_CASES and (
+        not args.graph
+        or args.attention_tp != (2 if args.cases[0] == "receiver-F1" else 1)
+        or args.timeout <= PROPAGATION_LIMIT_SECONDS
+    ):
+        parser.error(
+            "Use graph TP2 for receiver-F1 or graph TP1 for profile-A0, timeout > 30s"
+        )
     elif "recapture-F1" in args.cases and (not args.graph or args.attention_tp != 1):
         parser.error("Run recapture-F1 with graph TP1 to isolate the failing worker")
     elif args.graph and (

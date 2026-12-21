@@ -1061,6 +1061,24 @@ probe eager-tp2-a0 2 "$normal" A0
 
 仅比较**同一阶段、同一报错**：两种角色都在同一物理对失败，优先查该设备对；A0 跨设备失败且 A1 对照正常，优先查 A0 特有路径，不能直接断定 Store 故障。TP2 Eager 同样失败则不依赖捕图；TP1 通过只表明缩小 TP 后未复现。全部通过记为未复现，不据此认定已修复。
 
+### 6.14 图恢复异常传播：R1、R2
+
+仅验证软件异常传播和失败隔离。使用第 6.10 节开头的环境准备命令，**从包含本次生产修复和测试脚本的提交重建 Push 镜像**，核对镜像 revision 并设置 `OUT`、`tp1`、`tp2`。不能只在 `c5ec4be` 上挂载脚本。每例独立容器，均先通过冷启动及基线推理。R1 在新镜像执行 B2，R2 复用该结果。
+
+```bash
+"${tp2[@]}" --graph FULL_DECODE_ONLY --cases receiver-F1 --out "$OUT/r1" 2>&1 | tee "$OUT/r1.log"
+"${tp1[@]}" --graph FULL_DECODE_ONLY --skip-b2 --cases profile-A0 --out "$OUT/r2" 2>&1 | tee "$OUT/r2.log"
+```
+
+| 轮次 | 注入边界 | 必要证据 |
+| --- | --- | --- |
+| R1 | 替换 F1；健康 F0 首个 rank 在新图入队、发布 service 且本地验证进入 probe 等待后，从接收线程的 `_complete_graph` 入口抛错 | `probing` 记录包含在途 Replay；F0 保持进程身份并返回 failed，其他存活 rank 从 Store 读到原错 |
+| R2 | 替换 A0；以 TP1 隔离初始化路径，在新 Store 建连后、Worker 绑定前的 `profile_run` 入口抛错 | `holding` 记录确认发布后暂留 Store 所有者；其进程仍在时所有存活 rank 读到原错并完成失败检查 |
+
+检查各轮 `summary.json` 为 passed，以及 `01-*/` 下的 `injection.json`、`propagation.json`、`failure-checks.json`、`retirement.json` 和 `replacements.json`。脚本按 UUID、epoch、PID 和 CAM rank 核对证据。注入后 30 秒内且在控制期限前，存活实例应全部进入 failed，同一请求重试仍为 failed，存活 A 拒绝推理（503），无 verified 或 ready，旧组只退役一次。30 秒含驱动轮询与复查，仅作为本实验上限，不代表生产恢复时间承诺。R2 验证结束后释放测试门，最迟 60 秒或本地期限自动解除。
+
+没有命中注入、只观察到进程退出、Store 断连或超时均不通过。这里注入的是 Python 异常，不模拟设备故障，也不验证 H6 触发根因或 H8 远端写入时序。
+
 ## 7. 快速定位和重跑
 
 `OUT` 是本次检查的宿主机目录。容器里的 `/results` 对应单次 `--out`，例如 `$OUT/push`。如果换了终端，请用第 2 节打印的绝对路径恢复 `OUT`。日志一直写在服务**最近一次启动**时的目录中，第 2 轮存活的 F1 仍向 `01-F1/F1.log` 写日志。

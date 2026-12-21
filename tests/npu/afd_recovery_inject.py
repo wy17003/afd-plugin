@@ -554,6 +554,93 @@ def diagnose_graph(runner, slot, change, rank, epoch):
     return finish
 
 
+def observe_startup_error(change, rank, event):
+    """Record receipt from the real Store, not an RPC or a log substring."""
+    from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
+        AsyncCAMGraphStartup,
+    )
+
+    check = AsyncCAMGraphStartup._check_store_failure
+    lock = threading.Lock()
+    observed = False
+
+    def checked(startup):
+        nonlocal observed
+        try:
+            check(startup)
+        except Exception as exc:
+            if str(exc) == f"A3 injected failure: {event}":
+                with lock:
+                    if not observed:
+                        graph_record(
+                            rank,
+                            startup.session_epoch,
+                            f"received-{change}",
+                            error=str(exc),
+                        )
+                        observed = True
+            raise
+
+    AsyncCAMGraphStartup._check_store_failure = checked
+
+
+def inject_profile_failure(change, rank, deadline, event, inject):
+    from afd_plugin.v1.worker.npu.attention_model_runner_v2 import (
+        AFDNPUAttentionModelRunnerV2,
+    )
+
+    def profile(runner, *args, **kwargs):
+        startup = runner.connector.graph_startup
+        publish = startup.fail
+        owner = threading.get_ident()
+
+        def hold_owner(error):
+            publish(error)
+            if (
+                threading.get_ident() != owner
+                or str(error) != f"A3 injected failure: {event}"
+            ):
+                return
+            # Keep the TCPStore owner alive until the driver has verified all
+            # surviving services. A disconnect cannot substitute for delivery.
+            graph_record(rank, startup.session_epoch, f"holding-{change}")
+            release = Path("/results") / f"release-{change}"
+            limit = min(deadline, time.monotonic() + GATE_SECONDS)
+            while not release.exists() and time.monotonic() < limit:
+                time.sleep(POLL_SECONDS)
+
+        startup.fail = hold_owner
+        inject(event, (change, rank, deadline))
+
+    AFDNPUAttentionModelRunnerV2.profile_run = profile
+
+
+def inject_receiver_failure(runner, change, rank, event, inject):
+    startup = runner.connector.graph_startup
+    wait = startup._wait
+    probing = threading.Event()
+
+    def waiting(keys, deadline=None):
+        if any("/probe/" in key for key in keys):
+            probing.set()
+        return wait(keys, deadline)
+
+    def complete():
+        if not runner._service_announced or not probing.wait(GATE_SECONDS):
+            raise RuntimeError("Receiver did not reach the graph probe wait")
+        graph_record(
+            rank,
+            startup.session_epoch,
+            f"probing-{change}",
+            pending=runner._graph_pending,
+            replays=runner._graph_replay_count,
+        )
+        inject(event, (change, rank, startup.deadline))
+
+    startup._wait = waiting
+    runner._complete_graph = complete
+
+
 def graph_observer():
     bound: weakref.ReferenceType | None = None
     recorded = set()
@@ -619,10 +706,24 @@ def graph_observer():
 def install(event: str | None, selected_rank: int | None) -> None:
     tp_rank = None
     slot = os.environ.get("AFD_A3_SKEW")
+    propagation = os.environ.get("AFD_A3_PROPAGATION")
     finished = None
 
     def inject(name: str, args: tuple) -> None:
         nonlocal tp_rank, finished
+        if propagation and name == "afd.cam.candidate":
+            change, rank, deadline = args
+            observe_startup_error(change, rank, propagation)
+            if event == "profile-A0" and rank == selected_rank:
+                inject_profile_failure(change, rank, deadline, event, inject)
+            return
+        if event == "receiver-F1" and name == "afd.graph.captured":
+            runner = args[0]
+            change = runner.connector._recovery.change_id
+            rank = runner.connector.world_rank
+            if change and rank == selected_rank:
+                inject_receiver_failure(runner, change, rank, event, inject)
+            return
         if name == "afd.worker.tp":
             tp_rank = record_tp(*args)
             if slot == "A0":
