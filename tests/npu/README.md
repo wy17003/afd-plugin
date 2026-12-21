@@ -18,6 +18,7 @@ The other services keep their original processes.
 | [`afd_tp_recovery_a3.py`](afd_tp_recovery_a3.py) | Section 6.4 image, 4 free A3 DIEs, no weights | [Probe Eager TP2 reuse after AsyncPush cancellation](AFD_RECOVERY_A3.md#65-tp2-eager) independently of service recovery. |
 | [`afd_graph_recovery_a3.py`](afd_graph_recovery_a3.py) | Section 6.7 image, 4 free A3 DIEs, synthetic weights | Run [AsyncPush graph drain, binding and recapture](AFD_RECOVERY_A3.md#68-asyncpush-图恢复预研) or [FFN and Attention cancellation probes](AFD_RECOVERY_A3.md#69-图取消补充实验) via `afd_tp_recovery_a3.py`. These are subgraph probes, not FULL service qualification. |
 | [`afd_recovery_inject.py`](afd_recovery_inject.py) | A3 validation image only | Record TP group and parameter identity, or hold or fail a selected recovery boundary in one service tree. The driver verifies rank and round evidence. |
+| [`afd_recovery_evidence.py`](afd_recovery_evidence.py) | CPU for offline reports; A3 for opt-in recording | Correlate replacement startup, TP calls, Store and device evidence using [the service driver](AFD_RECOVERY_A3.md#615-h6启动阶段取证). |
 | `afd_async_precision.py` | torchrun, 4 ranks | Independent dispatch and weighted-combine reference |
 | `afd_async_performance.py` | torchrun, 4 ranks | Per-operator and complete-round measurements |
 | `afd_async_common.py` | - | Protocol planning, HCCL setup, and four-stage execution |

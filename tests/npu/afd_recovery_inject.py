@@ -476,7 +476,12 @@ def diagnose_graph(runner, slot, change, rank, epoch):
             }
             del frames
             emit("stall", stacks=stacks)
-            if not attention and not done.is_set() and runner._graph_pending:
+            if (
+                not attention
+                and not done.is_set()
+                and runner._graph_pending
+                and not os.environ.get("AFD_A3_FORENSICS")
+            ):
                 try:
                     emit("headers.begin")
                     emit("headers.end", headers=dispatch_headers(runner))
@@ -806,5 +811,11 @@ def install(event: str | None, selected_rank: int | None) -> None:
 
 if __name__ == "sitecustomize":
     install(*json.loads(os.environ.get("AFD_A3_INJECTION", "[null, null]")))
+    if os.environ.get("AFD_A3_FORENSICS"):
+        from afd_recovery_evidence import install_evidence
+
+        install_evidence(
+            os.environ["AFD_A3_FORENSICS"], os.getenv("AFD_A3_REPLACEMENT")
+        )
 elif __name__ == "__main__":
     native_tp_rank(int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], Path(sys.argv[4]))

@@ -1079,6 +1079,53 @@ probe eager-tp2-a0 2 "$normal" A0
 
 没有命中注入、只观察到进程退出、Store 断连或超时均不通过。这里注入的是 Python 异常，不模拟设备故障，也不验证 H6 触发根因或 H8 远端写入时序。
 
+### 6.15 H6：启动阶段取证
+
+仅在原 A3 环境执行。复用通过 R1/R2 的镜像和同一权重，挂载本次测试脚本，不用旧版生产镜像做新验收。下面的命令一次只启动一个容器。先跑同物理 DIE 的 A1 对照，再跑 A0；如出现设备异常，停止后续实验，保留原目录，确认设备恢复后再继续。
+
+```bash
+cd /home/cyz/afd-plugin-a3-step21
+set -euo pipefail
+umask 077
+test -z "$(git status --porcelain)"
+ID=sha256:11c7b8912a7a291dab7fe56c6dcc5898befbae8f15292dea70db5278337cfed9
+REV=489900b19bc526975fdaac79b8311d5a74134934
+test "$(docker image inspect "$ID" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$REV"
+MODEL=/home/cyz/DeepSeek-V4-Flash-w4a8-mtp
+mkdir -p afd-results
+OUT=$(mktemp -d "$PWD/afd-results/evidence.XXXXXXXX")
+echo "OUT=$OUT"
+git rev-parse HEAD | tee "$OUT/commit.txt"
+echo "$ID $REV" | tee "$OUT/image.txt"
+docker ps
+npu-smi info -m
+npu-smi info | tee "$OUT/host.log"
+df -h "$OUT"
+EVIDENCE=tests/npu/afd_recovery_evidence.py
+trace=(python3 -u tests/npu/afd_recovery_a3.py run --image "$ID" --mount-harness
+       --model "$MODEL" --mode push --attention-tp 2 --graph FULL_DECODE_ONLY
+       --all-buckets --skip-b2 --forensics)
+collect() {
+  local name=$1 case=$2 devices=$3 rc=0
+  local cmd=("${trace[@]}" --devices "$devices" --cases "$case" --out "$OUT/$name")
+  "${cmd[@]}" --dry-run | tee "$OUT/$name.plan"
+  "${cmd[@]}" 2>&1 | tee "$OUT/$name.log" || rc=$?
+  if [[ -f "$OUT/$name/01-$case/target.json" ]]; then
+    python3 "$EVIDENCE" "$OUT/$name/01-$case" > "$OUT/$name.json"
+  fi
+  return "$rc"
+}
+collect h6-a1 A1 2,3,0,1,4,5,6,7
+collect h6-a0 A0 0,1,2,3,4,5,6,7
+```
+
+**判读顺序。** 服务功能仍按第 6.11 节判定。失败时也可单独运行 `python3 "$EVIDENCE" "$OUT/h6-a0/01-A0"`。仅分析单轮目录。保存原始日志、镜像、`plog/`、`devices-timeline.log` 和同时间段宿主驱动、slog 记录，勿只保留摘要。
+
+1. `startup-*.jsonl` 在替代 A 初始化前安装，记录原生组初始化、模型加载、建组、预热、profile、KV、捕图；存活端由本地同步完成开始记录。按 PID、物理 DIE、UUID、epoch 对齐。对照 `store.enter`、`store.returned` 和 `sockets.jsonl` 的首个监听样本、连接状态变化（每 250 ms 采样，0A 监听、01 已连接）。回调时间不是监听时间；区分等连接与进入组后等待。探针不连接 Store。
+2. `tp_host_prefix_equal` 只比较替代 A 两个 rank 在相同边界之前经 TP coordinator 可见的调用顺序、形状、类型和维度；空值表示无可比调用。差异需核对分支，返回不代表设备完成，不能覆盖原生内部或已捕获图内的通信。分配器计数不等于可用物理内存。
+3. 用 `verification` 和原始 `verify-*.jsonl` 区分 Replay 提交、有限值读取、同步、CAM 回环及 probe 发布；本模式不从诊断线程读取设备头。缺文件、时间段或错误现场记证据不足。仅在开启包装后出现的现象，先在同布局仅开 `--collect-plog` 对照。
+4. `signals` 保留日志行号和 PC 相对偏移。按原镜像、设备、PID、stream/task 和 kernel ID 对齐 plog、slog、驱动告警及算子二进制；例如历史 `+0x18f8` 需要原 `c5ec4be` 镜像的实际加载映射，不能用当前同名算子直接归因。区分首发与清理阶段错误；只见分配失败、AllReduce 或断连时不判普通显存不足、通信组故障或 Store 根因。
+
 ## 7. 快速定位和重跑
 
 `OUT` 是本次检查的宿主机目录。容器里的 `/results` 对应单次 `--out`，例如 `$OUT/push`。如果换了终端，请用第 2 节打印的绝对路径恢复 `OUT`。日志一直写在服务**最近一次启动**时的目录中，第 2 轮存活的 F1 仍向 `01-F1/F1.log` 写日志。

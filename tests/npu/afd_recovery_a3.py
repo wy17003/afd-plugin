@@ -480,6 +480,14 @@ def docker_run(args: argparse.Namespace) -> None:
         "/etc/ascend_install.info",
     ):
         cmd += ["-v", f"{path}:{path}:ro"]
+    if args.forensics:
+        helper = Path(__file__).with_name("afd_recovery_evidence.py")
+        cmd += [
+            "--env",
+            f"AFD_EVIDENCE_SHA256={hashlib.sha256(helper.read_bytes()).hexdigest()}",
+            "-v",
+            f"{helper}:/opt/afd-plugin/tests/npu/{helper.name}:ro",
+        ]
     if args.mount_harness:
         for source, dest in (
             (ROOT / SCRIPT, f"/opt/afd-plugin/{SCRIPT}"),
@@ -519,6 +527,8 @@ def docker_run(args: argparse.Namespace) -> None:
         cmd.append("--all-buckets")
     if args.diagnose_graph:
         cmd.append("--diagnose-graph")
+    if args.forensics:
+        cmd.append("--forensics")
     if args.collect_plog:
         cmd.append("--collect-plog")
     if args.skip_b2:
@@ -573,6 +583,8 @@ def preview(args: argparse.Namespace) -> None:
         port = INITIAL_STORE_PORT + i
         targets = topology(slots, ip, port)
         change = targets[victims[0]]["change_id"]
+        if args.forensics:
+            print("forensics:", case, "rank lifecycle, TCPStore sockets, plog")
         if case == skew.CASE:
             print("A0: hold TP1 before decode AllGather; require TP0 pending")
         if args.msprof:
@@ -1002,8 +1014,13 @@ def launch(
         env["AFD_A3_INJECTION"] = json.dumps([event, rank])
     if args.graph:
         env["AFD_A3_GRAPH"] = args.graph
+    if args.forensics:
+        env["AFD_A3_FORENSICS"] = slot.name
+        if change:
+            env["AFD_A3_REPLACEMENT"] = change
     if args.diagnose_graph:
         env["AFD_A3_DIAGNOSE_GRAPH"] = slot.name
+    if args.diagnose_graph or args.forensics:
         # Reuse the compact layout calculator shipped in the A3 test image.
         env["PYTHONPATH"] = os.pathsep.join(
             filter(None, [str((ROOT / SCRIPT).parent), env.get("PYTHONPATH")])
@@ -1934,6 +1951,7 @@ def inside(args: argparse.Namespace) -> None:
         "attention_tp": args.attention_tp,
         "graph_requested": args.graph,
         "diagnose_graph": args.diagnose_graph,
+        "forensics": args.forensics,
         "collect_plog": args.collect_plog or args.diagnose_graph,
         "all_buckets": args.all_buckets,
         "ip": ip,
@@ -1943,6 +1961,12 @@ def inside(args: argparse.Namespace) -> None:
         "status": "running",
     }
     summary = RESULTS / "summary.json"
+    if args.forensics:
+        helper = Path(__file__).with_name("afd_recovery_evidence.py")
+        signature = hashlib.sha256(helper.read_bytes()).hexdigest()
+        if os.environ.get("AFD_EVIDENCE_SHA256") != signature:
+            raise RuntimeError("A3 evidence helper differs from host")
+        report["evidence_sha256"] = signature
     save(summary, report)
     stop = Event()
     sampler = None
@@ -2018,7 +2042,12 @@ def inside(args: argparse.Namespace) -> None:
                 if args.msprof
                 else nullcontext()
             )
-            with capture:
+            observe = nullcontext()
+            if args.forensics:
+                from afd_recovery_evidence import observe_round
+
+                observe = observe_round(path, targets, case)
+            with observe, capture:
                 after = recover(args, case, slots, processes, before, targets, path)
             if case == skew.CASE:
                 skew.verify_skew(path, targets["A0"]["change_id"], before, args.msprof)
@@ -2133,6 +2162,11 @@ def main() -> None:
         commands.add_parser("inside", help="Internal container entry point"),
     ):
         sub.add_argument(
+            "--forensics",
+            action="store_true",
+            help="Trace one TP2 graph recovery without changing the control protocol",
+        )
+        sub.add_argument(
             "--graph",
             choices=GRAPH_MODES,
             help="Attention ACL graph mode (default: eager)",
@@ -2182,6 +2216,18 @@ def main() -> None:
             help="Run pairs, failures, cold or standalone native-tp alone.",
         )
     args = parser.parse_args()
+    if args.action in ("inside", "run") and args.forensics:
+        if (
+            args.cases not in (["A0"], ["A1"])
+            or not args.graph
+            or args.attention_tp != 2
+            or args.msprof
+        ):
+            parser.error(
+                "--forensics requires one TP2 graph A0 or A1, without --msprof"
+            )
+        args.collect_plog = True
+        args.diagnose_graph = True
     if args.action == "check-pull":
         check_pull(
             args.built_image or args.base_image,
