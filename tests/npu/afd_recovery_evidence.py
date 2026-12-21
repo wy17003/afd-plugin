@@ -5,11 +5,15 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import json
 import os
 import re
+import struct
+import subprocess
 import sys
+import tarfile
 import threading
 import time
 from contextlib import contextmanager
@@ -21,6 +25,10 @@ RESULTS = Path("/results")
 SOCKET_INTERVAL = 0.25
 TP_WIDTH = 2
 ATTENTION_MODULE = "afd_plugin.v1.worker.npu.attention_worker"
+ACL_D2H = 2
+SYSTEM_SECONDS = 180
+PROFILER_START_SECONDS = 15
+PROFILER_EXIT_SECONDS = SYSTEM_SECONDS + 30
 
 
 def stamp():
@@ -227,8 +235,123 @@ class AttentionImport:
         return spec
 
 
+def snapshot(cam, trace, label):
+    """Read only this Worker's still-owned input range, before candidate publication."""
+    import acl
+    from afd_async_common import (
+        ALIGNMENT,
+        INT32_BYTES,
+        MAX_AIV_COUNT,
+        HarnessConfig,
+        window_requirements,
+    )
+
+    from afd_plugin.connectors.npu.async_cam_runtime.async_cam_window import (
+        query_hccl_window,
+    )
+
+    config = HarnessConfig(
+        attn_ranks=cam.attn_size,
+        moe_ranks=cam.ffn_size,
+        tp_size=cam.tp_size,
+        experts_per_rank=cam.expert_per_rank,
+        top_k=cam.topk,
+        hidden_size=cam.hidden_size,
+        dynamic_quant=cam.dynamic_quant,
+        max_seq_len=cam.max_num_batched_tokens,
+    )
+    attention = trace.rank < config.attn_ranks
+    window = query_hccl_window(cam.group_name, trace.rank)
+    size = window_requirements(config)[
+        "attention_min_bytes" if attention else "moe_min_bytes"
+    ]
+    if not 0 < size <= window.size:
+        raise RuntimeError("Invalid local compact CAM range")
+    buf = ctypes.create_string_buffer(size)
+    begin = time.monotonic_ns()
+    status = acl.rt.memcpy(ctypes.addressof(buf), size, window.address, size, ACL_D2H)
+    end = time.monotonic_ns()
+    if status:
+        raise RuntimeError(f"Old CAM observation failed: acl.rt.memcpy {status}")
+    # A contains local dispatch statistics, per-F ready words and a shared
+    # routed payload. The F layout instead has one disjoint region per A.
+    data = memoryview(buf).cast("B")
+    flags = None
+    if attention:
+        offset = INT32_BYTES * (config.moe_ranks + config.total_experts) * MAX_AIV_COUNT
+        if offset % ALIGNMENT or config.moe_ranks * INT32_BYTES > ALIGNMENT:
+            raise RuntimeError("Unexpected A3 Combine layout")
+        flags = struct.unpack_from(f"<{config.moe_ranks}I", data, offset)
+        parts = {"cs_payload": data[offset + ALIGNMENT : size - ALIGNMENT]}
+    else:
+        stride = (size - ALIGNMENT) // config.attn_ranks
+        parts = {
+            f"ds_{i}": data[i * stride : (i + 1) * stride]
+            for i in range(config.attn_ranks)
+        }
+    trace.emit(
+        "window." + label,
+        old_epoch=cam.graph_startup.session_epoch,
+        comm=cam.group_name,
+        address=window.address,
+        size=window.size,
+        begin_ns=begin,
+        end_ns=end,
+        flags=flags,
+        digests={
+            key: hashlib.sha256(value).hexdigest() for key, value in parts.items()
+        },
+    )
+
+
+def observe_destroy(cam, trace):
+    import torch
+
+    def destroy(original, *args, **kwargs):
+        group = args[0] if args else kwargs.get("group")
+        if group is None or group is not cam.cam_pg:
+            return original(*args, **kwargs)
+        trace.emit("destroy.begin", old_epoch=cam.graph_startup.session_epoch)
+        result = original(*args, **kwargs)
+        trace.emit("destroy.returned", old_epoch=cam.graph_startup.session_epoch)
+        return result
+
+    trace.wrap(torch.distributed, "destroy_process_group", destroy)
+
+
+def observe_victim(runner):
+    # No extra device calls. Only persist events for the armed round.
+    original = runner._complete_graph
+    cam = runner.connector
+    folder = RESULTS / "01-stream-F1"
+    path = folder / f"victim-{cam.world_rank}-{os.getpid()}.jsonl"
+
+    def complete():
+        active = folder.is_dir()
+        if active:
+            append(
+                path,
+                stage="pending",
+                epoch=cam.graph_startup.session_epoch,
+                replays=runner._graph_replay_count,
+            )
+        result = original()
+        if active:
+            append(
+                path,
+                stage="synchronized",
+                epoch=cam.graph_startup.session_epoch,
+                replays=runner._graph_replay_count,
+            )
+        return result
+
+    runner._complete_graph = complete
+
+
 def install_evidence(slot, replacement):
     trace = None
+    old_cam = None
+    windows = bool(os.environ.get("AFD_A3_TRACE_GRAPH"))
 
     def start(worker, original):
         nonlocal trace
@@ -237,16 +360,29 @@ def install_evidence(slot, replacement):
         return trace.replacement(worker, original)
 
     def audit(name, args):
-        nonlocal trace
+        nonlocal trace, old_cam
         if name == "afd.worker.graph":
             phase, change, worker = args
-            if phase == "finished":
+            if phase == "bind" and windows and slot == "F1" and not replacement:
+                observe_victim(worker.model_runner)
+            elif phase == "finished":
                 cam = worker.model_runner.connector
                 trace = RankTrace(slot, cam.world_rank, change)
                 trace.watch_cam(cam)
                 trace.emit("drained", old_epoch=cam.graph_startup.session_epoch)
+                if windows:
+                    old_cam = cam
+                    snapshot(cam, trace, "local_sync")
+                    observe_destroy(cam, trace)
             elif phase == "verified" and trace is not None:
                 trace.finish()
+                old_cam = None
+        elif name in ("afd.cam.window", "afd.cam.candidate") and old_cam is not None:
+            if trace is None or (args[0], args[1]) != (trace.change, trace.rank):
+                raise RuntimeError("Mismatched CAM window observation")
+            snapshot(
+                old_cam, trace, "quiescent" if name == "afd.cam.window" else "candidate"
+            )
         elif name == "afd.graph.captured" and trace is not None:
             trace.emit("captured", actual_rank=args[0].connector.world_rank)
 
@@ -278,7 +414,68 @@ def watch_sockets(path, change, port, stop):
 
 
 @contextmanager
+def system_profile(path):
+    """One independent sampler, not a dynamic attach to the dying F1."""
+    folder = path / "system"
+    folder.mkdir()
+    devices = os.environ["ASCEND_RT_VISIBLE_DEVICES"]
+    cmd = [
+        "msprof",
+        f"--output={folder}",
+        f"--sys-devices={devices}",
+        f"--sys-period={SYSTEM_SECONDS}",
+        "--sys-hardware-mem=on",
+        "--clear=off",
+    ]
+    events = folder / "collector.jsonl"
+    append(events, stage="launch", command=cmd)
+    with (folder / "msprof.log").open("wb") as log:
+        process = subprocess.Popen(
+            cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
+        )
+        try:
+            # Wait outside the injection interval. The output directory is
+            # only a startup observation, not evidence of a device sample.
+            limit = time.monotonic() + PROFILER_START_SECONDS
+            while not any(folder.glob("PROF_*")) and time.monotonic() < limit:
+                if process.poll() is not None:
+                    break
+                time.sleep(SOCKET_INTERVAL)
+            if process.poll() is not None:
+                raise RuntimeError(
+                    "System profiler exited before injection; see msprof.log"
+                )
+            append(
+                events,
+                stage="armed",
+                pid=process.pid,
+                output_seen=any(folder.glob("PROF_*")),
+            )
+
+            def wait_for_exit():
+                append(events, stage="exit", pid=process.pid, returncode=process.wait())
+
+            monitor = threading.Thread(target=wait_for_exit, daemon=True)
+            monitor.start()
+            try:
+                yield
+            finally:
+                monitor.join(timeout=PROFILER_EXIT_SECONDS)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            append(
+                events, stage="reaped", pid=process.pid, returncode=process.returncode
+            )
+
+
+@contextmanager
 def observe_round(path, targets, case):
+    if case == "stream-F1":
+        with system_profile(path):
+            yield
+        return
     owner = targets["A0"]
     stop = threading.Event()
     thread = threading.Thread(
@@ -457,10 +654,230 @@ def h6_report(path):
     )
 
 
+def window_changes(path, timeline, worker):
+    rank, pid = worker["rank"], worker["pid"]
+    change, old = timeline["change_id"], timeline["old_epoch"]
+    file = path.parent / f"startup-{change}-{rank}-{pid}.jsonl"
+    if not file.is_file():
+        return {"gap": "missing snapshots"}
+    rows = [
+        r for r in read_rows(file) if r["stage"].startswith(("window.", "destroy."))
+    ]
+    if [r["stage"] for r in rows] != [
+        "window.local_sync",
+        "window.quiescent",
+        "window.candidate",
+        "destroy.begin",
+        "destroy.returned",
+    ] or any(
+        (r["pid"], r["rank"], r["change_id"], r["old_epoch"])
+        != (pid, rank, change, old)
+        for r in rows
+    ):
+        return {"gap": "incomplete or mismatched old session"}
+    local, quiet, candidate, begin, end = rows
+    for sample in (local, quiet, candidate):
+        if (sample["address"], sample["size"], sample["comm"]) != (
+            worker["address"],
+            worker["bytes"],
+            worker["comm"],
+        ):
+            return {"gap": "old window identity mismatch"}
+    last_sync = max(w["finished"]["ns"] for w in timeline["workers"] if "finished" in w)
+    if not (
+        worker["finished"]["ns"] <= local["begin_ns"] <= local["end_ns"]
+        and max(local["end_ns"], last_sync)
+        <= quiet["begin_ns"]
+        <= quiet["end_ns"]
+        <= worker["released"]["ns"]
+        <= candidate["begin_ns"]
+        <= candidate["end_ns"]
+        <= begin["ns"]
+        <= end["ns"]
+    ):
+        return {"gap": "invalid fence or sample order"}
+
+    def delta(left, right):
+        changed = [k for k, v in left["digests"].items() if v != right["digests"][k]]
+        if left["flags"] is not None:
+            changed.extend(
+                f"cs_flag_from_{i}"
+                for i, (a, b) in enumerate(
+                    zip(left["flags"], right["flags"], strict=True),
+                    start=sum(w["slot"].startswith("A") for w in timeline["workers"]),
+                )
+                if a != b
+            )
+        return changed
+
+    return dict(
+        local_to_quiescent=delta(local, quiet),
+        quiescent_to_candidate=delta(quiet, candidate),
+        first_read_after_all_sync=local["begin_ns"] >= last_sync,
+        destroy_call_ns=[begin["ns"], end["ns"]],
+    )
+
+
+def h8_report(path):
+    summary = path.parent / "summary.json"
+    service = json.loads(summary.read_bytes()) if summary.exists() else None
+    if not (path / "timeline.json").is_file():
+        return dict(
+            device_timeline="incomplete",
+            gaps=["missing timeline.json"],
+            service=service,
+            remote_write_completion="unproven",
+        )
+    timeline = json.loads((path / "timeline.json").read_bytes())
+    fault = timeline["fault"]
+    change = timeline["change_id"]
+    stopped = json.loads((path / "stopped.json").read_bytes())
+    targets = json.loads((path / "target.json").read_bytes())
+    cold = json.loads((path.parent / "00-cold/graph.json").read_bytes())
+    windows = {}
+    victims = {}
+    gaps = []
+    if (
+        sorted(w["rank"] for w in timeline["workers"]) != list(range(8))
+        or {w["rank"] for w in timeline["workers"] if w["slot"] == "F1"} != {6, 7}
+        or timeline["old_epoch"] == timeline["new_epoch"]
+        or stopped["change_id"] != change
+        or stopped["groups"]["F1"] != fault
+        or {t["change_id"] for t in targets.values()} != {change}
+    ):
+        raise ValueError("Invalid H8 rank set, fault identity or epoch transition")
+    for worker in timeline["workers"]:
+        rank = worker["rank"]
+        original = cold[str(rank)]
+        if (
+            original["epoch"] != timeline["old_epoch"]
+            or any(
+                original[k] != worker[k] for k in ("pid", "address", "bytes", "comm")
+            )
+            or (worker["slot"] == "F1" and original["pgid"] != fault["pgid"])
+        ):
+            raise ValueError(f"Old session mismatch for rank {rank}")
+        if not worker["profiles"]:
+            gaps.append(f"no raw device data for DIE {worker['device']}")
+        if worker["slot"] != "F1":
+            windows[rank] = window_changes(path, timeline, worker)
+            if "gap" in windows[rank]:
+                gaps.append(f"rank {rank}: {windows[rank]['gap']}")
+            continue
+        file = path / f"victim-{rank}-{worker['pid']}.jsonl"
+        rows = read_rows(file) if file.is_file() else []
+        if any(r["stage"] == "incomplete_record" for r in rows):
+            gaps.append(f"truncated receiver evidence for rank {rank}")
+        valid = [
+            r
+            for r in rows
+            if r.get("epoch") == timeline["old_epoch"] and r["ns"] <= fault["sent_ns"]
+        ]
+        victims[rank] = valid[-2:]
+        if not valid:
+            gaps.append(f"no pre-kill receiver event for rank {rank}")
+    collector = path / "system/collector.jsonl"
+    events = read_rows(collector) if collector.is_file() else []
+    stages = {row["stage"]: row for row in events}
+    last_sync = max(w["finished"]["ns"] for w in timeline["workers"] if "finished" in w)
+    if not (
+        "armed" in stages
+        and "exit" in stages
+        and stages["armed"]["pid"] == stages["exit"]["pid"]
+        and stages["armed"]["ns"]
+        < fault["sent_ns"]
+        < fault["empty_ns"]
+        < last_sync
+        < stages["exit"]["ns"]
+        and stages["exit"]["returncode"] == 0
+    ):
+        gaps.append("no independent collector spanning F1 exit and survivor drain")
+    elif any(
+        sample["destroy_call_ns"][1] >= stages["exit"]["ns"]
+        for sample in windows.values()
+        if "destroy_call_ns" in sample
+    ):
+        gaps.append("collector ended before old group destruction returned")
+    return dict(
+        change_id=change,
+        service=service,
+        old_epoch=timeline["old_epoch"],
+        new_epoch=timeline["new_epoch"],
+        fault=fault,
+        gaps=gaps,
+        survivor_windows=windows,
+        changed_after_quiescence=[
+            rank
+            for rank, values in windows.items()
+            if values.get("quiescent_to_candidate")
+        ],
+        victim_host_tail=victims,
+        collector=events,
+        remote_write_completion="unproven",
+        device_timeline="incomplete" if gaps else "needs_review",
+    )
+
+
+def archive_report(path):
+    """Audit an existing trimmed dynamic capture without extracting device data."""
+    exports = {}
+    timeline = None
+    with tarfile.open(path, "r:gz") as archive:
+        for entry in archive:
+            if not entry.isfile() or entry.size > 1024 * 1024:
+                continue
+            match = re.search(
+                r"/01-stream-F1/(F1-\d+)/[^/]+/mindstudio_profiler_output/msprof_\d+\.json$",
+                entry.name,
+            )
+            if not match and not entry.name.endswith("/01-stream-F1/timeline.json"):
+                continue
+            handle = archive.extractfile(entry)
+            if handle is None:
+                raise ValueError(f"Unreadable evidence: {entry.name}")
+            with handle:
+                rows = json.load(handle)
+            if match:
+                if match[1] in exports:
+                    raise ValueError(f"Ambiguous exports for {match[1]}")
+                exports[match[1]] = dict(
+                    bytes=entry.size,
+                    records=len(rows),
+                    metadata_only=all(
+                        row.get("ph") == "M" or row.get("name") == "AI Core Freq"
+                        for row in rows
+                    ),
+                )
+            elif timeline is None:
+                timeline = rows
+            else:
+                raise ValueError("Ambiguous archive: more than one timeline")
+    if not timeline:
+        raise ValueError("No H8 timeline in archive")
+    victims = {
+        w["directory"]: exports.get(w["directory"])
+        for w in timeline["workers"]
+        if w["slot"] == "F1"
+    }
+    return dict(
+        change_id=timeline["change_id"],
+        victim_exports=victims,
+        remote_write_completion="unproven",
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("round", type=Path, help="One 01-A0 or 01-A1 directory")
+    parser.add_argument(
+        "round", type=Path, help="One H6/H8 round directory or an H8 review tar.gz"
+    )
     args = parser.parse_args()
+    if args.round.name.endswith(".tar.gz"):
+        print(json.dumps(archive_report(args.round), indent=2))
+        return
+    if args.round.name == "01-stream-F1":
+        print(json.dumps(h8_report(args.round), indent=2))
+        return
     if (
         args.round.name not in ("01-A0", "01-A1")
         or len(list(args.round.parent.glob("*/target.json"))) != 1

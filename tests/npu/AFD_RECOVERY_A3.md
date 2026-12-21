@@ -946,7 +946,7 @@ extra h7-soak --cases "${cycles[@]}"
 cat "$OUT/h7-soak/memory.json"
 ```
 
-**H8 · 在途 F1 故障与 CANN/HCCL 时间线，1 轮。** 先记录容器内工具版本。B1 后对原 8 个 Worker 动态附加，开始采集后才发起两条流式请求。沿用 H3 首 token、旧流中止及恢复判据。替代 F1 不附加。原 F1 被 SIGKILL，采集尾部可能丢失；不得以健康六端正常退出推断其远端写入已经完成。
+**H8 · 在途 F1 故障与 CANN/HCCL 时间线，1 轮。** 先检查容器内工具选项。B1 后对原 8 个 Worker 动态附加，开始采集后才发起两条流式请求。沿用 H3 首 token、旧流中止及恢复判据。替代 F1 不附加。原 F1 被 SIGKILL，采集尾部可能丢失；不得以健康六端正常退出推断其远端写入已经完成。
 
 ```bash
 docker run --rm --entrypoint /bin/bash "$ID" -ec '
@@ -954,7 +954,7 @@ docker run --rm --entrypoint /bin/bash "$ID" -ec '
     if [[ -f "$env" ]]; then source "$env"; break; fi
   done
   command -v msprof
-  msprof --version' 2>&1 | tee "$OUT/msprof-version.log"
+  msprof --help' 2>&1 | tee "$OUT/msprof-help.log"
 extra h8-trace --msprof --cases stream-F1
 ROUND="$OUT/h8-trace/01-stream-F1"
 cat "$ROUND/timeline.json"
@@ -1125,6 +1125,41 @@ collect h6-a0 A0 0,1,2,3,4,5,6,7
 2. `tp_host_prefix_equal` 只比较替代 A 两个 rank 在相同边界之前经 TP coordinator 可见的调用顺序、形状、类型和维度；空值表示无可比调用。差异需核对分支，返回不代表设备完成，不能覆盖原生内部或已捕获图内的通信。分配器计数不等于可用物理内存。
 3. 用 `verification` 和原始 `verify-*.jsonl` 区分 Replay 提交、有限值读取、同步、CAM 回环及 probe 发布；本模式不从诊断线程读取设备头。缺文件、时间段或错误现场记证据不足。仅在开启包装后出现的现象，先在同布局仅开 `--collect-plog` 对照。
 4. `signals` 保留日志行号和 PC 相对偏移。按原镜像、设备、PID、stream/task 和 kernel ID 对齐 plog、slog、驱动告警及算子二进制；例如历史 `+0x18f8` 需要原 `c5ec4be` 镜像的实际加载映射，不能用当前同名算子直接归因。区分首发与清理阶段错误；只见分配失败、AllReduce 或断连时不判普通显存不足、通信组故障或 Store 根因。
+
+### 6.16 H8：独立系统采集和旧窗口比对
+
+在同一 Bash 环境沿用第 6.15 节的准备命令及 `collect` 定义，两项 H6 用例无需重跑。只做一轮在途 F1 硬杀。确认 0～7 号 DIE 空闲且没有其他 profiler。此模式独占系统采集，不叠加 `--msprof` 的动态附加，也不依赖旧 F1 退出时刷新 trace。
+
+```bash
+docker run --rm --entrypoint /bin/bash "$ID" -c '
+  for env in /usr/local/Ascend/{cann,ascend-toolkit}/set_env.sh; do
+    if [[ -f $env ]]; then source "$env"; break; fi
+  done
+  command -v msprof && msprof --help' > "$OUT/msprof-help.txt" 2>&1
+for opt in sys-devices sys-period sys-hardware-mem clear; do
+  grep -F -- "--$opt" "$OUT/msprof-help.txt"
+done
+collect h8 stream-F1 0,1,2,3,4,5,6,7
+cat "$OUT/h8.json"
+docker run --rm -v "$OUT/h8/01-stream-F1/system:/capture" --entrypoint /bin/bash "$ID" -ec '
+  for env in /usr/local/Ascend/{cann,ascend-toolkit}/set_env.sh; do
+    if [[ -f "$env" ]]; then source "$env"; break; fi
+  done
+  for p in /capture/PROF_*; do
+    test -d "$p"
+    msprof --export=on --clear=off --output="$p"
+  done' 2>&1 | tee "$OUT/h8-export.log"
+```
+
+**采集与服务分开判定。** 独立进程在两条流开始前启动，采集 180 秒的设备级内存活动，目标覆盖 SIGKILL、存活端排空和旧组销毁（历史首个旧图释放约在故障后 106 秒）。检查 `01-stream-F1/system/{collector.jsonl,msprof.log,PROF_*}`。核对返回码、DIE 编号及设备样本时间是否跨越上述区间，不能仅凭采集进程存活认定覆盖。工具不支持、缺 `device_N/data`、进程组或映射错误及 D2H 读取失败均需先排查实验环境。服务是否通过按原流式恢复和推理判据独立记录。原动态采集也改为要求对应 DIE 的原始数据，只有元数据的目录不再计作有效。
+
+**旧会话证据。** `victim-*.jsonl` 是旧 F1 进入批次完成等待及其同步返回的主机边界，最后一行可能截断。`startup-*.jsonl` 记录每个存活 Worker 在本地同步后、既有全员排空确认及新组创建后、旧图释放后且 candidate 发布前的三次本地旧窗口快照。只读本地有效范围，仅写出分区摘要和就绪字；不接触已退出的进程或销毁后的地址。记录旧组 destroy 调用起止，不把旧图释放或函数返回视为物理解除映射时刻。读取和记录会扰动时序。
+
+- `local_to_quiescent` 有变化时，先看首次读取是否早于其他 rank 的同步完成。A 的 `cs_flag_from_6/7` 属于 F1；共享 CS 载荷变化本身不能归到单个 F。存活 F0 的 `ds_N` 只对应 A rank N 写到 F0 的分区。
+- `changed_after_quiescence` 非空表示相同旧窗口在全员确认后仍发生变化。核对原始快照、通信组、地址和设备事件，区分未排空写入、本地修改及布局错误；暂停安全性结论。摘要相同不能排除同值写、两次采样之间的写或 A 写向被杀 F1。
+- `remote_write_completion=unproven` 表示仍需驱动或厂商提供带旧映射身份、写入完成和解除映射或复用时刻的记录。只有可关联且时钟误差可界定的 DS/CS 和映射事件才能判定先后。系统内存采样、算子计数和恢复成功都不能代替这些记录。
+
+离线复核已有精简包可执行 `python3 "$EVIDENCE" /path/to/h8-review.9gjYGeF8.tar.gz`，只读检查时间线及被杀端的短导出，不解包。新一轮用 `python3 "$EVIDENCE" "$OUT/h8/01-stream-F1"`，保留容器原始目录。
 
 ## 7. 快速定位和重跑
 

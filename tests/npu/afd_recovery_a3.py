@@ -584,7 +584,12 @@ def preview(args: argparse.Namespace) -> None:
         targets = topology(slots, ip, port)
         change = targets[victims[0]]["change_id"]
         if args.forensics:
-            print("forensics:", case, "rank lifecycle, TCPStore sockets, plog")
+            if case == "stream-F1":
+                print(
+                    "forensics: independent system msprof and old local window digests"
+                )
+            else:
+                print("forensics:", case, "rank lifecycle, TCPStore sockets, plog")
         if case == skew.CASE:
             print("A0: hold TP1 before decode AllGather; require TP0 pending")
         if args.msprof:
@@ -1016,6 +1021,8 @@ def launch(
         env["AFD_A3_GRAPH"] = args.graph
     if args.forensics:
         env["AFD_A3_FORENSICS"] = slot.name
+        if case == "stream-F1":
+            env["AFD_A3_TRACE_GRAPH"] = "1"
         if change:
             env["AFD_A3_REPLACEMENT"] = change
     if args.diagnose_graph:
@@ -1299,7 +1306,13 @@ def memory_evidence(history: list[dict]) -> str:
 
 
 def timeline_evidence(
-    path: Path, devices: tuple[int, ...], old: dict, new: dict, retirement: dict
+    path: Path,
+    devices: tuple[int, ...],
+    old: dict,
+    new: dict,
+    retirement: dict,
+    *,
+    system: bool = False,
 ) -> str:
     """Index host fences and traces without inferring remote DMA completion."""
     epoch = old[0]["epoch"]
@@ -1309,11 +1322,14 @@ def timeline_evidence(
     for rank, device in enumerate(devices):
         slot = SLOTS[rank // 2]  # Only TP2, 2A2F, F1 fault is profiled here.
         worker = old[rank]
-        folder = path / f"{slot}-{worker['pid']}"
+        folder = path / ("system" if system else f"{slot}-{worker['pid']}")
         profiles = [
             p.name
             for p in sorted(folder.glob("PROF_*"))
-            if any(f.is_file() and f.stat().st_size for f in p.rglob("*"))
+            if any(
+                f.is_file() and f.stat().st_size
+                for f in (p / f"device_{device}" / "data").rglob("*")
+            )
         ]
         row = {key: worker[key] for key in ("rank", "pid", "comm", "address", "bytes")}
         row.update(slot=slot, device=device, directory=folder.name, profiles=profiles)
@@ -1326,6 +1342,7 @@ def timeline_evidence(
         path / "timeline.json",
         dict(
             change_id=retirement["change_id"],
+            collector="system" if system else "dynamic",
             old_epoch=epoch,
             new_epoch=new[0]["epoch"],
             fault=json.loads((path / "stopped.json").read_text())["groups"]["F1"],
@@ -1971,7 +1988,9 @@ def inside(args: argparse.Namespace) -> None:
     stop = Event()
     sampler = None
     try:
-        if args.msprof and not shutil.which("msprof"):
+        if (
+            args.msprof or (args.forensics and args.cases == ["stream-F1"])
+        ) and not shutil.which("msprof"):
             raise RuntimeError("Missing msprof in the A3 image")
         run_check("devices", ["npu-smi", "info"], 30)
         if report["collect_plog"]:
@@ -2085,9 +2104,16 @@ def inside(args: argparse.Namespace) -> None:
                 save(path / "retirement.json", evidence)
                 if evidence["errors"]:
                     raise RuntimeError("; ".join(evidence["errors"]))
-                if args.graph and args.msprof:
+                if args.graph and (
+                    args.msprof or (args.forensics and case == "stream-F1")
+                ):
                     report["device_timeline"] = timeline_evidence(
-                        path, args.devices, history[-2], graphs, evidence
+                        path,
+                        args.devices,
+                        history[-2],
+                        graphs,
+                        evidence,
+                        system=args.forensics,
                     )
             passed.append(case)
             save(summary, report)
@@ -2218,16 +2244,17 @@ def main() -> None:
     args = parser.parse_args()
     if args.action in ("inside", "run") and args.forensics:
         if (
-            args.cases not in (["A0"], ["A1"])
+            args.cases not in (["A0"], ["A1"], ["stream-F1"])
             or not args.graph
             or args.attention_tp != 2
             or args.msprof
+            or (args.cases == ["stream-F1"] and args.diagnose_graph)
         ):
             parser.error(
-                "--forensics requires one TP2 graph A0 or A1, without --msprof"
+                "Use --forensics for TP2 graph A0, A1 or stream-F1 without --msprof"
             )
         args.collect_plog = True
-        args.diagnose_graph = True
+        args.diagnose_graph = args.cases != ["stream-F1"]
     if args.action == "check-pull":
         check_pull(
             args.built_image or args.base_image,
