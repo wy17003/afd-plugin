@@ -49,6 +49,12 @@ CASES = ABORT_CASES + DRAIN_CASES + GRAPH_CASES
 TP_RANKS = (0, 1)
 PROBE_ROUNDS = 8
 GATHER_LENGTHS = (7, 7)
+# Each F returns one BF16 row per source token: 32 MiB across both A ranks.
+CS_RACE_LENGTHS = (4096, 4096)
+CS_RACE_HIDDEN = 2048
+CS_RACE_ROUNDS = 3
+BF16_BYTES = 2
+CS_RACE_BYTES = sum(CS_RACE_LENGTHS) * CS_RACE_HIDDEN * BF16_BYTES
 DEFAULT_PAYLOAD_MB = 256
 MAX_PAYLOAD_MB = 1024
 SCRIPT = Path(__file__).resolve()
@@ -292,7 +298,9 @@ def worker(config: HarnessConfig, args: argparse.Namespace) -> None:
                     from afd_graph_recovery_a3 import probe
 
                     with h.torch.inference_mode():
-                        local = probe(h, group, args.case, trace)
+                        local = probe(
+                            h, group, args.case, trace, race_rounds=CS_RACE_ROUNDS
+                        )
                 else:
                     local = interrupt(h, group, control, args.case, args.payload_mb)
                 if h.rank in TP_RANKS:
@@ -371,11 +379,53 @@ def docker_command(args: argparse.Namespace, name: str, image: str) -> list[str]
         ",".join(map(str, args.devices)),
         "--case",
         args.case,
-        "--payload-mb",
-        str(args.payload_mb),
+        *(
+            []
+            if args.case == "push-send-race"
+            else ["--payload-mb", str(args.payload_mb)]
+        ),
         "--timeout",
         str(args.timeout),
     ]
+
+
+def summarize_send_race(ranks: list[dict]) -> dict:
+    """Never combine pending events from different trials or count idle A ranks."""
+    peers, senders = ranks[: len(TP_RANKS)], ranks[len(TP_RANKS) :]
+    if any(len(rank["samples"]) != CS_RACE_ROUNDS for rank in ranks):
+        raise RuntimeError("Missing CS race samples")
+    rounds = []
+    hit_rounds = []
+    for index in range(CS_RACE_ROUNDS):
+        samples = [r["samples"][index] for r in ranks]
+        if any(s["round"] != index + 1 for s in samples):
+            raise RuntimeError("Misaligned CS race samples")
+        ready = [r["samples"][index]["ready"] for r in peers]
+        # Equal source lengths and a single AIV decision per F imply that
+        # both A ranks must see the same publication for each F shard.
+        if ready[0] != ready[1]:
+            raise RuntimeError(f"Split CS publication in round {index + 1}: {ready}")
+        pending = [r["rank"] for r in senders if r["samples"][index]["hit"]]
+        if len(pending) == len(senders):
+            hit_rounds.append(index + 1)
+        after_copy = [
+            r["rank"]
+            for r in senders
+            if r["samples"][index]["pending_after_cancel_copy"]
+        ]
+        rounds.append(
+            dict(
+                round=index + 1,
+                pending_ranks=pending,
+                pending_after_copy=after_copy,
+                ready=ready,
+            )
+        )
+    return {
+        "rounds": rounds,
+        "hit_rounds": hit_rounds,
+        "hit_ranks": [r["rank"] for r in senders if r["hit"]],
+    }
 
 
 def run(args: argparse.Namespace) -> int:
@@ -386,6 +436,8 @@ def run(args: argparse.Namespace) -> int:
         raise ValueError("expected a recovery image.txt with image ID and revision")
     name = "afd-tp-" + uuid4().hex
     cmd = docker_command(args, name, image)
+    if args.case == "push-send-race":
+        print(f"CS race: {CS_RACE_ROUNDS} rounds, {CS_RACE_BYTES // MIB} MiB per F")
     print(shlex.join(cmd), flush=True)
     if args.dry_run:
         return 0
@@ -397,13 +449,18 @@ def run(args: argparse.Namespace) -> int:
         "abort_enabled": args.case in ABORT_CASES,
         "devices": args.devices,
         "timeout": args.timeout,
-        "payload_mb": args.payload_mb,
         "image": image,
         "revision": revision,
         "script_sha256": hashlib.sha256(SCRIPT.read_bytes()).hexdigest(),
         "container": name,
         "status": "failed",
     }
+    if args.case == "push-send-race":
+        report["cs_rows_per_source"] = CS_RACE_LENGTHS
+        report["cs_hidden_size"] = CS_RACE_HIDDEN
+        report["cs_bytes_per_ffn"] = CS_RACE_BYTES
+    else:
+        report["payload_mb"] = args.payload_mb
     if args.case in GRAPH_CASES:
         report["fixture_sha256"] = {
             filename: hashlib.sha256(
@@ -449,11 +506,14 @@ def run(args: argparse.Namespace) -> int:
                     ranks = active
             else:
                 ranks = [evidence["ranks"][rank] for rank in TP_RANKS]
-            report["hit_ranks"] = [r["rank"] for r in ranks if r["hit"]]
             report["aborted_ranks"] = [r["rank"] for r in ranks if r["aborted"]]
-            report["status"] = (
-                "passed" if all(r["hit"] for r in ranks) else "inconclusive"
-            )
+            if args.case == "push-send-race":
+                report.update(summarize_send_race(ranks))
+                hit = bool(report["hit_rounds"])
+            else:
+                report["hit_ranks"] = [r["rank"] for r in ranks if r["hit"]]
+                hit = all(r["hit"] for r in ranks)
+            report["status"] = "passed" if hit else "inconclusive"
     except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
         report["status"] = (
             "timeout" if isinstance(exc, subprocess.TimeoutExpired) else "interrupted"
@@ -489,6 +549,8 @@ def main() -> int:
     parser.add_argument("--out", type=Path, help="New per-case directory")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
+    if args.case == "push-send-race" and args.payload_mb is not None:
+        parser.error("--payload-mb controls AllReduce, not the CS race")
     if args.payload_mb is None:
         args.payload_mb = (
             MAX_PAYLOAD_MB if args.case == "busy-matched" else DEFAULT_PAYLOAD_MB
@@ -502,13 +564,20 @@ def main() -> int:
         or not 1 <= args.payload_mb <= MAX_PAYLOAD_MB
     ):
         parser.error("use distinct DIEs, a positive timeout and a 1..1024 MiB payload")
+    race = args.case == "push-send-race"
+    lengths = (
+        GATHER_LENGTHS
+        if args.case in ("gather", *GRAPH_CASES)
+        else HarnessConfig.lengths
+    )
     config = HarnessConfig(
         experts_per_rank=1
         if args.case == "push-single-expert"
         else HarnessConfig.experts_per_rank,
-        lengths=GATHER_LENGTHS
-        if args.case in ("gather", *GRAPH_CASES)
-        else HarnessConfig.lengths,
+        lengths=CS_RACE_LENGTHS if race else lengths,
+        hidden_size=CS_RACE_HIDDEN if race else HarnessConfig.hidden_size,
+        capacity=sum(CS_RACE_LENGTHS) if race else HarnessConfig.capacity,
+        max_seq_len=sum(CS_RACE_LENGTHS) if race else HarnessConfig.max_seq_len,
         dtype="bf16",
         dynamic_quant=1,
         cancel_receives=True,

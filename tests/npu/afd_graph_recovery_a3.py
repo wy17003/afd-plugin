@@ -249,7 +249,11 @@ class Transaction:
             )
         else:
             model = SyntheticModel(
-                h.device, per_channel=True, experts=c.experts_per_rank
+                h.device,
+                per_channel=True,
+                hidden=c.hidden_size,
+                intermediate=c.hidden_size,
+                experts=c.experts_per_rank,
             )
             layers, _ = model.get_quantized_expert_weights()
             self.executor = AsyncCAMLayeredExecutor(layers)
@@ -603,7 +607,7 @@ def attention_layers(tx: Transaction) -> dict:
     return evidence
 
 
-def combine_boundary(tx: Transaction, case: str) -> dict:
+def combine_boundary(tx: Transaction, case: str, *, trial: int = 1) -> dict:
     """Separate an already successful DR from the CS admission decision."""
     h, c = tx.h, tx.h.config
     tx.run(1, "eager")
@@ -631,13 +635,17 @@ def combine_boundary(tx: Transaction, case: str) -> dict:
             info[2], info[4] = LAYERS[0], c.experts_per_rank - 1
         graph = torch.npu.NPUGraph()
         marker = torch.npu.Event()
+        if race:
+            # Allocate the event before measuring the short CS -> Cancel gap.
+            marker.record()
+            marker.synchronize()
         with torch.npu.graph(graph, stream=torch.npu.current_stream()):
             keep.append(tx.combine(result, h.comm_args, info, h.group_name))
     torch.npu.synchronize()
     barrier(h)
     offset = INT32_BYTES * MAX_AIV_COUNT * (c.moe_ranks + c.total_experts)
     flags = struct.Struct(f"<{c.moe_ranks}I")
-    evidence: dict = {}
+    evidence: dict = {"round": trial} if race else {}
     if tx.attention:
         before = window_snapshot(h)
         if any(flags.unpack_from(before, offset)):
@@ -656,9 +664,12 @@ def combine_boundary(tx: Transaction, case: str) -> dict:
         if race:
             graph.replay()
             marker.record()
-            evidence["hit"] = not marker.query()
+            pending = not marker.query()
         if not empty:
             h.session.issue_cancel_copy().synchronize()
+        if race:
+            evidence["hit"] = pending
+            evidence["pending_after_cancel_copy"] = not marker.query()
         if not race:
             graph.replay()
             marker.record()
@@ -701,7 +712,30 @@ def combine_boundary(tx: Transaction, case: str) -> dict:
     return evidence
 
 
-def probe(h: NativeHarness, group, case: str, trace) -> dict:
+def send_race(tx: Transaction, rounds: int) -> dict:
+    """Keep old windows pinned: a racing CS may leave unread ready flags."""
+    h = tx.h
+    samples = []
+    retired = []
+    for trial in range(1, rounds + 1):
+        if trial > 1:
+            # The previous replay was fenced and reset on both F workers.
+            barrier(h)
+            retired.append((h.payload_group, h.session))
+            switch_cam(h, tx.trace)
+        samples.append(combine_boundary(tx, "push-send-race", trial=trial))
+    barrier(h)
+    for group, session in retired:
+        h.dist.destroy_process_group(group)
+        session.release()
+    barrier(h)
+    return {
+        "samples": samples,
+        "hit": not tx.attention and any(sample["hit"] for sample in samples),
+    }
+
+
+def probe(h: NativeHarness, group, case: str, trace, *, race_rounds: int) -> dict:
     evidence = {"rank": h.rank, "pid": os.getpid(), "aborted": [], "hit": True}
     barrier(h)
     if case == "graph-drain":
@@ -719,6 +753,8 @@ def probe(h: NativeHarness, group, case: str, trace) -> dict:
         evidence.update(ffn_tail(tx))
     elif case.endswith("attn-layers"):
         evidence.update(attention_layers(tx))
+    elif case == "push-send-race":
+        evidence.update(send_race(tx, race_rounds))
     elif production:
         evidence.update(combine_boundary(tx, case))
     else:

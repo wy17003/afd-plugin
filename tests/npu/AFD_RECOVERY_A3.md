@@ -821,9 +821,33 @@ done
 | `push-ffn-tail`、`push-single-expert` | F 每端排队 3 次，原始 DR 输出直接进入 GMM、CS，`completed=cancelled=tails=3`、`invalid=0`。载荷、路由和计数清零，缩放为 1，层号合法；A 窗口不变。单专家用例覆盖起止专家 0 同时也是末专家。 |
 | `push-attn-layers` | 两个 A 均观察到 `[0,1]`，两层 CR 和 TP AllGather 零占位，F 两个来源的头部仍为层 2，整个布局快照不变，`post_cancel_dispatch=false`。 |
 | `push-late-cs`、`push-empty-cs` | 非空 DR 已成功、CS 前 Cancel，A 窗口不变；反向对照在未取消时以零 token 末分片执行 CS，仅发布两个值为 1 的就绪字。 |
-| `push-send-race` | 两个 F 提交 CS 后、独立流发出 Cancel 前，尾部 Event 均未完成。同步后只允许未发布或合法偏移，已发布分片的载荷须逐字节匹配正常对照；改变载荷再次 Replay，A 窗口不再变化。未命中为 `inconclusive`，用新目录重跑。 |
+| `push-send-race` | 固定采样 3 轮，至少同一轮两个 F 在提交 CS 后、发出 Cancel 前的尾部 Event 均未完成。每轮都须正常排空，两个 A 对同一 F 的发布状态一致，只允许未发布或合法偏移，已发布分片的载荷逐字节匹配正常对照；改变载荷再次 Replay，A 窗口不再变化。 |
 
 Event 表示队列有未完成工作，不能定位 Cancel 在 kernel 内的具体指令。窗口按有效布局逐字节比对，只能证明采样结果，不能单独证明无同值写、瞬时写或所有在途 DMA 的远端可见性。出现非法发布、设备异常或同步超时须保留日志并停止后续验收。
+
+**仅补测 debug11 未命中的 CS 竞态。** 原 `c5ec4be` 的两端 F 在采样时已完成 7 KiB 发送。同步本次测试提交后，复用原镜像和前五项结果。以下命令在原宿主机仓库根目录执行，若已归档，调整 `SOURCE`。脚本只读挂载，另存测试提交号，镜像版本仍为 `c5ec4be`。
+
+```bash
+set -euo pipefail
+SOURCE="$PWD/afd-results/service-graph.1yaAvE2C"
+read -r ID REV < "$SOURCE/image.txt"
+test "$REV" = c5ec4be40be1e763720bfcce2bc8915eb44349c8
+test "$(docker image inspect "$ID" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$REV"
+RACE_OUT=$(mktemp -d "$PWD/afd-results/cs-race.XXXXXXXX")
+echo "RACE_OUT=$RACE_OUT"
+git rev-parse HEAD > "$RACE_OUT/commit.txt"
+cp "$SOURCE/image.txt" "$RACE_OUT/image.txt"
+race=(python3 -u tests/npu/afd_tp_recovery_a3.py run --case push-send-race
+      --image-record "$RACE_OUT/image.txt" --devices 0,1,2,3 --timeout 240
+      --out "$RACE_OUT/push-send-race")
+"${race[@]}" --dry-run
+"${race[@]}"
+cat "$RACE_OUT/push-send-race/summary.json"
+```
+
+本例每个 A 发出 4096 行，隐藏维度 2048，每个 F 每轮向两个 A 合计回传 32 MiB BF16；`--payload-mb` 仅用于 AllReduce。三轮复用 TP 组和权重，每轮独立 CAM 窗口、取消字和 CS 图。旧窗口保留至三轮结束，避免未消费的就绪字污染下一轮。
+
+查看 `summary.json`：`rounds[].pending_ranks` 是发出 Cancel 前尾部 Event 未完成的 F，`pending_after_copy` 是取消拷贝完成后仍未完成的 F，仅供诊断。两个 A 的 `ready` 每项只能为 0 或对应的前缀加 1（分片 0 为 1，分片 1 为 4097）。要求 `hit_rounds` 非空且 `status=passed`；仅有 `hit_ranks=[2,3]` 可能是跨轮命中，不能判通过。三轮均无双端同时命中为 `inconclusive`。任一轮断言失败即停止，不以其他轮成功抵消。
 
 **H2 · 冷启动和空闲替换。** 每轮只替换一个实例；第一条命令同时完成 B2。A 请求 FULL，按 `graph.json` 记录实际解析模式；F 只用 FULL。H3 显式指定 A 的 FULL_DECODE_ONLY。
 
