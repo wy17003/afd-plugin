@@ -207,10 +207,19 @@ extension and ACLNN package together. Older kernels ignore the signal.
 
 DS and CS use a local workspace word per launch. AIV 0 samples cancellation
 by DMA and broadcasts the decision before remote payload and again before
-publishing readiness. No core takes an independent early exit. A transaction
-admitted before the write became visible can still have transfers in flight.
-Local synchronization and the retirement handshake precede group destruction;
-the remote completion guarantee needs independent hardware evidence.
+publishing readiness. No core takes an independent early exit. These checks
+are admission decisions, not atomic with the following peer stores. A cancel
+between them can suppress publication after payload or offsets were written;
+one after the second check can still allow publication. Even a destination
+with zero routed tokens receives a DS header on a normal publish.
+
+Local synchronization and the retirement handshake precede destruction of
+survivors' groups. Safe reuse also depends on the transport protecting the
+old mapping until peer stores complete or are irrevocably revoked. This
+applies to both surviving writers targeting a killed receiver and writes
+issued by a writer that dies. A local MTE3 event, a completed replay or a
+replacement joining the new Store alone is not evidence of that guarantee.
+See [A3 failure qualification](../../../tests/npu/AFD_RECOVERY_A3.md#617-d5故障端窗口的安全条件).
 
 In recovery mode the DR leader selects a complete TP source or cancellation
 for all cores. A selected transaction completes its reads; a later cancel is

@@ -453,10 +453,13 @@ no old session; the launcher has already confirmed all failed process trees
 exited. Several ranks, including an entire role, can report replacement in
 one round. The remaining ranks have to agree on one nonzero old epoch.
 An all-replacement world has no such epoch and uses cold startup instead.
-With unchanged numbering this accounts for every old writer. Missing records,
-inconsistent survivor epochs or timeout prevent retirement. This assumes
-device synchronization drains prior remote writes; validate that guarantee
-on the target transport, including failure during dispatch or combine.
+With unchanged numbering this accounts for the host state of each slot.
+Missing records, inconsistent survivor epochs or timeout prevent retirement.
+The replacement record is not an acknowledgement from the failed device.
+Neither Store phase controls the lifetime of a mapping owned by a killed
+process. Local range checks cannot detect reuse of a peer's backing memory.
+The [Push cancellation contract](../npu/cam_async_routed_ops.md#push-receive-cancellation)
+describes the transport guarantees needed before qualifying device reuse.
 
 The replacement's `store_connected` log identifies its UUID and rank on
 entry to the Store callback, before negotiation. This distinguishes a
