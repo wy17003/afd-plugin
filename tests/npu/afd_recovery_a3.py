@@ -128,7 +128,11 @@ for package in ("vllm", "vllm-ascend"):
     expected = os.environ[package.upper().replace("-", "_") + "_EXPECTED_REV"]
     if revision and revision != expected:
         raise RuntimeError(f"{package}: expected {expected}, found {revision}")
-print("Visible DIEs", torch.npu.device_count())
+visible = os.environ["ASCEND_RT_VISIBLE_DEVICES"]
+count = torch.npu.device_count()
+print("Visible DIEs", count, "ASCEND_RT_VISIBLE_DEVICES=" + visible, flush=True)
+if count != len(visible.split(",")):
+    raise RuntimeError(f"Expected DIEs {visible}, runtime reports {count} devices")
 assert torch.npu.is_available()
 assert callable(acl.rt.stream_abort)
 ensure_host_queue_drained()
@@ -550,6 +554,7 @@ def preview(args: argparse.Namespace) -> None:
         )
         return
     ip = "192.0.2.1"
+    print(f"preflight ASCEND_RT_VISIBLE_DEVICES={probe_visibility(args.devices)}")
     slots = layout(args.devices, args.attention_tp)
     for slot in slots.values():
         print(
@@ -604,6 +609,12 @@ def interface_address(interface: str) -> str:
         raise RuntimeError("A3 execution requires a Linux container")
 
 
+def probe_visibility(devices: tuple[int, ...]) -> str:
+    # CANN requires ascending IDs. Sort only the probe's selected DIEs, never
+    # the layout that assigns physical devices to service slots and CAM ranks.
+    return ",".join(map(str, sorted(devices)))
+
+
 def config_environment(interface: str, devices: tuple[int, ...]) -> str:
     ip = interface_address(interface)
     vendor = ROOT / "afd_plugin/_cann_ops_custom/vendors/afd-plugin"
@@ -624,7 +635,7 @@ def config_environment(interface: str, devices: tuple[int, ...]) -> str:
         LCCL_BUFFER_SIZE="408",
         OMP_NUM_THREADS="4",
         AFD_CUST_OPAPI_LIB_PATH=str(lib / "libcust_opapi.so"),
-        ASCEND_RT_VISIBLE_DEVICES=",".join(map(str, devices)),
+        ASCEND_RT_VISIBLE_DEVICES=probe_visibility(devices),
     )
     for key, path in (("ASCEND_CUSTOM_OPP_PATH", vendor), ("LD_LIBRARY_PATH", lib)):
         os.environ[key] = os.pathsep.join(filter(None, [str(path), os.getenv(key)]))
@@ -654,7 +665,7 @@ def check_push(devices: tuple[int, ...]) -> None:
         --cancel-receives --output {report}
     """),
         300,
-        ASCEND_RT_VISIBLE_DEVICES=",".join(map(str, devices[:2])),
+        ASCEND_RT_VISIBLE_DEVICES=probe_visibility(devices[:2]),
     )
     data = json.loads(report.read_text())
     cancelled = sorted(rank["cancelled"] for rank in data.get("cancellation", []))
@@ -2119,6 +2130,8 @@ def main() -> None:
             )
         args.collect_plog = True
         args.skip_b2 = True
+        if args.devices != tuple(sorted(args.devices)):
+            parser.error("native-tp requires ascending DIE IDs")
     elif len(args.devices) == NATIVE_TP_WIDTH:
         parser.error("Two DIEs are only valid for native-tp")
     elif args.all_buckets and not args.graph:
@@ -2149,6 +2162,10 @@ def main() -> None:
         and any(case in ("cold", *FAILURE_CASES, *PAIR_CASES) for case in args.cases)
     ):
         parser.error("Use a positive timeout and run cold, failures or pairs alone")
+    if args.cases != [NATIVE_TP_CASE]:
+        for slot in layout(args.devices, args.attention_tp).values():
+            if slot.devices != tuple(sorted(slot.devices)):
+                parser.error(f"{slot.name} requires ascending DIE IDs: {slot.visible}")
     if args.action == "run":
         docker_run(args)
     else:

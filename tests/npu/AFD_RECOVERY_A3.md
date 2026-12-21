@@ -1041,6 +1041,8 @@ probe native-01 2 0,1 native-tp
 
 **P0b · 服务交叉对照。** 仅交换两个 A 的 DIE，F0=4,5、F1=6,7，A0 仍为 CAM Store 所有者。先测交换布局；原布局用于相同采集条件下的配对对照。
 
+保留 `--devices` 的槽位顺序。CANN 要求每个进程的可见设备按编号升序排列，驱动仅对独立探针使用的设备集合排序。检查 `swap-a0.plan`：预检为 `0,1,2,3,4,5,6,7`，A0 为 `2,3`，A1 为 `0,1`；`preflight.log` 应报告 `Visible DIEs 8`。单个槽位内部或 `native-tp` 的逆序编号会在启动前被拒绝。若 P0a 已通过、P0b 因预检报 EE2002 中断，同步脚本并重新准备新目录后直接从 `swap-a0` 开始。
+
 ```bash
 probe swap-a0 2 "$swapped" A0 "${graph[@]}"  # 替换 2,3
 probe swap-a1 2 "$swapped" A1 "${graph[@]}"  # 替换 0,1
