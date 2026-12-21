@@ -14,6 +14,7 @@ import pytest
 from afd_plugin.v1.fault_tolerance import worker_control_channel
 from afd_plugin.v1.fault_tolerance.worker_control_channel import RecoverCommand
 from afd_plugin.v1.worker.npu.recovery import CAMReceiverStoppedError
+from tests.unit.fakes.async_cam_startup import startup_world
 from tests.unit.fakes.async_ffn import (
     HostAsyncOutput,
     load_async_modules,
@@ -94,6 +95,9 @@ class Connector:
     def verify_session(self, change_id, deadline):
         self.events.append(("verify", change_id, deadline))
         return self.verified
+
+    def commit_graph_startup(self):
+        pass
 
     def close(self):
         self.events.append("close")
@@ -538,6 +542,94 @@ def test_replacement_verifies_only_the_configured_change(workers, command):
     assert worker.model_runner.connector.events == [
         ("verify", command.change_id, command.deadline)
     ]
+
+
+@pytest.mark.parametrize(
+    "method,args",
+    [
+        ("determine_available_memory", ()),
+        ("initialize_from_config", (None,)),
+        ("compile_or_warm_up_model", ()),
+    ],
+)
+def test_replacement_attention_failure_before_binding_reaches_peer(
+    workers, command, monkeypatch, method, args
+):
+    worker = workers.make(graph=True, replacement=command.change_id, bind=False)
+    startup, peer = startup_world(1, 1)
+    worker.model_runner.connector.graph_startup = startup
+
+    def fail(*args):
+        raise OSError("replacement initialization failed")
+
+    monkeypatch.setattr(type(worker).__base__, method, fail, raising=False)
+    with pytest.raises(OSError, match="replacement initialization failed"):
+        getattr(worker, method)(*args)
+    with pytest.raises(RuntimeError, match="replacement initialization failed"):
+        peer.check_failure()
+
+
+@pytest.mark.parametrize("replacement", [True, False])
+def test_receiver_failure_interrupts_probe_and_keeps_failed_worker_isolated(
+    workers, command, replacement
+):
+    worker = workers.make(
+        receiver=True,
+        graph=True,
+        replacement=command.change_id if replacement else None,
+    )
+    connector = worker.model_runner.connector
+    peer, startup = startup_world(1, 1)
+    connector.graph_startup = startup
+    verifying = Event()
+
+    def fail_receiver(shutdown):
+        assert verifying.wait(WAIT)
+        raise OSError("graph completion failed")
+
+    def verify(change, deadline):
+        verifying.set()
+        startup.phase("probe", deadline)
+        return True
+
+    worker.model_runner.execute_connector_driven_step = fail_receiver
+    connector.verify_session = verify
+    if replacement:
+        worker.start_ffn_server_loop()
+    else:
+        worker.model_runner.release_afd_graph = lambda: None
+        prepare(worker, command)
+    with pytest.raises(OSError, match="graph completion failed"):
+        if replacement:
+            worker.verify_afd_replacement(command.change_id, 0, command.deadline)
+        else:
+            rebuild(worker, command)
+    with pytest.raises(RuntimeError, match="worker loop failed"):
+        worker.wait_afd_execution_exit(command)
+    with pytest.raises(RuntimeError, match="graph completion failed"):
+        peer.check_failure()
+    worker.raise_ffn_loop_error_if_any()
+    with pytest.raises(RuntimeError, match="worker loop failed"):
+        worker.check_afd_execution()
+    assert "close" not in connector.events
+
+
+def test_replacement_receiver_failure_before_verify_reaches_peer(workers, command):
+    worker = workers.make(receiver=True, graph=True, replacement=command.change_id)
+    peer, startup = startup_world(1, 1)
+    worker.model_runner.connector.graph_startup = startup
+
+    def fail_receiver(shutdown):
+        raise OSError("receiver launch failed")
+
+    worker.model_runner.execute_connector_driven_step = fail_receiver
+    worker.start_ffn_server_loop()
+    with pytest.raises(RuntimeError, match="worker loop failed"):
+        worker.wait_afd_execution_exit(command)
+    with pytest.raises(RuntimeError, match="receiver launch failed"):
+        peer.check_failure()
+    with pytest.raises(OSError, match="receiver launch failed"):
+        worker.verify_afd_replacement(command.change_id, 0, command.deadline)
 
 
 def test_unclaimed_output_does_not_wait_on_a_retired_copy_event(workers, command):

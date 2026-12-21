@@ -253,7 +253,6 @@ class _CAMRecovery:
     graph: bool = False
     watch_stop: Event = field(default_factory=Event)
     watcher: Thread | None = None
-    watch_error: Exception | None = None
     stage: str = "starting"
     candidate_pg: ProcessGroup | None = None
     candidate_session: PushCAMSession | PullCAMSession | None = None
@@ -767,13 +766,15 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 ):
                     startup.check_failure()
             except Exception as exc:
-                recovery.watch_error = exc
+                startup.fail(exc)
                 try:
                     torch.npu.set_device(self.local_rank)
                     session.stop_submitting()
                     session.issue_cancel_copy()
-                finally:
-                    startup.fail(exc)
+                except Exception:
+                    logger.exception(
+                        "CAM startup cancellation failed on rank %d", self.world_rank
+                    )
 
         recovery.watcher = Thread(target=watch, name="AFDGraphStartup", daemon=True)
         recovery.watcher.start()
@@ -806,16 +807,26 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 recovery.watch_stop.set()
                 assert recovery.watcher is not None
                 recovery.watcher.join(timeout=remaining_seconds(deadline))
-                if recovery.watcher.is_alive() or recovery.watch_error is not None:
-                    raise RuntimeError(
-                        "Graph startup failed or expired"
-                    ) from recovery.watch_error
+                self.graph_startup.raise_if_failed()
+                if recovery.watcher.is_alive():
+                    raise TimeoutError("Graph startup watcher did not exit")
                 remaining_seconds(deadline)
-            recovery.stage = "serving"
+                # Worker health and session identity are checked before close
+                # or a subsequent rebuild can be admitted.
+            else:
+                recovery.stage = "serving"
             return True
         except Exception as exc:
             self.graph_startup.fail(exc)
             raise
+
+    def commit_graph_startup(self) -> None:
+        """Local only. The Worker holds its admission lock; watcher is joined."""
+        recovery = self._recovery
+        if recovery is None or not recovery.graph or recovery.stage != "verifying":
+            raise RuntimeError("unexpected CAM graph admission")
+        self.graph_startup.raise_if_failed()
+        recovery.stage = "serving"
 
     def select_experts(self, **kwargs: Any) -> tuple[Tensor, Tensor]:
         """Run the target vLLM-Ascend router on Attention."""

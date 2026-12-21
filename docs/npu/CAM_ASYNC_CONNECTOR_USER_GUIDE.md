@@ -325,6 +325,11 @@ actual vendor library path. Missing source operators fail startup.
   experimental HTTP endpoints for AsyncPush and eager TP1 MegaPull.
   For graph recovery use the DeepSeek-V4 decode profile above, explicit FULL
   on F, and the narrower recovery restrictions in the linked configuration.
+  Graph recovery reports a receiver failure or replacement Attention
+  initialization failure through the new session. Inspect the first failing
+  Worker log even if a peer reports a Store disconnect. Failed changes stay
+  isolated; the control timeout still bounds admission when a process or
+  device cannot report its error.
   Replacements join paired warmup before verification. Surviving services
   recapture their CAM-bound graphs; old requests are discarded.
   For multi-TP Attention, keep all TP ranks in one service, use the local

@@ -169,7 +169,8 @@ class AFDRecoveryState:
                 self.stopped = True
             if self.error is None:
                 self.error = exc
-            exc.add_note(f"AFD rank {self.rank} failed during {self.stage}")
+                exc.add_note(f"AFD rank {self.rank} failed during {self.stage}")
+            self.condition.notify_all()
 
 
 def bind_afd_recovery(worker: NPUWorker, rank: int) -> AFDRecoveryState:
@@ -388,11 +389,6 @@ def rebuild_afd_group(
                 "AFDNPUAttentionModelRunnerV2", worker.model_runner
             ).recover_afd_graph()
         _verify(worker, state, command)
-        with state.condition:
-            command.remaining()
-            state.generation += 1
-            state.command = None
-            state.stage = "serving"
         return state.reply_rank
     except Exception as exc:
         installed = not state.stopped
@@ -406,25 +402,41 @@ def _verify(
     worker: NPUWorker, state: AFDRecoveryState, command: RecoverCommand
 ) -> None:
     state.stage = "verify new session"
+    session = state.session
     command.remaining()
     if state.graph:
+        if state.error is not None:
+            raise state.error
         worker.check_afd_execution()
         if worker.afd_expected_role == "attention":
             cast("AFDNPUAttentionModelRunnerV2", worker.model_runner).verify_afd_graph()
         command.remaining()
     if state.connector.verify_session(command.change_id, command.deadline) is not True:
         raise RuntimeError("new AFD session verification failed")
-    if state.connector.ffn_session() is not state.session:
-        raise RuntimeError("AFD session changed during verification")
-    worker.check_afd_execution()
+    with state.condition:
+        if state.error is not None:
+            raise state.error
+        if (
+            state.command != command
+            or state.generation != command.generation
+            or state.session is not session
+            or state.connector.ffn_session() is not session
+        ):
+            raise RuntimeError("AFD session changed during verification")
+        worker.check_afd_execution()
+        command.remaining()
+        if state.graph:
+            cast("CAMAsyncAFDConnector", state.connector).commit_graph_startup()
+        if state.replacement is None:
+            state.generation += 1
+        else:
+            state.replacement = None
+        state.command = None
+        state.stage = "serving"
     if state.tp_rank is not None:
         sys.audit("afd.worker.tp", "verified", command.change_id, worker)
     if state.graph:
         sys.audit("afd.worker.graph", "verified", command.change_id, worker)
-    with state.condition:
-        if state.error is not None:
-            raise state.error
-    command.remaining()
 
 
 def verify_afd_replacement(
@@ -444,11 +456,6 @@ def verify_afd_replacement(
         state.command = command
     try:
         _verify(worker, state, command)
-        with state.condition:
-            command.remaining()
-            state.replacement = None
-            state.command = None
-            state.stage = "serving"
         return state.reply_rank
     except Exception as exc:
         installed = not state.stopped

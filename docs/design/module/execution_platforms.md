@@ -116,6 +116,12 @@ fallback. The worker supplies a local graph release callback inside rebuild;
 the connector invokes it after window validation and before candidate publication.
 A new-session watcher can cancel blocked CAM waits on shared failure or timeout;
 it never releases resources. It exits before successful admission.
+Replacement Attention reports profile, KV allocation and compilation failures
+to the joined session even before the Sentinel binds. At final graph admission
+the Worker rechecks the session, command, generation, receiver and deadline
+under the same local lock used to record receiver failures. Only then can the
+connector admit normal close or another rebuild and the Worker emit `verified`.
+This is a local commit, not an atomic cluster-wide transition.
 
 Both paths wait for producers to leave, require
 `session.wait_submissions_stopped(deadline)` to return true and recheck

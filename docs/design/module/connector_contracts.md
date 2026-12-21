@@ -489,6 +489,13 @@ Store and enters `phase("probe", deadline)`. Once all receivers are ready,
 each Attention rank dispatches to every FFN rank and waits for the device
 event after combine receive. It then joins the same phase. All ranks wait
 for every `ready` marker under the new session nonce before serving traffic.
+For graph recovery, FFN serves immediately after enqueue but withholds its
+probe marker until all Attention probe markers exist. Attention publishes
+first, so this reuses the same keys without a second barrier. The startup
+object latches the first local failure and wakes local waiters before any
+Store write. The shared error uses first-writer semantics; the per-rank
+signal remains for older peers. Neither peer errors nor broken Store reads
+are echoed back. Publication and cancellation failures are secondary errors.
 Transfer errors, non-finite outputs and expired deadlines fail the probe.
 The finite check runs only during recovery-enabled startup and verification.
 Failure at verification leaves admission closed; it cannot restore a retired

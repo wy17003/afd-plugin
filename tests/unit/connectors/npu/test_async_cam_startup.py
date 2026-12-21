@@ -123,10 +123,58 @@ def test_shared_failure_survives_compatibility_write_failure(monkeypatch):
         original(key, value)
 
     monkeypatch.setattr(owners[0]._store, "set", fail_rank_error)
-    with pytest.raises(ConnectionError):
-        owners[0].fail(RuntimeError("original failure"))
+    owners[0].fail(RuntimeError("original failure"))
+    with pytest.raises(RuntimeError, match="original failure"):
+        owners[0].check_failure()
     with pytest.raises(RuntimeError, match="original failure"):
         owners[-1].check_failure()
+
+
+def test_first_shared_error_survives_independent_rank_failures():
+    first, second, peer = startup_world(1, 2)
+    first.fail(RuntimeError("profile failed"))
+    second.fail(TimeoutError("secondary timeout"))
+    with pytest.raises(RuntimeError, match="profile failed"):
+        peer.check_failure()
+    with pytest.raises(TimeoutError, match="secondary timeout"):
+        second.check_failure()
+
+
+def test_graph_receiver_cannot_vote_before_attention_or_lose_local_failure(monkeypatch):
+    store = MemoryStore()
+    _, receiver = startup_world(1, 1, store)
+    receiver.graph_recovery = True
+    deadline = startup_module.time.monotonic() + 5
+    receiver.service_ready()
+    original = store.check
+
+    def fail_during_probe(keys):
+        if "ffn_graph/test/probe/0" in keys:
+            store.closed = True
+            receiver.fail(OSError("receiver sync failed"))
+            return False
+        return original(keys)
+
+    monkeypatch.setattr(store, "check", fail_during_probe)
+    with pytest.raises(OSError, match="receiver sync failed"):
+        receiver.phase("probe", deadline)
+    assert "ffn_graph/test/probe/1" not in store.values
+
+
+def test_graph_probe_uses_existing_votes_without_blocking_attention():
+    store = MemoryStore()
+    owners = startup_world(store=store)
+    deadline = startup_module.time.monotonic() + 5
+    with ThreadPoolExecutor(max_workers=len(owners)) as pool:
+        for owner in owners:
+            owner.graph_recovery = True
+        tasks = [pool.submit(owner.phase, "probe", deadline) for owner in owners]
+        for task in tasks:
+            task.result(timeout=6)
+    assert set(list(store.values)[-2:]) == {
+        "ffn_graph/test/probe/2",
+        "ffn_graph/test/probe/3",
+    }
 
 
 @pytest.mark.parametrize(
