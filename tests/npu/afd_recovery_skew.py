@@ -18,7 +18,10 @@ CASE = "stream-skew-F1"
 GATE_TIMEOUT = 45
 POLL_SECONDS = 0.01
 PROFILER_TIMEOUT = 120
-PROMPT = re.compile(rb"(?:\(msprof\)|msprof\s*[>:])\s*$", re.IGNORECASE)
+# CANN 9.3 also emits a bare "> " on its own line in a PTY.
+PROMPT = re.compile(
+    rb"(?:\(msprof\)|msprof\s*[>:]|(?:^|[\r\n])[ \t]*>)\s*$", re.IGNORECASE
+)
 
 
 def _record(
@@ -164,7 +167,7 @@ def _open_terminal() -> tuple[int, int]:
 
 
 @contextmanager
-def _profile_worker(folder: Path, pid: int):
+def _profile_worker(folder: Path, pid: int, *, victim: bool):
     """Attach in the container PID namespace. Never signal the target worker."""
     folder.mkdir()
     with ExitStack() as stack:
@@ -186,22 +189,32 @@ def _profile_worker(folder: Path, pid: int):
             try:
                 yield
             finally:
-                _prompt(master, log, "stop")
-                os.write(master, b"quit\n")
-                if proc.wait(timeout=PROFILER_TIMEOUT):
-                    raise RuntimeError(f"msprof failed for PID {pid}")
+                # The killed F1 process cannot acknowledge stop or flush its
+                # tail. Preserve any partial trace without masking survivor errors.
+                if victim and not Path(f"/proc/{pid}").exists():
+                    log.write(b"\nF1 exited; trace may be incomplete\n")
+                else:
+                    _prompt(master, log, "stop")
+                    os.write(master, b"quit\n")
+                    if proc.wait(timeout=PROFILER_TIMEOUT):
+                        raise RuntimeError(f"msprof failed for PID {pid}")
         finally:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
-    if not any(p.is_file() and p.stat().st_size for p in folder.glob("PROF_*/**/*")):
+    if not victim and not any(
+        p.is_file() and p.stat().st_size for p in folder.glob("PROF_*/**/*")
+    ):
         raise RuntimeError(f"Missing CANN profile for PID {pid}")
 
 
 @contextmanager
-def profile_survivors(path: Path, before: dict):
+def profile_workers(path: Path, before: dict, *, include_f1: bool):
     with ExitStack() as profiles:
-        for name in ("A0", "A1", "F0"):
+        names = ("A0", "A1", "F0", "F1") if include_f1 else ("A0", "A1", "F0")
+        for name in names:
             for pid in before[name]["workers"]:
-                profiles.enter_context(_profile_worker(path / f"{name}-{pid}", pid))
+                profiles.enter_context(
+                    _profile_worker(path / f"{name}-{pid}", pid, victim=name == "F1")
+                )
         yield

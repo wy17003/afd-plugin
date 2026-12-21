@@ -213,6 +213,7 @@ def graph_record(rank, epoch, label, **fields):
         rank=rank,
         epoch=epoch,
         ns=time.monotonic_ns(),
+        wall_ns=time.time_ns(),
         **fields,
     )
     with path.open("x") as stream:
@@ -256,6 +257,16 @@ def graph_capture(runner, rank, epoch):
     if not addresses:
         raise RuntimeError("Missing graph weight storage")
     native["weights"] = hashlib.sha256(repr(addresses).encode()).hexdigest()
+    trace = {}
+    if os.environ.get("AFD_A3_TRACE_GRAPH"):
+        # Query on the graph owner while this communicator is live.
+        from afd_plugin.connectors.npu.async_cam_runtime.async_cam_window import (
+            query_hccl_window,
+        )
+
+        group = runner.connector.group_name
+        window = query_hccl_window(group, rank)
+        trace = {"comm": group, "address": window.address, "bytes": window.size}
     graph_record(
         rank,
         epoch,
@@ -265,6 +276,7 @@ def graph_capture(runner, rank, epoch):
         mode=config.cudagraph_mode.name,
         allocated=torch.npu.memory_allocated(),
         reserved=torch.npu.memory_reserved(),
+        **trace,
     )
 
 
@@ -302,7 +314,10 @@ def graph_observer():
             key = (epoch, size)
             # Ignore capture warmup and the recovery _dummy_run. The driver
             # opens the interval only around its post-ready HTTP requests.
-            if key not in recorded and Path("/results/graph-requests").exists():
+            if key not in recorded and (
+                Path("/results/graph-requests").exists()
+                or Path(f"/results/graph-requests-{size}").exists()
+            ):
                 graph_record(rank, epoch, f"request-{epoch}-{size}", size=size)
                 recorded.add(key)
         else:

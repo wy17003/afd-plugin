@@ -61,6 +61,7 @@ CASES = SLOTS + tuple(f"stream-{name}" for name in SLOTS) + PAIR_CASES + (skew.C
 GRAPH_MODES = ("FULL", "FULL_DECODE_ONLY")
 GRAPH_CASES = (
     "cold",
+    "A0",
     "A1",
     "F1",
     "stream-A1",
@@ -68,7 +69,8 @@ GRAPH_CASES = (
     "cancel-F1",
     "recapture-F1",
 )
-GRAPH_BATCH = 4
+GRAPH_BUCKETS = (1, 2, 4)
+DEFAULT_BATCHES = (1, 4)
 STAGED_EVENTS = {
     "recapture-F1": "afd.graph.recapture",
     "joined-F1": "afd.cam.candidate",
@@ -360,7 +362,7 @@ def launch_command(
         compilation = {
             "mode": 0,
             "cudagraph_mode": args.graph if slot.name.startswith("A") else "FULL",
-            "cudagraph_capture_sizes": [1, 2, GRAPH_BATCH],
+            "cudagraph_capture_sizes": GRAPH_BUCKETS,
         }
         index = command.index("--enforce-eager")
         command[index : index + 1] = ["--compilation-config", json.dumps(compilation)]
@@ -466,6 +468,13 @@ def docker_run(args: argparse.Namespace) -> None:
         "/etc/ascend_install.info",
     ):
         cmd += ["-v", f"{path}:{path}:ro"]
+    if args.mount_harness:
+        for source, dest in (
+            (ROOT / SCRIPT, f"/opt/afd-plugin/{SCRIPT}"),
+            (Path(skew.__file__), "/opt/afd-plugin/tests/npu/afd_recovery_skew.py"),
+            (injector, str(INJECTOR)),
+        ):
+            cmd += ["-v", f"{source}:{dest}:ro"]
     cmd += [
         "-v",
         f"{smi}:/usr/local/bin/npu-smi:ro",
@@ -494,6 +503,8 @@ def docker_run(args: argparse.Namespace) -> None:
     ]
     if args.graph:
         cmd.extend(["--graph", args.graph])
+    if args.all_buckets:
+        cmd.append("--all-buckets")
     if args.skip_b2:
         cmd.append("--skip-b2")
     if args.msprof:
@@ -541,8 +552,10 @@ def preview(args: argparse.Namespace) -> None:
         change = targets[victims[0]]["change_id"]
         if case == skew.CASE:
             print("A0: hold TP1 before decode AllGather; require TP0 pending")
-            if args.msprof:
-                print("msprof: attach to A0, A1 and F0 workers before streams")
+        if args.msprof:
+            print(
+                "msprof: attach before streams to", SLOTS if args.graph else SLOTS[:3]
+            )
         print(f"{case}: stop {'+'.join(victims)}")
         for name in slots:
             if name not in victims:
@@ -827,8 +840,10 @@ def launch(
     event = STAGED_EVENTS.get(case)
     if case == skew.CASE and slot.name != "F1":
         env["AFD_A3_SKEW"] = slot.name
-        if args.msprof:
-            env["PROFILING_MODE"] = "dynamic"
+    if args.msprof and change is None and (args.graph or slot.name != "F1"):
+        env["PROFILING_MODE"] = "dynamic"
+        if args.graph:
+            env["AFD_A3_TRACE_GRAPH"] = "1"
     joined = case.startswith("joined-")
     if event and (
         (joined and slot.name == "F1" and change is not None)
@@ -943,7 +958,7 @@ def graph_record(prefix: str, pgid: int, rank: int, workers: dict, label: str) -
 
 
 def graph_evidence(
-    path, slots, processes, requested, previous=None, targets=None, case=None
+    path, slots, processes, args, previous=None, targets=None, case=None
 ):
     """Tie each observation to the current slot, rank, worker and CAM generation."""
     records = {}
@@ -975,8 +990,8 @@ def graph_evidence(
             epochs.add(epoch)
             if current["mode"] not in (
                 GRAPH_MODES
-                if attention and requested == "FULL"
-                else (requested if attention else "FULL",)
+                if attention and args.graph == "FULL"
+                else (args.graph if attention else "FULL",)
             ):
                 raise RuntimeError(f"Unexpected resolved mode: {current}")
             if attention:
@@ -995,6 +1010,13 @@ def graph_evidence(
                         f"{name} rank {rank} missing HTTP replay: {hits}"
                     )
                 current["requests"] = hits
+                if args.all_buckets and (
+                    tuple(current["buckets"]) != GRAPH_BUCKETS
+                    or tuple(hit["size"] for hit in hits) != GRAPH_BUCKETS
+                ):
+                    raise RuntimeError(
+                        f"{name} rank {rank} missing graph bucket: {hits}"
+                    )
             if previous:
                 old = previous[rank]
                 if old["epoch"] == epoch or any(
@@ -1040,21 +1062,128 @@ def graph_evidence(
     return records
 
 
-def answers(slots: dict[str, Slot], path: Path, label: str, graph: str | None) -> dict:
+def store_evidence(
+    path: Path, owner: dict, port: int, change: str | None = None
+) -> None:
+    """Match the TCPStore listener inode to this generation's CAM rank zero."""
+    pid = owner["pid"]
+    sockets = set()
+    for fd in Path(f"/proc/{pid}/fd").iterdir():
+        try:
+            sockets.add(os.readlink(fd))
+        except FileNotFoundError:
+            continue  # Unrelated sockets can close during the snapshot.
+    for table in Path("/proc/net").glob("tcp*"):
+        for line in table.read_text().splitlines()[1:]:
+            row = line.split()
+            if (
+                row[3] == "0A"  # TCP_LISTEN
+                and int(row[1].split(":")[-1], 16) == port
+                and f"socket:[{row[9]}]" in sockets
+            ):
+                save(
+                    path / "store.json",
+                    dict(
+                        change_id=change,
+                        port=port,
+                        pid=pid,
+                        rank=owner["rank"],
+                        epoch=owner["epoch"],
+                        inode=row[9],
+                    ),
+                )
+                return
+    raise RuntimeError(f"A0 rank 0 PID {pid} does not own the Store on port {port}")
+
+
+def memory_evidence(history: list[dict]) -> str:
+    """Compare only workers resident since cold start, after their first recapture."""
+    rows = []
+    for rank, cold in history[0].items():
+        samples = [step[rank] for step in history]
+        if any("finished" not in item for item in samples[1:]):
+            continue
+        row = dict(rank=rank, pid=cold["pid"])
+        for key in ("allocated", "reserved"):
+            values = [item[key] for item in samples]
+            row[key] = values
+            row[f"{key}_peak_growth"] = max(values[1:]) - values[1]
+        rows.append(row)
+    review = not rows or any(
+        row["allocated_peak_growth"] or row["reserved_peak_growth"] for row in rows
+    )
+    status = "needs_review" if review else "stable"
+    save(
+        RESULTS / "memory.json",
+        dict(status=status, rounds=len(history) - 1, workers=rows),
+    )
+    return status
+
+
+def timeline_evidence(
+    path: Path, devices: tuple[int, ...], old: dict, new: dict, retirement: dict
+) -> str:
+    """Index host fences and traces without inferring remote DMA completion."""
+    epoch = old[0]["epoch"]
+    if retirement["epochs"] != [str(epoch)]:
+        raise RuntimeError("Retirement and profiled CAM epochs disagree")
+    rows = []
+    for rank, device in enumerate(devices):
+        slot = SLOTS[rank // 2]  # Only TP2, 2A2F, F1 fault is profiled here.
+        worker = old[rank]
+        folder = path / f"{slot}-{worker['pid']}"
+        profiles = [
+            p.name
+            for p in sorted(folder.glob("PROF_*"))
+            if any(f.is_file() and f.stat().st_size for f in p.rglob("*"))
+        ]
+        row = {key: worker[key] for key in ("rank", "pid", "comm", "address", "bytes")}
+        row.update(slot=slot, device=device, directory=folder.name, profiles=profiles)
+        if slot != "F1":
+            for phase in ("cancel", "finished", "released"):
+                row[phase] = {key: new[rank][phase][key] for key in ("ns", "wall_ns")}
+        rows.append(row)
+    status = "needs_review" if all(r["profiles"] for r in rows) else "incomplete"
+    save(
+        path / "timeline.json",
+        dict(
+            change_id=retirement["change_id"],
+            old_epoch=epoch,
+            new_epoch=new[0]["epoch"],
+            fault=json.loads((path / "stopped.json").read_text())["groups"]["F1"],
+            first_release=min(
+                (r["released"] for r in rows if "released" in r), key=lambda r: r["ns"]
+            ),
+            workers=rows,
+            device_timeline=status,
+        ),
+    )
+    return status
+
+
+def answers(
+    slots: dict[str, Slot], path: Path, label: str, args: argparse.Namespace
+) -> dict:
     outputs: dict[str, list[tuple[str, list[int], str]]] = {}
     gate = RESULTS / "graph-requests"
-    if graph:
+    sizes = GRAPH_BUCKETS if args.all_buckets else DEFAULT_BATCHES
+    if args.graph and not args.all_buckets:
         gate.touch(exist_ok=False)
     try:
         for name in ("A0", "A1"):
-            for size in (1, GRAPH_BATCH) if graph else (1,):
-                key = name if size == 1 else f"{name}.batch"
+            for size in sizes if args.graph else (1,):
+                key = {1: name, 2: f"{name}.pair", 4: f"{name}.batch"}[size]
                 body = (
                     REQUEST
                     if size == 1
                     else {**REQUEST, "prompt": [REQUEST["prompt"]] * size}
                 )
+                if args.all_buckets:
+                    gate = RESULTS / f"graph-requests-{size}"
+                    gate.touch(exist_ok=False)
                 code, data = request(slots[name], "/v1/completions", body, timeout=180)
+                if args.all_buckets:
+                    gate.unlink()
                 save(path / f"{key}.{label}.json", data)
                 if code != 200:
                     raise RuntimeError(f"{name} HTTP {code}: {data}")
@@ -1074,8 +1203,8 @@ def answers(slots: dict[str, Slot], path: Path, label: str, graph: str | None) -
                     )
                 print(key, label, repr(choices[0]["text"]))
     finally:
-        if graph:
-            gate.unlink()
+        if args.graph:
+            gate.unlink(missing_ok=True)
     return outputs
 
 
@@ -1477,8 +1606,9 @@ def recover(
         for name, proc in lost.items():
             print(f"SIGKILL {name} pgid={proc.pid}, change_id={change}")
             stopped[name] = {"pgid": proc.pid, "sent": time.monotonic()}
-            if case == skew.CASE:
+            if case == skew.CASE or args.msprof:
                 stopped[name]["sent_ns"] = time.monotonic_ns()
+                stopped[name]["sent_wall_ns"] = time.time_ns()
             os.killpg(proc.pid, signal.SIGKILL)
         for name, proc in lost.items():
             if proc.wait(timeout=30) != -signal.SIGKILL:
@@ -1488,8 +1618,9 @@ def recover(
                     raise TimeoutError(f"Old {name} group still present")
                 time.sleep(0.5)
             stopped[name].update(exit=proc.returncode, empty=time.monotonic())
-            if case == skew.CASE:
+            if case == skew.CASE or args.msprof:
                 stopped[name]["empty_ns"] = time.monotonic_ns()
+                stopped[name]["empty_wall_ns"] = time.time_ns()
         save(path / "stopped.json", {"change_id": change, "groups": stopped})
         failure_deadline = (
             time.monotonic() + control_timeout(args) + FAILURE_GRACE_SECONDS
@@ -1572,6 +1703,7 @@ def inside(args: argparse.Namespace) -> None:
         "mode": args.mode,
         "attention_tp": args.attention_tp,
         "graph_requested": args.graph,
+        "all_buckets": args.all_buckets,
         "ip": ip,
         "cases": args.cases,
         "devices": args.devices,
@@ -1619,11 +1751,14 @@ def inside(args: argparse.Namespace) -> None:
                 ):
                     raise RuntimeError(f"{name} failed {label} check: HTTP {code}")
         save(cold / "rejections.json", rejections)
-        baseline = answers(slots, cold, "first", args.graph)
-        if answers(slots, cold, "repeat", args.graph) != baseline:
+        baseline = answers(slots, cold, "first", args)
+        if answers(slots, cold, "repeat", args) != baseline:
             raise RuntimeError("Unstable cold baseline, stopped before fault injection")
         if args.graph:
-            graphs = graph_evidence(cold, slots, before, args.graph)
+            graphs = graph_evidence(cold, slots, before, args)
+            history = [graphs]
+            if "A0" in args.cases:
+                store_evidence(cold, graphs[0], INITIAL_STORE_PORT)
         passed.append("B1")
         save(summary, report)
         for i, case in enumerate(args.cases, 1):
@@ -1633,7 +1768,9 @@ def inside(args: argparse.Namespace) -> None:
             path.mkdir()
             targets = topology(slots, ip, INITIAL_STORE_PORT + i)
             capture = (
-                skew.profile_survivors(path, before) if args.msprof else nullcontext()
+                skew.profile_workers(path, before, include_f1=bool(args.graph))
+                if args.msprof
+                else nullcontext()
             )
             with capture:
                 after = recover(args, case, slots, processes, before, targets, path)
@@ -1645,14 +1782,24 @@ def inside(args: argparse.Namespace) -> None:
             before = after
             if (
                 case not in FAILURE_CASES
-                and answers(slots, path, "after", args.graph) != baseline
+                and answers(slots, path, "after", args) != baseline
             ):
                 raise RuntimeError(f"Output differs from cold baseline after {case}")
             if case not in FAILURE_CASES:
                 if args.graph:
                     graphs = graph_evidence(
-                        path, slots, before, args.graph, graphs, targets, case
+                        path, slots, before, args, graphs, targets, case
                     )
+                    history.append(graphs)
+                    if case == "A0":
+                        store_evidence(
+                            path,
+                            graphs[0],
+                            targets["A0"]["target"]["port"],
+                            targets["A0"]["change_id"],
+                        )
+                    if args.all_buckets and i >= 2:
+                        report["memory"] = memory_evidence(history)
                 if epoch is not None:
                     epoch = tp_evidence(path, before, epoch, targets)
                 victims = failed_slots(case)
@@ -1663,6 +1810,10 @@ def inside(args: argparse.Namespace) -> None:
                 save(path / "retirement.json", evidence)
                 if evidence["errors"]:
                     raise RuntimeError("; ".join(evidence["errors"]))
+                if args.graph and args.msprof:
+                    report["device_timeline"] = timeline_evidence(
+                        path, args.devices, history[-2], graphs, evidence
+                    )
             passed.append(case)
             save(summary, report)
         report["status"] = "passed"
@@ -1716,6 +1867,11 @@ def main() -> None:
     )
     host.add_argument("--network", choices=("bridge", "host"), default="bridge")
     host.add_argument("--out", type=Path, help="New directory for this run")
+    host.add_argument(
+        "--mount-harness",
+        action="store_true",
+        help="Mount the three host test scripts read-only over a recovery image",
+    )
     for sub in (host, image):
         sub.add_argument(
             "--dry-run",
@@ -1734,9 +1890,14 @@ def main() -> None:
         )
         sub.add_argument("--attention-tp", type=int, choices=(1, 2), default=1)
         sub.add_argument(
+            "--all-buckets",
+            action="store_true",
+            help="Require HTTP replay of all three buckets on each Attention rank",
+        )
+        sub.add_argument(
             "--msprof",
             action="store_true",
-            help="Collect CANN traces of all six stream-skew-F1 survivors",
+            help="Profile TP2 Eager stream-skew-F1 or graph stream-F1",
         )
         sub.add_argument("--mode", choices=("push", "pull"), default="push")
         sub.add_argument("--devices", type=device_list, default="0,1,2,3,4,5")
@@ -1770,6 +1931,8 @@ def main() -> None:
         )
     elif args.action == "build":
         build(args)
+    elif args.all_buckets and not args.graph:
+        parser.error("--all-buckets requires --graph")
     elif "recapture-F1" in args.cases and (not args.graph or args.attention_tp != 1):
         parser.error("Run recapture-F1 with graph TP1 to isolate the failing worker")
     elif args.graph and (
@@ -1781,10 +1944,11 @@ def main() -> None:
             "Graph validation requires Push, one TP domain per A and a graph case"
         )
     elif (args.msprof or skew.CASE in args.cases) and (
-        args.cases != [skew.CASE] or args.attention_tp != 2
+        args.cases != (["stream-F1"] if args.graph else [skew.CASE])
+        or args.attention_tp != 2
     ):
         parser.error(
-            "Run stream-skew-F1 alone with Attention TP2; only it supports --msprof"
+            "Use TP2 and a single Eager stream-skew-F1 or graph stream-F1 for profiling"
         )
     elif args.attention_tp == 2 and (args.mode != "push" or len(args.devices) != 8):
         parser.error("Attention TP2 requires AsyncPush and eight distinct DIEs")

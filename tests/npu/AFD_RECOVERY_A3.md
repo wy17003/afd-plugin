@@ -1,6 +1,6 @@
 # 在 A3 上验证 DeepSeek-V4-Flash 的 AFD 独立恢复
 
-**AsyncPush FULL 图恢复请直接执行第 6.10 节。**
+**AsyncPush FULL 图恢复执行第 6.10 节；debug11 之后的四项 TP2 补测直接执行第 6.11 节。**
 
 **Attention TP2 服务验收执行第 6.6 节；只补测真实模型 rank 进度不一致时，执行第 6.7 节。** 第 6.5 节是独立的算子预研，前面的 TP1 操作仅供单独复现。
 
@@ -883,6 +883,98 @@ cat "$OUT"/*/summary.json
 
 - TP2 沿用 D3 的 240 秒单 rank 超时，任何存活端均不得释放旧图或销毁旧 CAM。TP1 在旧组已退、F 已提供新图服务、A1 即将重捕时注入异常，核对 `injection.json` 的 PID、rank、UUID 和 `afd.graph.recapture`，替代 F1 不得 ready。
 - 两例均要求存活进程不重启、变更终态 failed、重放一致、A 持续 503。最后两条不传 `--graph`，按 Eager 正向标准验收。每阶段只接受 `status=passed`；失败、缺证据、未命中和超时均保留原目录，定位后另建目录重跑。
+
+### 6.11 Step 2.1：AsyncPush TP2 图恢复补测 H5～H8
+
+沿用第 6.10 节 debug11 通过的运行环境。**仅在原宿主机执行，使用同一个 Bash 终端，四项各用新容器。** 不重跑 H1～H4，不编译算子。同步本次测试提交后，按镜像 ID 和版本标签复用原 Push-only 镜像；`--mount-harness` 只读覆盖驱动、注入器及 msprof 助手，容器内核验三者的 SHA-256。测试提交与镜像版本分开记录。
+
+固定使用 0～7：A0=0,1，A1=2,3，F0=4,5，F1=6,7。A 显式请求 `FULL_DECODE_ONLY`，F 为 `FULL`。在当前 DSA 后端上这与 H2 请求 FULL 后的实际路径一致。每项开始前确认 8 个 DIE 空闲，避免其他进程占用；H8 需为 8 个 Worker 预留 trace 空间。
+
+```bash
+cd /home/cyz/afd-plugin-a3-step21
+set -euo pipefail
+umask 077
+test -z "$(git status --porcelain)"
+MODEL=/home/cyz/DeepSeek-V4-Flash-w4a8-mtp
+test -f "$MODEL/config.json"
+ID=sha256:a72accc1dd4ff035b2f8bfb7f285f861bc5c709ae68f167b53532ca32c481c67
+REV=c5ec4be40be1e763720bfcce2bc8915eb44349c8
+test "$(docker image inspect "$ID" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$REV"
+mkdir -p afd-results
+OUT=$(mktemp -d "$PWD/afd-results/graph-extra.XXXXXXXX")
+echo "OUT=$OUT"
+git rev-parse HEAD | tee "$OUT/commit.txt"
+echo "$ID $REV" | tee "$OUT/image.txt"
+sha256sum tests/npu/afd_recovery_{a3,inject,skew}.py > "$OUT/harness.sha256"
+docker ps
+npu-smi info -m
+npu-smi info | tee "$OUT/host.log"
+df -h "$OUT"
+tp2=(python3 -u tests/npu/afd_recovery_a3.py run --image "$ID" --mount-harness
+     --model "$MODEL" --mode push --attention-tp 2 --devices 0,1,2,3,4,5,6,7
+     --graph FULL_DECODE_ONLY --skip-b2 --all-buckets)
+cycles=()
+for i in {1..6}; do cycles+=(F1 A1); done
+extra() {
+  local name=$1
+  shift
+  "${tp2[@]}" --out "$OUT/$name" "$@" --dry-run | tee "$OUT/$name.plan"
+  "${tp2[@]}" --out "$OUT/$name" "$@" 2>&1 | tee "$OUT/$name.log"
+  cat "$OUT/$name/summary.json"
+}
+```
+
+**共同判据。** 沿用 H2/H3 的进程、原生组、图排空、CAM 退组、四端同 UUID ready、重放和固定问答判据。每个容器先重复冷启动基线，恢复后按 A 和请求规模分别对比文本、token ID、结束原因，并人工核对答案为 42。每项必须完成全部指定轮次，任何未命中、失败或超时均保留原目录；不要在已有结果目录续写。四项共 15 次服务变更，B1 不单独计轮。H7 显存和 H8 设备证据另判，不能仅凭服务 `status=passed` 宣告这两项通过。
+
+**H5 · 全桶真实 Replay，1 轮。** 两个 A 分别发单、双、四提示请求。双提示响应为 `A*.pair.*.json`。每次只在相应规模的 HTTP 请求期间记录同大小的桶，排除预热、内部 dummy 和其他规模请求。检查冷启动和替换 F1 后两个 `graph.json`，A 的 4 个 rank 均须捕获并实际命中 `[1,2,4]`，不能用捕图列表代替 Replay。
+
+```bash
+extra h5-buckets --cases F1
+```
+
+**H6 · Store 所有者故障，1 轮。** 旧 A0 进程组清空后，只有 A1、F0、F1 接收变更，替代 A0 在新端口启动。对照两份 `store.json`、`stopped.json` 和 `target.json`：从容器 TCP 监听表与进程文件描述符交叉核对，冷启动 12499 和新端口 12500 分别归当代 A0 的 CAM rank 0 Worker，PID 与 epoch 均换代，新 UUID 正确。健康六个 rank 排空、退组并重捕。
+
+```bash
+extra h6-owner --cases A0
+cat "$OUT/h6-owner"/{00-cold,01-A0}/store.json
+```
+
+**H7 · 连续换代，12 轮。** 一个容器内交替替换 F1、A1 各 6 次，保留 A0、F0。每轮均执行 H5 的推理及三桶校验。检查 `memory.json` 的 `rounds=12`、常驻 rank 0、1、4、5 和各 13 组显存样本（冷启动加 12 轮，单位字节）。仅比较同一 Worker；首次重捕可建立缓存，以该次为基线。之后 `allocated`、`reserved` 最大值均不超过基线时为 `stable`；出现增长为 `needs_review`，逐轮对照 `graph.json` 判别一次性台阶和持续增长，持续增长或 OOM 不通过。替换过的槽位仍按每轮存活身份核验，不拼接不同进程的显存。此项只说明采样区间内的分配器表现。
+
+```bash
+extra h7-soak --cases "${cycles[@]}"
+cat "$OUT/h7-soak/memory.json"
+```
+
+**H8 · 在途 F1 故障与 CANN/HCCL 时间线，1 轮。** 先记录容器内工具版本。B1 后对原 8 个 Worker 动态附加，开始采集后才发起两条流式请求。沿用 H3 首 token、旧流中止及恢复判据。替代 F1 不附加。原 F1 被 SIGKILL，采集尾部可能丢失；不得以健康六端正常退出推断其远端写入已经完成。
+
+```bash
+docker run --rm --entrypoint /bin/bash "$ID" -ec '
+  for env in /usr/local/Ascend/{cann,ascend-toolkit}/set_env.sh; do
+    if [[ -f "$env" ]]; then source "$env"; break; fi
+  done
+  command -v msprof
+  msprof --version' 2>&1 | tee "$OUT/msprof-version.log"
+extra h8-trace --msprof --cases stream-F1
+ROUND="$OUT/h8-trace/01-stream-F1"
+cat "$ROUND/timeline.json"
+docker run --rm -v "$ROUND:/trace" --entrypoint /bin/bash "$ID" -ec '
+  for env in /usr/local/Ascend/{cann,ascend-toolkit}/set_env.sh; do
+    if [[ -f "$env" ]]; then source "$env"; break; fi
+  done
+  shopt -s nullglob
+  profiles=(/trace/*-*/PROF_*)
+  (("${#profiles[@]}" > 0))
+  errors=0
+  for p in "${profiles[@]}"; do
+    msprof --export=on --output="$p" || errors=1
+  done
+  exit "$errors"' 2>&1 | tee "$OUT/h8-export.log"
+```
+
+1. 核对 8 份 `<槽位>-<PID>/attach.log` 和原始 `PROF_*`，逐一检查导出结果。缺少存活端采集将报错；缺少故障端文件记为 `incomplete`，文件齐全也仅为 `needs_review`。动态附加不支持或无法导出时，保留日志，不能用无采集的功能轮替代。
+2. 用 `timeline.json` 的 UUID、新旧 epoch、物理 DIE、PID、rank、旧通信名和本地窗口地址范围关联 `graph.json`、`retirement.json` 与设备事件。分清不同设备的地址空间；远端映射需由传输记录对应，不能只比较数值地址。用采集工具的时钟映射对齐主机 `wall_ns`，用 `ns` 复核故障及存活端 Cancel、设备同步、旧图释放的先后。Cancel 记录是主机入口，不代表取消字已在设备生效。
+3. `first_release` 是六个存活 rank 中最早的旧图释放事件，在候选确认及旧 CAM 销毁之前。包含故障 F1 在内，若能确认所有旧 DS/CS 的最后一次远端写入完成时间加对时误差仍早于此界限，可判本轮通过。若晚于此界限，需查实际旧组销毁时间；确认写入晚于销毁则失败。只有算子结束、主机提交、缺少远端完成事件或被杀端尾部不全，均记为证据不足。保留原始数据和人工判读依据，不能自动判安全。
 
 ## 7. 快速定位和重跑
 
