@@ -976,6 +976,33 @@ docker run --rm -v "$ROUND:/trace" --entrypoint /bin/bash "$ID" -ec '
 2. 用 `timeline.json` 的 UUID、新旧 epoch、物理 DIE、PID、rank、旧通信名和本地窗口地址范围关联 `graph.json`、`retirement.json` 与设备事件。分清不同设备的地址空间；远端映射需由传输记录对应，不能只比较数值地址。用采集工具的时钟映射对齐主机 `wall_ns`，用 `ns` 复核故障及存活端 Cancel、设备同步、旧图释放的先后。Cancel 记录是主机入口，不代表取消字已在设备生效。
 3. `first_release` 是六个存活 rank 中最早的旧图释放事件，在候选确认及旧 CAM 销毁之前。包含故障 F1 在内，若能确认所有旧 DS/CS 的最后一次远端写入完成时间加对时误差仍早于此界限，可判本轮通过。若晚于此界限，需查实际旧组销毁时间；确认写入晚于销毁则失败。只有算子结束、主机提交、缺少远端完成事件或被杀端尾部不全，均记为证据不足。保留原始数据和人工判读依据，不能自动判安全。
 
+### 6.12 H6 诊断：替换 A0 与 A1 的新图验证对照
+
+`graph-extra.AWUSf3FV` 的 H5 已通过；H6 八个 rank 都已捕获新图，六个存活 rank 在等 `probe`，四个 F 的接收线程先后报 507011。此处只定位替代 A 首次验证停在哪一步，不改恢复协议、等待时限或同步顺序。
+
+同步诊断提交，在原 A3 宿主机**重新执行第 6.11 节的第一个准备代码块**，取得新 `OUT`、`tp2` 和 `extra`，复用原镜像及 0～7 号 DIE。跳过 H5～H8 的用例命令。先跑 TP2 A1 对照，再单独跑 TP2 A0。每次确认设备空闲；若发生设备异常，先保留整批目录并确认设备正常，再进行其他实验。
+
+```bash
+extra diag-tp2-a1 --diagnose-graph --cases A1
+extra diag-tp2-a0 --diagnose-graph --cases A0
+```
+
+仅当需要区分 TP 协同与 A0 角色差异时，另用 0～5 号 DIE 补 TP1 A0。若因 `set -e` 退出，重新执行准备块，使用新目录。
+
+```bash
+python3 -u tests/npu/afd_recovery_a3.py run --image "$ID" --mount-harness \
+  --model "$MODEL" --mode push --attention-tp 1 --devices 0,1,2,3,4,5 \
+  --graph FULL_DECODE_ONLY --skip-b2 --all-buckets --diagnose-graph \
+  --cases A0 --out "$OUT/diag-tp1-a0" 2>&1 | tee "$OUT/diag-tp1-a0.log"
+```
+
+**取证。** 仅单轮图模式 A0/A1 可启用此选项。每个 Worker 从新图捕获后开始写入用例根目录的 `verify-<UUID>-<CAM rank>.jsonl`，核对 `01-*/target.json`、PID 和新 epoch，按同机单调时钟 `ns` 排序。诊断覆盖到 `verified`，不改变原通过判据。出现超时也要归档未完成的 JSONL、各端日志及 `plog/`（以 CANN 实际输出为准）。
+
+- A：依次看 `verify_afd_graph`、`_dummy_run`、`run_fullgraph`、有限值读取 `finite_item` 和设备同步 `synchronize`。Replay 调用返回不等于设备执行完成。之后检查 `_run_attention_startup` 内的发送、接收和 `wait_graph_device`。
+- F：`_submit_graph` / `_complete_graph` 的起止、异常、累计提交数 `replays` 和 `pending` 反映接收批次进度。正常接收也会等待下一笔请求，不能单凭 pending 判定卡死。
+- 全员：`_publish.end` 表示本 rank 的 probe 已写入，`phase.end` 表示全员屏障完成。先找未发布的 rank，再结合其最后事件定位。外层 `verify_session.end` 和 `verified` 才表示后续校验也已返回。
+- 若捕图后仍未验证完成，后台约每 45 秒保存一次 `stall` 线程栈，最多两次。F 在 pending 时仅尝试读取本地新窗口各来源的 5 个 int64 头字段，`headers.end` 按 A 的 CAM rank 排列。结合 TP 域对比首字、层号、末字及两次采样变化；非原子快照不能单独证明 DR 阻塞或远端写入完成。只有 `headers.begin` 或出现 `headers.error` 时，按缺少窗口证据处理，不推断为空事务。
+
 ## 7. 快速定位和重跑
 
 `OUT` 是本次检查的宿主机目录。容器里的 `/results` 对应单次 `--out`，例如 `$OUT/push`。如果换了终端，请用第 2 节打印的绝对路径恢复 `OUT`。日志一直写在服务**最近一次启动**时的目录中，第 2 轮存活的 F1 仍向 `01-F1/F1.log` 写日志。

@@ -2,19 +2,26 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """Loaded as sitecustomize only in the selected A3 service's process tree."""
 
+import ctypes
 import hashlib
 import json
 import os
 import signal
+import struct
 import sys
 import threading
 import time
+import traceback
 import weakref
 from pathlib import Path
 
 SKEW_DIR = Path("/results/skew")
 GATE_SECONDS = 60
 POLL_SECONDS = 0.01
+STALL_SAMPLE_SECONDS = 45
+STALL_SAMPLES = 2
+DISPATCH_HEADER = struct.Struct("<5q")
+ACL_MEMCPY_DEVICE_TO_HOST = 2
 
 
 def mark(stage: str, rank: int, change: str, **details) -> None:
@@ -280,12 +287,181 @@ def graph_capture(runner, rank, epoch):
     )
 
 
+def dispatch_headers(runner):
+    """Read only the current F's compact headers, never payloads or peer memory."""
+    # sitecustomize also runs in non-Worker processes without an NPU context.
+    import acl
+    import torch
+    from afd_async_common import ALIGNMENT, HarnessConfig, window_requirements
+
+    from afd_plugin.connectors.npu.async_cam_runtime.async_cam_window import (
+        query_hccl_window,
+    )
+
+    cam = runner.connector
+    config = HarnessConfig(
+        attn_ranks=cam.attn_size,
+        moe_ranks=cam.ffn_size,
+        tp_size=cam.tp_size,
+        experts_per_rank=cam.expert_per_rank,
+        top_k=cam.topk,
+        hidden_size=cam.hidden_size,
+        dynamic_quant=cam.dynamic_quant,
+        max_seq_len=cam.max_num_batched_tokens,
+    )
+    torch.npu.set_device(runner.device)
+    window = query_hccl_window(cam.group_name, cam.world_rank)
+    size = window_requirements(config)["moe_min_bytes"]
+    stride = (size - ALIGNMENT) // cam.attn_size
+    if size > window.size or stride < DISPATCH_HEADER.size:
+        raise RuntimeError("Invalid local DispatchRecv layout")
+    buf = ctypes.create_string_buffer(DISPATCH_HEADER.size)
+    headers = []
+    for source in range(cam.attn_size):
+        status = acl.rt.memcpy(
+            ctypes.addressof(buf),
+            len(buf),
+            window.address + source * stride,
+            len(buf),
+            ACL_MEMCPY_DEVICE_TO_HOST,
+        )
+        if status:
+            raise RuntimeError(f"DispatchRecv header read failed: {status}")
+        headers.append(DISPATCH_HEADER.unpack(buf.raw))
+    return headers
+
+
+def diagnose_graph(runner, slot, change, rank, epoch):
+    """Observe one newly captured generation; never gate or advance recovery."""
+    cam = runner.connector
+    attention = slot.startswith("A")
+    path = Path("/results") / f"verify-{change}-{rank}.jsonl"
+    done = threading.Event()
+    overrides = []
+
+    def emit(stage, **details):
+        row = dict(
+            ns=time.monotonic_ns(),
+            wall_ns=time.time_ns(),
+            pid=os.getpid(),
+            tid=threading.get_native_id(),
+            slot=slot,
+            rank=rank,
+            epoch=epoch,
+            change_id=change,
+            stage=stage,
+            **details,
+        )
+        if not attention:
+            row.update(
+                replays=runner._graph_replay_count, pending=runner._graph_pending
+            )
+        with path.open("a") as stream:
+            stream.write(json.dumps(row) + "\n")
+
+    def sample():
+        # A failed device can block a D2H copy. Persist all CPU evidence first
+        # and keep the sampler off the verification and receiver threads.
+        for _ in range(STALL_SAMPLES):
+            if done.wait(STALL_SAMPLE_SECONDS):
+                return
+            frames = sys._current_frames()
+            stacks = {
+                thread.native_id: [
+                    f"{Path(f.filename).name}:{f.name}:{f.lineno}"
+                    for f in traceback.extract_stack(frames[thread.ident])
+                ]
+                for thread in threading.enumerate()
+                if thread.ident in frames
+            }
+            del frames
+            emit("stall", stacks=stacks)
+            if not attention and not done.is_set() and runner._graph_pending:
+                try:
+                    emit("headers.begin")
+                    emit("headers.end", headers=dispatch_headers(runner))
+                except Exception as exc:
+                    emit("headers.error", error=str(exc))
+                    return
+
+    def profile(frame, event, arg):
+        # Trace only the direct device fence of verify_afd_graph, not every
+        # torch.npu.synchronize in the process or an extra diagnostic fence.
+        if (
+            event in ("call", "return")
+            and frame.f_code.co_name == "synchronize"
+            and frame.f_back
+            and frame.f_back.f_code.co_name == "verify_afd_graph"
+        ):
+            emit(f"synchronize.{event}")
+        elif (
+            event in ("c_call", "c_return", "c_exception")
+            and arg.__name__ == "item"
+            and frame.f_code.co_name == "verify_afd_graph"
+        ):
+            emit(f"finite_item.{event}")
+
+    def watch(owner, method):
+        original = getattr(owner, method)
+
+        def observed(*args, **kwargs):
+            if method in ("_publish", "phase") and args[0] != "probe":
+                return original(*args, **kwargs)
+            emit(method + ".begin")
+            trace = method == "verify_afd_graph"
+            if trace:
+                prior = sys.getprofile()
+                sys.setprofile(profile)
+            try:
+                result = original(*args, **kwargs)
+            except Exception as exc:
+                emit(method + ".error", error=str(exc))
+                raise
+            finally:
+                if trace:
+                    sys.setprofile(prior)
+            emit(method + ".end")
+            return result
+
+        overrides.append((owner, method, vars(owner).get(method)))
+        setattr(owner, method, observed)
+
+    def finish():
+        done.set()
+        for owner, method, prior in reversed(overrides):
+            if prior is None:
+                delattr(owner, method)
+            else:
+                setattr(owner, method, prior)
+        emit("verified")
+
+    emit("captured")
+    watch(cam.graph_startup, "_publish")
+    watch(cam.graph_startup, "phase")
+    watch(cam, "verify_session")
+    if attention:
+        watch(runner, "verify_afd_graph")
+        watch(runner, "_dummy_run")
+        watch(runner.cudagraph_manager, "run_fullgraph")
+        watch(cam, "_run_attention_startup")
+        watch(cam, "send_attn_output")
+        watch(cam, "recv_ffn_output")
+        watch(cam, "wait_graph_device")
+    else:
+        watch(runner, "_submit_graph")
+        watch(runner, "_complete_graph")
+    threading.Thread(target=sample, name="A3GraphDiagnostic", daemon=True).start()
+    return finish
+
+
 def graph_observer():
     bound: weakref.ReferenceType | None = None
     recorded = set()
+    slot = os.environ.get("AFD_A3_DIAGNOSE_GRAPH")
+    finish = None
 
     def observe(name, args):
-        nonlocal bound
+        nonlocal bound, finish
         if name == "afd.graph.released":
             change, rank, epoch = args
             graph_record(rank, epoch, f"released-{change}")
@@ -309,6 +485,10 @@ def graph_observer():
         epoch = runner.connector.graph_startup.session_epoch
         if name == "afd.graph.captured":
             graph_capture(runner, rank, epoch)
+            if slot and runner.connector._recovery.change_id:
+                finish = diagnose_graph(
+                    runner, slot, runner.connector._recovery.change_id, rank, epoch
+                )
         elif name == "afd.graph.replay":
             size = int(args[1].num_tokens)
             key = (epoch, size)
@@ -321,6 +501,9 @@ def graph_observer():
                 graph_record(rank, epoch, f"request-{epoch}-{size}", size=size)
                 recorded.add(key)
         else:
+            if phase == "verified" and finish is not None:
+                finish()
+                finish = None
             details: dict[str, int | bool] = {}
             if runner.afd_expected_role == "ffn":
                 details.update(

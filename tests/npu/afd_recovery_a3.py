@@ -505,6 +505,8 @@ def docker_run(args: argparse.Namespace) -> None:
         cmd.extend(["--graph", args.graph])
     if args.all_buckets:
         cmd.append("--all-buckets")
+    if args.diagnose_graph:
+        cmd.append("--diagnose-graph")
     if args.skip_b2:
         cmd.append("--skip-b2")
     if args.msprof:
@@ -854,6 +856,13 @@ def launch(
         env["AFD_A3_INJECTION"] = json.dumps([event, rank])
     if args.graph:
         env["AFD_A3_GRAPH"] = args.graph
+    if args.diagnose_graph:
+        env["AFD_A3_DIAGNOSE_GRAPH"] = slot.name
+        env["ASCEND_PROCESS_LOG_PATH"] = str(RESULTS / "plog")
+        # Reuse the compact layout calculator shipped in the A3 test image.
+        env["PYTHONPATH"] = os.pathsep.join(
+            filter(None, [str((ROOT / SCRIPT).parent), env.get("PYTHONPATH")])
+        )
     if args.graph or slot.tp > 1 or "AFD_A3_INJECTION" in env or "AFD_A3_SKEW" in env:
         env["PYTHONPATH"] = os.pathsep.join(
             filter(None, [str(INJECTOR.parent), env.get("PYTHONPATH")])
@@ -1703,6 +1712,7 @@ def inside(args: argparse.Namespace) -> None:
         "mode": args.mode,
         "attention_tp": args.attention_tp,
         "graph_requested": args.graph,
+        "diagnose_graph": args.diagnose_graph,
         "all_buckets": args.all_buckets,
         "ip": ip,
         "cases": args.cases,
@@ -1728,6 +1738,8 @@ def inside(args: argparse.Namespace) -> None:
             passed.append("B2")
         cold = RESULTS / "00-cold"
         cold.mkdir()
+        if args.diagnose_graph:
+            (RESULTS / "plog").mkdir()
         for slot in slots.values():
             processes[slot.name] = launch(args, slot, ip, cold)
         before = await_ready(slots, processes, cold, time.monotonic() + args.timeout)
@@ -1890,6 +1902,11 @@ def main() -> None:
         )
         sub.add_argument("--attention-tp", type=int, choices=(1, 2), default=1)
         sub.add_argument(
+            "--diagnose-graph",
+            action="store_true",
+            help="Trace new-session verification for one graph A0 or A1 replacement",
+        )
+        sub.add_argument(
             "--all-buckets",
             action="store_true",
             help="Require HTTP replay of all three buckets on each Attention rank",
@@ -1933,6 +1950,8 @@ def main() -> None:
         build(args)
     elif args.all_buckets and not args.graph:
         parser.error("--all-buckets requires --graph")
+    elif args.diagnose_graph and (not args.graph or args.cases not in (["A0"], ["A1"])):
+        parser.error("--diagnose-graph requires --graph and a single A0 or A1 case")
     elif "recapture-F1" in args.cases and (not args.graph or args.attention_tp != 1):
         parser.error("Run recapture-F1 with graph TP1 to isolate the failing worker")
     elif args.graph and (
