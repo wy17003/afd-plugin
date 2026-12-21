@@ -45,7 +45,16 @@ GRAPH_CASES = (
     "graph-attn-layers",
 )
 GRAPH_FILES = ("afd_graph_recovery_a3.py", "async_cam_runtime.py")
-CASES = ABORT_CASES + DRAIN_CASES + GRAPH_CASES
+PEER_CASES = (
+    "ds-target",
+    "ds-source",
+    "cs-target",
+    "cs-source",
+    "ds-empty-target",
+    "ds-empty-source",
+)
+PEER_FILE = "afd_peer_loss_a3.py"
+CASES = ABORT_CASES + DRAIN_CASES + GRAPH_CASES + PEER_CASES
 TP_RANKS = (0, 1)
 PROBE_ROUNDS = 8
 GATHER_LENGTHS = (7, 7)
@@ -356,8 +365,8 @@ def docker_command(args: argparse.Namespace, name: str, image: str) -> list[str]
     ):
         cmd += ["-v", f"{path}:{path}:ro"]
     smi = shutil.which("npu-smi") or "/usr/local/bin/npu-smi"
-    if args.case in GRAPH_CASES:
-        for filename in GRAPH_FILES:
+    if args.case in GRAPH_CASES or args.case in PEER_CASES:
+        for filename in GRAPH_FILES if args.case in GRAPH_CASES else (PEER_FILE,):
             cmd += [
                 "-v",
                 f"{SCRIPT.with_name(filename)}:/opt/afd-plugin/tests/npu/{filename}:ro",
@@ -381,7 +390,7 @@ def docker_command(args: argparse.Namespace, name: str, image: str) -> list[str]
         args.case,
         *(
             []
-            if args.case == "push-send-race"
+            if args.case == "push-send-race" or args.case in PEER_CASES
             else ["--payload-mb", str(args.payload_mb)]
         ),
         "--timeout",
@@ -436,6 +445,20 @@ def run(args: argparse.Namespace) -> int:
         raise ValueError("expected a recovery image.txt with image ID and revision")
     name = "afd-tp-" + uuid4().hex
     cmd = docker_command(args, name, image)
+    peer = args.case in PEER_CASES
+    if peer:
+        # Older graph/TP containers do not mount the isolated peer-loss probe.
+        if TYPE_CHECKING or __package__:
+            from .afd_peer_loss_a3 import endpoints, summarize
+        else:
+            from afd_peer_loss_a3 import endpoints, summarize
+
+        sender, watch, victim = endpoints(args.case)
+        print(
+            f"Single Replay: sender={sender}, payload witness={watch}, "
+            f"conditional SIGKILL rank={victim} DIE={args.devices[victim]}; "
+            "remote_write_completion=unproven"
+        )
     if args.case == "push-send-race":
         print(f"CS race: {CS_RACE_ROUNDS} rounds, {CS_RACE_BYTES // MIB} MiB per F")
     print(shlex.join(cmd), flush=True)
@@ -455,7 +478,14 @@ def run(args: argparse.Namespace) -> int:
         "container": name,
         "status": "failed",
     }
-    if args.case == "push-send-race":
+    if peer:
+        report["remote_write_completion"] = "unproven"
+        report["fixture_sha256"] = {
+            PEER_FILE: hashlib.sha256(
+                SCRIPT.with_name(PEER_FILE).read_bytes()
+            ).hexdigest()
+        }
+    elif args.case == "push-send-race":
         report["cs_rows_per_source"] = CS_RACE_LENGTHS
         report["cs_hidden_size"] = CS_RACE_HIDDEN
         report["cs_bytes_per_ffn"] = CS_RACE_BYTES
@@ -469,13 +499,16 @@ def run(args: argparse.Namespace) -> int:
             for filename in GRAPH_FILES
         }
     try:
-        with (out / "torchrun.log").open("w") as log:
+        with (out / ("supervisor.log" if peer else "torchrun.log")).open("w") as log:
             result = subprocess.run(
                 cmd, stdout=log, stderr=subprocess.STDOUT, timeout=args.timeout
             )
         report["exit_code"] = result.returncode
         if result.returncode == 0:
             evidence = json.loads((out / "evidence.json").read_text())
+            if peer:
+                report.update(summarize(evidence, args.case, args.devices))
+                return 0 if report["status"] == "observed" else 1
             if args.case in GRAPH_CASES:
                 ranks = evidence["ranks"]
                 if [r["rank"] for r in ranks] != list(range(len(args.devices))):
@@ -549,6 +582,32 @@ def main() -> int:
     parser.add_argument("--out", type=Path, help="New per-case directory")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
+    if args.case in PEER_CASES:
+        if TYPE_CHECKING or __package__:
+            from .afd_peer_loss_a3 import config_for, supervise
+        else:
+            from afd_peer_loss_a3 import config_for, supervise
+
+        config = config_for(args.case, args.timeout + CLEANUP_TIMEOUT)
+        count = config.world_size
+        if not re.fullmatch(rf"[0-9]+(,[0-9]+){{{count - 1}}}", args.devices):
+            parser.error(f"provide {count} comma-separated DIE indices")
+        args.devices = tuple(map(int, args.devices.split(",")))
+        if args.devices != tuple(sorted(set(args.devices))) or args.timeout <= 0:
+            parser.error("use distinct ascending DIEs and a positive timeout")
+        if args.payload_mb is not None or args.action == "worker":
+            parser.error("peer loss uses fixed shapes and supervised children")
+        validate_config(config)
+        if args.action == "run":
+            if not args.image_record or not args.out:
+                parser.error("run requires --image-record and --out")
+            return run(args)
+        if args.dry_run:
+            parser.error("--dry-run is only valid for run")
+        config_environment("eth0", args.devices)
+        os.environ["TORCH_HCCL_BLOCKING_WAIT"] = "0"
+        supervise(config, args.case, args.devices)
+        return 0
     if args.case == "push-send-race" and args.payload_mb is not None:
         parser.error("--payload-mb controls AllReduce, not the CS race")
     if args.payload_mb is None:
