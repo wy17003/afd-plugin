@@ -9,9 +9,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
@@ -46,7 +47,11 @@ from afd_plugin.validation import (
 if TYPE_CHECKING:
     import torch
     from vllm.v1.core.sched.output import GrammarOutput
+    from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput
+    from vllm.v1.worker.worker_base import CompilationTimes
+
+    from afd_plugin.connectors.npu.async_cam import CAMAsyncAFDConnector
 
 
 def _cancelled_output(
@@ -107,6 +112,39 @@ class AFDNPUAttentionWorker(NPUWorker):
         super().__init__(*args, **kwargs)
 
     afd_recovery: recovery.AFDRecoveryState | None = None
+
+    @contextmanager
+    def _replacement_startup(self) -> Iterator[None]:
+        # CAM joins at load_model. Native initialization precedes Sentinel
+        # binding, so the replacement verification RPC cannot catch these.
+        runner = self.model_runner
+        if (
+            self.afd_recovery is not None
+            or self.model_config.enforce_eager
+            or runner.afd_config.change_id is None
+        ):
+            yield
+            return
+        startup = cast("CAMAsyncAFDConnector", runner.connector).graph_startup
+        try:
+            startup.raise_if_failed()
+            yield
+            startup.raise_if_failed()
+        except Exception as exc:
+            startup.fail(exc)
+            raise
+
+    def determine_available_memory(self) -> int:
+        with self._replacement_startup():
+            return super().determine_available_memory()
+
+    def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
+        with self._replacement_startup():
+            super().initialize_from_config(kv_cache_config)
+
+    def compile_or_warm_up_model(self) -> CompilationTimes:
+        with self._replacement_startup():
+            return super().compile_or_warm_up_model()
 
     def bind_afd_recovery(self, rank: int) -> None:
         self.afd_recovery = recovery.bind_afd_recovery(self, rank)
@@ -191,7 +229,7 @@ class AFDNPUAttentionWorker(NPUWorker):
                 # Preserve None: EngineCore uses it to broadcast sample_tokens.
                 # Drop non-empty old results only after native TP work ran.
                 if (
-                    state.tp_rank is not None
+                    state.ordered_finish
                     and state.command is not None
                     and output is not None
                 ):

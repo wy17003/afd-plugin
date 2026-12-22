@@ -590,6 +590,14 @@ the runner keeps the loaded expert weights and binds the existing Mega
 executor to the new communication tensor and group name. It checks for a
 stop before each fused launch.
 
+Recoverable FULL Push admits each replay separately. A fence shortens a batch
+without dropping completion of its submitted prefix. After receiver exit and
+device synchronization, reset the graph and release its retained tensors, stream
+and pool. Keep the layered executor and expert weights. Each new session repeats
+paired eager warmup and captures one complete DR, layered compute and CS graph.
+Only capture omits the eager host receive fence. Publish service after enqueue,
+before waiting for a batch that can require more Attention traffic.
+
 `execute_model()` on either worker raises immediately if the native scheduler
 tries to drive FFN work. The runner also rejects a normal execution call that
 lacks its connector metadata/work item.
@@ -597,6 +605,12 @@ lacks its connector metadata/work item.
 The daemon catches failures, stores the original exception, logs it, and makes
 the error visible through `raise_ffn_loop_error_if_any()`. Re-entering startup
 or completing shutdown therefore surfaces an earlier background failure.
+During graph recovery a receiver reports fatal errors to its own startup
+session, including before replacement verification starts. The EngineCore
+poll does not rethrow a failure already isolated by that startup: the
+verification RPC reports it and the paused service can answer status queries.
+Restart and shutdown still surface the original exception. A later Prepare
+on a verified session never reports to the retired Store.
 
 CUDA shutdown ordering is:
 
