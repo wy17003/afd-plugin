@@ -4,7 +4,8 @@ This directory contains deployment and benchmark recipes for AFD connectors.
 Both GPU and Ascend target vLLM 0.34.0. See the
 [installation guide](../docs/installation.md) for the runtime pins and the
 [Ascend upgrade record](https://github.com/vllm-project/afd-plugin/pull/651)
-for A3 validation.
+for A3 validation. The [CUDA P2P recipe overview](gpu/P2pNcclAFDConnector/README.md)
+lists the available single-host and multi-pod layouts.
 
 ## Directory layout
 
