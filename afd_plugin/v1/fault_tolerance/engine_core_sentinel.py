@@ -23,6 +23,7 @@ from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 from vllm.v1.serial_utils import UtilityResult
 
+from afd_plugin.config import ordered_attention_finish
 from afd_plugin.v1.fault_tolerance import RECOVER
 from afd_plugin.v1.fault_tolerance.attention_output_queue import AFDAttentionOutputQueue
 from afd_plugin.v1.fault_tolerance.worker_control_channel import (
@@ -65,7 +66,7 @@ class AFDEngineCoreSentinel:
         self.engine = engine
         self._ordered_finish = len(worker_pids) > 1 or (
             attention_output_queue is not None
-            and not engine.vllm_config.model_config.enforce_eager
+            and ordered_attention_finish(engine.vllm_config)
         )
         self.control = AFDWorkerControlChannel.bind(
             engine.model_executor,
@@ -84,12 +85,12 @@ class AFDEngineCoreSentinel:
         self._finished = False
         if self._ordered_finish:
             # Linearize admission at entry to the complete native step, never
-            # between execute_model and sample_tokens. PAUSED_ALL still permits
-            # native cleanup-only batches once the main loop has paused.
+            # between execute_model and sample_tokens. Do not refill a drained
+            # async queue with cleanup-only work before the ordered fence.
             step = engine.step_fn
 
             def gated_step() -> tuple[dict[int, EngineCoreOutputs], bool]:
-                if self._current is not None and not self._paused:
+                if self._current is not None:
                     return {}, False
                 return step()
 
@@ -163,6 +164,28 @@ class AFDEngineCoreSentinel:
             "generation": command.generation,
         }
 
+    @staticmethod
+    def _drain_result(
+        future: Future, command: RecoverCommand
+    ) -> ModelRunnerOutput | None:
+        # The pinned executor futures reject result(timeout=...). MP must
+        # consume earlier replies in FIFO order. UniProc resolves lazily:
+        # after Prepare the fenced output never waits for its D2H event.
+        from vllm.v1.executor.multiproc_executor import FutureWrapper
+        from vllm.v1.executor.uniproc_executor import AsyncOutputFuture
+
+        command.remaining()
+        if isinstance(future, FutureWrapper):
+            while not future.poll():
+                command.remaining()
+                future.wait_briefly((), command.deadline)
+        if isinstance(future, (FutureWrapper, AsyncOutputFuture)):
+            output = future.result()
+        else:
+            output = future.result(timeout=command.remaining())
+        command.remaining()
+        return output
+
     def pause(self) -> dict:
         command = self._current
         if command is None or self._paused:
@@ -171,17 +194,25 @@ class AFDEngineCoreSentinel:
             scheduler = self.engine.scheduler
             scheduler.set_pause_state(PauseState.PAUSED_ALL)
             scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+            if self.engine.batch_queue:
+                assert self._prepare_reply is not None
+                self._prepare_reply.result(timeout=command.remaining())
             while self.engine.batch_queue:
-                future, _, _ = self.engine.batch_queue.pop()
+                future, _, execute = self.engine.batch_queue[-1]
                 # Preserve KV completion metadata as in vLLM's
                 # _drain_batch_queue. Unexpected inference errors fail recovery.
-                output = future.result()
-                kv = output.kv_connector_output if output is not None else None
+                output = self._drain_result(future, command)
+                if output is None:
+                    self._drain_result(execute, command)
+                    raise RuntimeError("Missing AFD sample result")
+                self.engine.batch_queue.pop()
+                kv = output.kv_connector_output
                 if kv is not None and not kv.is_empty():
                     scheduler.update_from_output(
                         SchedulerOutput.make_empty(),
                         ModelRunnerOutput.with_kv_conn_output_only(kv),
                     )
+        command.remaining()
         self._paused = True
         return self._status(command, "PAUSED")
 

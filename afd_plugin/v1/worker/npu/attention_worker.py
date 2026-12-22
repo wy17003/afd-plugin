@@ -193,6 +193,7 @@ class AFDNPUAttentionWorker(NPUWorker):
         if runner.speculator is not None:
             from vllm.v1.worker.gpu.spec_decode.utils import DraftTokensHandler
 
+            runner.speculator.input_batch = None
             runner.draft_tokens_handler = DraftTokensHandler(self.device)
 
     def check_afd_execution(self) -> None:

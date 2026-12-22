@@ -52,6 +52,10 @@ class Profile:
     global_dp: bool = False
     weight_filter: bool | None = None
     timeout: int = CONTROL_TIMEOUT
+    dbo: bool = False
+    sp: bool = False
+    async_scheduling: bool = False
+    draft: str | None = None
 
     def layout(self, env: CaseEnvironment) -> tuple[Slot, ...]:
         devices = env.devices
@@ -62,9 +66,16 @@ class Profile:
                 Slot("F", port + 1, devices[2:6], None),
             )
         width = self.tp
+        attention = (
+            (Slot("A0", port, devices[: 2 * width], 0, width),)
+            if self.sp
+            else (
+                Slot("A0", port, devices[:width], 0, width),
+                Slot("A1", port + 2, devices[width : 2 * width], 1, width),
+            )
+        )
         return (
-            Slot("A0", port, devices[:width], 0, width),
-            Slot("A1", port + 2, devices[width : 2 * width], 1, width),
+            *attention,
             Slot("F0", port + 1, devices[2 * width : 2 * width + 2], 0),
             Slot("F1", port + 3, devices[2 * width + 2 : 2 * width + 4], 2),
         )
@@ -124,7 +135,39 @@ class Profile:
             --no-disable-hybrid-kv-cache-manager
         """)
         if self.recovery:
-            cmd.append("--no-async-scheduling")
+            cmd.append(
+                "--async-scheduling"
+                if slot.attention and self.async_scheduling
+                else "--no-async-scheduling"
+            )
+        if slot.attention and self.dbo:
+            cmd.extend(
+                [
+                    "--enable-dbo",
+                    "--dbo-decode-token-threshold",
+                    "2",
+                    "--dbo-prefill-token-threshold",
+                    "2",
+                ]
+            )
+        if slot.attention and self.sp:
+            config["enable_flashcomm1"] = True
+        if self.draft:
+            cmd.extend(
+                [
+                    "--speculative-config",
+                    json.dumps(
+                        {
+                            "method": "dspark",
+                            "model": env.model,
+                            "num_speculative_tokens": 5,
+                            "enforce_eager": not (
+                                slot.attention and self.draft == "graph"
+                            ),
+                        }
+                    ),
+                ]
+            )
         if self.weight_filter is not None:
             cmd.append(
                 "--enable-ep-weight-filter"
@@ -144,7 +187,9 @@ class Profile:
                         {
                             "mode": 0,
                             "cudagraph_mode": graph,
-                            "cudagraph_capture_sizes": GRAPH_BUCKETS,
+                            "cudagraph_capture_sizes": (1, 6, 20, 24)
+                            if self.draft and slot.attention
+                            else GRAPH_BUCKETS,
                         }
                     ),
                 ]
@@ -166,7 +211,7 @@ class Profile:
             TASK_QUEUE_ENABLE="0" if self.recovery else "1",
             VLLM_PLUGINS="ascend,afd,afd_recovery" if self.recovery else "ascend,afd",
             VLLM_LOGGING_LEVEL="INFO",
-            VLLM_ASCEND_ENABLE_FLASHCOMM1="0",
+            VLLM_ASCEND_ENABLE_FLASHCOMM1="1" if slot.attention and self.sp else "0",
             BATCH_SIZE_FACTOR="0.00390625",
             HCCL_BUFFSIZE="256",
             LCCL_BUFFER_SIZE="408",

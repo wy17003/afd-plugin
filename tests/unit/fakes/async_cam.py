@@ -350,7 +350,10 @@ class RecoveryTestWorld:
             data_parallel_size_local=1,
             enable_dbo=False,
             use_ubatching=False,
+            use_sequence_parallel_moe=False,
         )
+        config.scheduler_config.async_scheduling = False
+        config.speculative_config = None
         role = "attention" if rank < 2 else "ffn"
         config.model_config.enforce_eager = self.graph_role != role
         if self.graph_role:
@@ -364,12 +367,10 @@ class RecoveryTestWorld:
                 config.kv_transfer_config
             ) = None
             config.cache_config = SimpleNamespace(enable_prefix_caching=False)
-            config.scheduler_config.async_scheduling = False
             config.parallel_config.__dict__.update(
                 nnodes_within_dp=1,
                 pipeline_parallel_size=1,
                 decode_context_parallel_size=1,
-                use_sequence_parallel_moe=False,
                 enable_eplb=False,
             )
         afd = AFDConfig(

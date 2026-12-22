@@ -98,12 +98,14 @@ cannot issue a late copy or report preparation after expiry.
 The session's `issue_cancel_copy()` starts an
 asynchronous write and returns its dedicated stream.
 
-On eager TP1, Prepare also fences model execution, aborts each distinct busy or
+On plain synchronous eager TP1, Prepare also fences model execution, aborts each distinct busy or
 unconfirmed execution stream except the cancellation stream and finishes
-inline. With graph Attention or multiple Attention ranks, Prepare leaves already broadcast
+inline. Attention using graphs, TP, DBO, asynchronous scheduling or DSpark
+uses ordered finish. Prepare leaves already broadcast
 model work runnable, even when cancellation fails locally. It never aborts
 execution or HCCL streams. Only the ordered `finish_afd_execution` RPC
-fences the Worker. No control thread issues a compensating collective.
+fences the Worker. DBO threads join in the native forward; a pending receive
+after this fence fails preparation. No control thread issues a compensating collective.
 
 Graph workers never abort streams. FFN fences each replay, drains the admitted
 prefix of its batch and joins the receiver before reporting preparation.

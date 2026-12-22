@@ -63,6 +63,8 @@ class Session:
 
 
 class Connector:
+    has_pending_attention = False
+
     is_initialized = True
 
     def __init__(self):
@@ -124,7 +126,15 @@ def workers(monkeypatch):
     acl = SimpleNamespace(stream_abort=lambda handle: 0)
     monkeypatch.setitem(sys.modules, "acl", SimpleNamespace(rt=acl))
 
-    def make(*, receiver=False, replacement=None, bind=True, tp_rank=None, graph=False):
+    def make(
+        *,
+        receiver=False,
+        replacement=None,
+        bind=True,
+        tp_rank=None,
+        graph=False,
+        feature=None,
+    ):
         connector = Connector()
         connector.graph_startup.uses_graph = graph
         if receiver:
@@ -180,6 +190,19 @@ def workers(monkeypatch):
             tensor_parallel_size=2 if tp_rank is not None else 1,
         )
         worker.synchronize_device = lambda: connector.events.append("sync")
+        worker.vllm_config = SimpleNamespace(
+            model_config=worker.model_config,
+            parallel_config=worker.parallel_config,
+            scheduler_config=SimpleNamespace(async_scheduling=feature == "async"),
+            speculative_config=SimpleNamespace(enforce_eager=True)
+            if feature == "draft"
+            else None,
+        )
+        worker.parallel_config.__dict__.update(
+            enable_dbo=feature == "dbo",
+            use_ubatching=False,
+            use_sequence_parallel_moe=False,
+        )
         if bind:
             worker.bind_afd_recovery(RANK)
         return worker
@@ -374,10 +397,12 @@ def test_failed_recapture_isolates_the_installed_session(workers, command):
 
 
 @pytest.mark.parametrize("before_forward", [True, False])
-def test_tp_cancel_preserves_paired_execution_until_ordered_finish(
-    workers, command, before_forward
+@pytest.mark.parametrize("feature", ["tp", "dbo", "async", "draft"])
+def test_cancel_preserves_paired_execution_until_ordered_finish(
+    workers, command, before_forward, feature
 ):
-    worker = workers.make(tp_rank=0)
+    worker = workers.make(tp_rank=0 if feature == "tp" else None, feature=feature)
+    reply = 0 if feature == "tp" else RANK
     runner = worker.model_runner
     workers.acl.stream_abort = lambda _: pytest.fail("TP streams must drain naturally")
     events = runner.connector.events
@@ -402,12 +427,47 @@ def test_tp_cancel_preserves_paired_execution_until_ordered_finish(
     with pytest.raises(RuntimeError, match="PREPARED"):
         rebuild(worker, command)
     args = command.change_id, command.generation, command.deadline
-    assert worker.finish_afd_execution(*args) == 0
+    assert worker.finish_afd_execution(*args) == reply
     assert events[-1] == "sync"
     with pytest.raises(RuntimeError, match="matching cancellation"):
         worker.finish_afd_execution(*args)
-    assert rebuild(worker, command) == 0
+    assert rebuild(worker, command) == reply
     assert worker.sample_tokens(None).sampled_token_ids == [[7]]
+
+
+def test_unpaired_dbo_receive_prevents_retirement(workers, command):
+    worker = workers.make(feature="dbo")
+    worker.model_runner.connector.has_pending_attention = True
+    prepare(worker, command)
+    with pytest.raises(RuntimeError, match="Unpaired CAM receive"):
+        worker.finish_afd_execution(command.change_id, 0, command.deadline)
+    with pytest.raises(RuntimeError, match="PREPARED"):
+        rebuild(worker, command)
+
+
+def test_lazy_async_batches_discard_old_copies_and_preserve_request_ids(
+    workers, command
+):
+    worker = workers.make(feature="async")
+
+    class Output(HostAsyncOutput):
+        def get_output(self):
+            pytest.fail("fenced output entered the native D2H wait")
+
+        def get_kv_connector_output(self):
+            return "complete"
+
+    worker.model_runner.sample_tokens = lambda _: Output()
+    outputs = []
+    for name in ("one", "two"):
+        worker.execute_model(SimpleNamespace(num_scheduled_tokens={name: 1}))
+        outputs.append(worker.sample_tokens(None))
+    prepare(worker, command)
+    assert outputs[0].get_output().req_ids == ["one"]
+    assert worker.finish_afd_execution(command.change_id, 0, command.deadline) == RANK
+    assert rebuild(worker, command) == RANK
+    late = outputs[1].get_output()
+    assert late.req_ids == ["two"] and late.kv_connector_output == "complete"
 
 
 def test_tp_prepare_failure_cannot_skip_an_already_broadcast_forward(workers, command):

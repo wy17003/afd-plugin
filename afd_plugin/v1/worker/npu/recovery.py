@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from threading import Condition, Event
 from typing import TYPE_CHECKING, Protocol, TypeAlias, cast, runtime_checkable
 
+from afd_plugin.config import ordered_attention_finish
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_session import (
     CAMReceiverStoppedError,
 )
@@ -44,6 +45,9 @@ class RecoverySession(Protocol):
 @runtime_checkable
 class RecoveryConnector(Protocol):
     graph_startup: AsyncCAMGraphStartup
+
+    @property
+    def has_pending_attention(self) -> bool: ...
 
     def commit_graph_startup(self) -> None: ...
     def ffn_session(self) -> RecoverySession: ...
@@ -135,7 +139,7 @@ class AFDRecoveryState:
                 self.streams = (stream, *dependencies)
                 self.submissions += 1
             else:
-                if self.session is not output_session:
+                if self.session is not output_session or self.command is not None:
                     raise StepCancelledError
                 self.waits += 1
         try:
@@ -203,11 +207,8 @@ def bind_afd_recovery(worker: NPUWorker, rank: int) -> AFDRecoveryState:
         runner.afd_config.change_id,
         tp_rank,
         graph=not worker.model_config.enforce_eager,
-        ordered_finish=tp_rank is not None
-        or (
-            not worker.model_config.enforce_eager
-            and worker.afd_expected_role == "attention"
-        ),
+        ordered_finish=worker.afd_expected_role == "attention"
+        and ordered_attention_finish(worker.vllm_config),
     )
 
 
@@ -292,6 +293,8 @@ def finish_afd_execution(worker: NPUWorker, command: RecoverCommand) -> int:
         command.remaining()
         state.stage = "wait for execution exit"
         worker.wait_afd_execution_exit(command)
+        if state.ordered_finish and state.connector.has_pending_attention:
+            raise RuntimeError("Unpaired CAM receive after Attention drain")
         state.stage = "synchronize device"
         command.remaining()
         worker.synchronize_device()

@@ -248,6 +248,39 @@ def test_recovery_negotiates_graph_capability_and_ffn_plan(
         assert all("graph modes differ" in str(exc) for exc in errors)
 
 
+@pytest.mark.parametrize(
+    ("peer", "quant", "error"),
+    [
+        (("async",), "W4A8", None),
+        (("dbo",), "W4A8", "features differ"),
+        (("async",), "W8A8", "requires W4A8"),
+    ],
+)
+def test_eager_recovery_negotiates_attention_features_with_loaded_ffn(
+    peer, quant, error
+):
+    owners = startup_world()
+    for owner in owners:
+        owner.recovery = True
+    owners[0].attention_features = ("async",)
+    owners[1].attention_features = peer
+    plan = full_plan(requested="eager", quantization=quant)
+    failures = negotiate(owners, [None, None, plan, plan], ["wire"] * 4)
+    if error:
+        assert all(error in str(exc) for exc in failures)
+    else:
+        assert not any(failures)
+
+
+def test_recovery_rejects_missing_draft_layers_before_cam_traffic():
+    owners = startup_world(1, 1)
+    for owner in owners:
+        owner.recovery = True
+        owner.draft_layers = (5, 6)
+    errors = negotiate(owners, [None, full_plan(requested="eager")], ["wire"] * 2)
+    assert all("missing DSpark expert layers" in str(exc) for exc in errors)
+
+
 @pytest.mark.parametrize("mixed_rank", [0, 3])
 def test_recovery_rejects_different_modes_within_one_role(mixed_rank):
     owners = startup_world()

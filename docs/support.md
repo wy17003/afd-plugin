@@ -62,8 +62,10 @@ replacement failures (507011 and 507899). Isolation checks at `489900b`
 and subsequent successful replacements on that build with `746fa9b` scripts
 do not establish a fix. The reorganized build `484ede8` passed six positive
 changes and one missing-FFN isolation check with matching role modes.
-That evidence does not qualify mixed execution or the revised replacement
-timeout. The
+Build `cc7e730` passed seven replacements with independent execution modes
+and shared replacement deadlines (74 matching completions). This does not
+qualify the experimental AsyncPush recovery paths for eager DBO,
+Attention-local FlashComm1, async scheduling or DSpark. The
 [service tests](../tests/e2e/README.md#async-cam-service-recovery-local-a3)
 compare model outputs; they do not establish remote-write completion on peer loss.
 

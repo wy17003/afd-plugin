@@ -80,6 +80,8 @@ class AsyncCAMGraphStartup:
         # is resolved from the existing plan exchange, before any CAM traffic.
         self.graph_recovery = graph_recovery
         self.uses_graph = graph_recovery
+        self.attention_features: tuple[str, ...] = ()
+        self.draft_layers: tuple[int, ...] = ()
         self.deadline = deadline
         self.world_rank = world_rank
         self.attn_size = attn_size
@@ -256,6 +258,11 @@ class AsyncCAMGraphStartup:
                         "recovery": self.recovery,
                         "graph_recovery": self.graph_recovery,
                         "ffn": local_plan,
+                        **(
+                            {"attention_features": self.attention_features}
+                            if self.attention_features
+                            else {}
+                        ),
                     }
                 ),
             )
@@ -287,10 +294,18 @@ class AsyncCAMGraphStartup:
                 self.uses_graph = any(modes)
                 if self.uses_graph and transport_signature.startswith("pull_v1:"):
                     raise ValueError("Async CAM graph recovery requires AsyncPush")
-                if self.uses_graph and any(
+                features = [
+                    entry.get("attention_features", [])
+                    for entry in entries[: self.attn_size]
+                ]
+                if any(peer != features[0] for peer in features):
+                    raise ValueError("Async CAM recovery Attention features differ")
+                if (self.uses_graph or features[0]) and any(
                     plan.quantization != "W4A8" for plan in plans
                 ):
-                    raise ValueError("AsyncPush graph recovery requires W4A8")
+                    raise ValueError(
+                        "AsyncPush graph or advanced recovery requires W4A8"
+                    )
             validate_transport = (
                 self.recovery
                 or self.mode == "full"
@@ -301,6 +316,8 @@ class AsyncCAMGraphStartup:
                 and len({entry["transport"] for entry in entries}) != 1
             ):
                 raise ValueError("Async CAM graph transport signatures differ")
+            if not set(self.draft_layers).issubset(ffn_plan.layer_ids):
+                raise ValueError("FFN plan missing DSpark expert layers")
             self.warmup_layer_id = ffn_plan.layer_ids[0]
         except Exception as exc:
             self.fail(exc)

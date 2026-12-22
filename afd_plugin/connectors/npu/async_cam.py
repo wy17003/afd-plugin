@@ -31,6 +31,7 @@ from vllm.logger import init_logger
 
 from afd_plugin.config import (
     AFDConfig,
+    recovery_attention_features,
     validate_recovery_config,
     validate_recovery_runtime,
 )
@@ -513,6 +514,26 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         signature = self._session.signature_prefix + signature
         if startup.recovery and not self.extra_info.ffn_mega_moe:
             signature += ":push_roles_v2"
+            if self.afd_config.is_attention_server:
+                startup.attention_features = recovery_attention_features(
+                    self.vllm_config
+                )
+            spec = self.vllm_config.speculative_config
+            if spec is not None:
+                # Both roles must load the same remote draft layer range.
+                from vllm_ascend.models.deepseek_v4.dspark import (
+                    _get_dspark_num_mtp_layers,
+                )
+
+                draft = spec.draft_model_config.hf_text_config
+                start = draft.num_hidden_layers
+                startup.draft_layers = tuple(
+                    range(start, start + _get_dspark_num_mtp_layers(draft))
+                )
+                signature += (
+                    f":dspark={spec.num_speculative_tokens}:"
+                    f"{draft.dspark_block_size}:{startup.draft_layers}"
+                )
         if startup.deadline is not None:
             # A peer without the candidate barrier could retire its old group
             # while another rank is still validating its window.

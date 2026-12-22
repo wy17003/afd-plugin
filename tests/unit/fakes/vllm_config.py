@@ -122,7 +122,9 @@ def npu_vllm_config(
         ),
         speculative_config=speculative_config,
         kv_transfer_config=None,
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
+        scheduler_config=SimpleNamespace(
+            max_num_batched_tokens=16, async_scheduling=False
+        ),
     )
 
 

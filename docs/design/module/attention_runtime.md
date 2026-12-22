@@ -336,7 +336,7 @@ With [NPU worker recovery](execution_platforms.md#npu-worker-recovery)
 bound, the Attention worker records the model and output-copy streams on
 the submitting thread, including dependent token-count and draft streams
 when used. It guards both execution and sampling because the executor
-may submit them separately. On graph or multi-TP AsyncPush, a forward returning
+may submit them separately. On ordered AsyncPush, a forward returning
 `None` still triggers native sampling. Refused CAM combines supply zeros
 while the normal model path submits the remaining matching TP collectives.
 An old sample is discarded and asynchronous storage stays alive through
@@ -346,6 +346,11 @@ scheduler and any available KV completion data. A stale output cannot
 wait on a retired copy event. Recovery clears pending forward state and releases all
 remaining MRV2 request slots before the next session starts. A cleanup-only
 batch may have been fenced before reaching the model runner.
+DBO keeps receive hooks and stage-local FIFOs through the native thread join.
+SP keeps the model-owned shard, padding and final TP gather; the CAM
+boundary never adds a gather for those rows. Draft proposals finish inside
+sampling; old input references, token-copy events and draft output storage
+are retired before reuse.
 
 After device synchronization, the executor resets each old FULL graph and
 releases the graph table and captured outputs. It retains the MRV2 manager,
@@ -355,7 +360,9 @@ Only graph Attention verifies the complete descriptor set and dispatches
 a uniform dummy decode through the normal metadata and replay hooks. Eager
 fallback or non-finite hidden states fail verification. Replay descriptors
 are recorded only during this check. Eager Attention still participates in
-FULL FFN warmup and the final CAM probe.
+FULL FFN warmup and the final CAM probe. For DSpark the same native capture
+also rebuilds the draft query graph table when enabled. A uniform decode
+uses whole speculative queries and verifies both replay paths independently.
 
 Initialization fails early for a missing or role-mismatched AFD config, an
 unsupported connector/feature combination, an implicit or incorrect worker

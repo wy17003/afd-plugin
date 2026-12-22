@@ -28,7 +28,32 @@ class Stage:
     stream_last: bool = False
 
 
+DECODE = "FULL_DECODE_ONLY"
+
+
+def streaming(profile: Profile) -> Stage:
+    return Stage(profile, (("F1",),), stream_last=True)
+
+
 SCENARIOS = (
+    ("push-dbo", (streaming(Profile("tp1", dbo=True, ffn_graph=True)),)),
+    (
+        "push-sp",
+        (
+            streaming(
+                Profile("tp2", tp=2, sp=True, attention_graph=DECODE, ffn_graph=True)
+            ),
+        ),
+    ),
+    ("push-async", (streaming(Profile("tp1", async_scheduling=True)),)),
+    (
+        "push-dspark",
+        (
+            streaming(
+                Profile("tp1", draft="graph", attention_graph=DECODE, ffn_graph=True)
+            ),
+        ),
+    ),
     (
         "cold-start",
         (
@@ -110,7 +135,9 @@ async def execute(stage: Stage, services: Services, record: dict) -> dict:
         before = await services.ready(
             client, path, time.monotonic() + env.startup_timeout
         )
+        print("Ready; checking cold baseline", flush=True)
         baseline = await services.answers(client, path)
+        print(f"Baseline: {sum(map(len, baseline.values()))} completions", flush=True)
         if services.identities() != before:
             raise AssertionError("Service restarted during cold requests")
         for index, victims in enumerate(stage.replacements, 1):
@@ -123,6 +150,10 @@ async def execute(stage: Stage, services: Services, record: dict) -> dict:
                 raise AssertionError(f"Output changed after replacing {victims}")
             if services.identities() != before:
                 raise AssertionError("Service restarted during verification requests")
+            print(
+                f"{victims}: tokens, text, finish reasons and identities matched",
+                flush=True,
+            )
             record["completed"].append(victims)
         return baseline
 
@@ -145,7 +176,7 @@ def run(
     reference = None
     try:
         for stage, record in zip(stages, config, strict=True):
-            print(f"{scenario}: {stage.profile.name} -> {env.output_path}", flush=True)
+            print(f"{scenario}: {stage.profile} -> {env.output_path}", flush=True)
             services = Services(env, stage.profile, uuid4().hex)
             record.update(completed=[], cleanup=services.cleanup)
             with cancellable_run(services.close):

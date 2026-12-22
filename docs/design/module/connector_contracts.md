@@ -418,7 +418,10 @@ its stage FIFO and consumes the matching combine with a zero result of the
 expected shape. The worker discards this output.
 
 Push recovery negotiates a common transport revision and one execution mode
-per role. If either role uses graphs, both validate the vendor capability and
+per role. The same plan checks Attention feature agreement and W4A8 for
+advanced execution. DSpark peers agree on the draft token count and layer
+range and check it against the loaded FFN table before CAM traffic.
+If either role uses graphs, both validate the vendor capability and
 W4A8 deployment and watch the new session for failure. Only graph survivors
 release graphs while the old communicator and cancellation tensor are live,
 before publishing the existing candidate acknowledgement.
