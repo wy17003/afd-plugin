@@ -549,11 +549,6 @@ def _install_afd_recovery(self) -> None:
 
     validate_recovery_config(afd)
     validate_recovery_runtime(config, afd)
-    if (
-        not config.model_config.enforce_eager
-        or int(afd.connector_extra_config.get("attn_ranks_per_dp", 1)) != 1
-    ):
-        raise ValueError("AFD service recovery requires TP1 eager execution")
     parallel = config.parallel_config
     if (
         parallel.enable_fault_tolerance

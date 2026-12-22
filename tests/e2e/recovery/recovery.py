@@ -146,7 +146,16 @@ class Services:
             settings.update(self.marker, AFD_E2E_PROCESS_ROLE=generation)
             save(
                 path / f"{name}.launch.json",
-                {"command": command, "devices": slot.devices},
+                {
+                    "command": command,
+                    "devices": slot.devices,
+                    "plugins": settings["VLLM_PLUGINS"],
+                    "task_queue": settings["TASK_QUEUE_ENABLE"],
+                },
+            )
+            print(
+                f"Starting {generation} devices={slot.devices} log={path / name}.log",
+                flush=True,
             )
             self.generations[name] = generation
             with (path / f"{name}.log").open("w") as log:
@@ -201,6 +210,7 @@ class Services:
             if process_group_is_alive(pgid)
         )
         self.cleanup.update(forced=forced, errors=errors)
+        print(f"Cleanup: {self.cleanup}", flush=True)
         if errors:
             raise RuntimeError("; ".join(errors))
 
@@ -226,9 +236,6 @@ class Services:
                         health = await client.get(self.url(name, "/health"))
                         if health.status_code != 200:
                             continue
-                        if self.profile.global_dp:
-                            pending.remove(name)
-                            continue
                     reply = await client.get(self.url(name, query))
                 except httpx.TransportError:
                     continue
@@ -244,8 +251,13 @@ class Services:
                         continue
                     require(reply, 200, {"change_id": change, "status": "ready"})
                 else:
-                    require(reply, 404, "Unknown AFD change")
+                    require(
+                        reply,
+                        404,
+                        "Unknown AFD change" if self.profile.recovery else "Not Found",
+                    )
                 pending.remove(name)
+                print(f"{name} ready; pending={sorted(pending)}", flush=True)
             if pending:
                 await asyncio.sleep(POLL_INTERVAL)
         if time.monotonic() >= deadline:
@@ -261,7 +273,14 @@ class Services:
             if not slot.attention:
                 continue
             outputs = []
-            for size in GRAPH_BUCKETS if self.profile.graph else (1,):
+            for size in (
+                GRAPH_BUCKETS
+                if self.profile.attention_graph
+                or self.profile.ffn_graph
+                or self.profile.async_scheduling
+                or self.profile.dbo
+                else (1,)
+            ):
                 body = REQUEST if size == 1 else {**REQUEST, "prompt": [PROMPT] * size}
                 response = await client.post(
                     self.url(name, "/v1/completions"),
@@ -289,7 +308,12 @@ class Services:
         return results
 
     async def stream(
-        self, client: httpx.AsyncClient, name: str, first: asyncio.Event, path: Path
+        self,
+        client: httpx.AsyncClient,
+        name: str,
+        first: asyncio.Event,
+        path: Path,
+        index: int,
     ) -> None:
         payload = dict(REQUEST, stream=True, ignore_eos=True, max_tokens=2048)
         async with client.stream(
@@ -300,7 +324,7 @@ class Services:
         ) as response:
             response.raise_for_status()
             reason = None
-            with (path / f"{name}.sse").open("w") as log:
+            with (path / f"{name}-{index}.sse").open("w") as log:
                 async for line in response.aiter_lines():
                     log.write(line + "\n")
                     if not line.startswith("data: "):
@@ -403,10 +427,19 @@ class Services:
         streams: list[asyncio.Task[None]] = []
         try:
             if streaming:
-                events = [asyncio.Event(), asyncio.Event()]
+                concurrency = (
+                    4 if self.profile.dbo or self.profile.async_scheduling else 1
+                )
+                sources = [
+                    (name, index, asyncio.Event())
+                    for name, slot in self.slots.items()
+                    if slot.attention and name not in victims
+                    for index in range(concurrency)
+                ]
+                events = [event for _, _, event in sources]
                 streams = [
-                    asyncio.create_task(self.stream(client, name, event, path))
-                    for name, event in zip(("A0", "A1"), events, strict=True)
+                    asyncio.create_task(self.stream(client, name, event, path, index))
+                    for name, index, event in sources
                 ]
                 await asyncio.wait_for(
                     asyncio.gather(*(event.wait() for event in events)), STREAM_TIMEOUT
@@ -415,17 +448,23 @@ class Services:
                     if task.done():
                         task.result()
                         raise RuntimeError("Generation ended before injection")
-            deadline = time.monotonic() + self.profile.timeout
+                print(f"{len(streams)} live streams with first tokens", flush=True)
+            started = time.monotonic()
+            deadline = started + self.profile.timeout
             print(f"Injecting {victims} change={change}", flush=True)
             await self.inject(victims, before, deadline)
             survivors = tuple(self.processes)
             await asyncio.gather(
                 *(self.notify(client, n, targets[n], deadline) for n in survivors)
             )
+            print(f"Survivors paused: {survivors}; starting replacements", flush=True)
             self.start(victims, path, port, change)
             if streams:
                 await asyncio.wait_for(asyncio.gather(*streams), STREAM_TIMEOUT)
             after = await self.ready(client, path, deadline, change)
+            elapsed = time.monotonic() - started
+            save(path / "elapsed.json", {"seconds": elapsed})
+            print(f"All services ready after {elapsed:.3f}s", flush=True)
         finally:
             for task in streams:
                 task.cancel()

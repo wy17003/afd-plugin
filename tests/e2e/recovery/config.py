@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""DeepSeek-V4-Flash W4A8 deployment for the local Async CAM recovery suite."""
+"""DeepSeek-V4-Flash deployment for the local Async CAM recovery suite."""
 
 from __future__ import annotations
 
@@ -45,11 +45,23 @@ class Slot:
 class Profile:
     name: str
     tp: int = 1
-    graph: str | None = None
+    attention_graph: str | None = None
+    ffn_graph: bool = False
+    recovery: bool = True
     pull: bool = False
     global_dp: bool = False
     weight_filter: bool | None = None
     timeout: int = CONTROL_TIMEOUT
+    dbo: bool = False
+    sp: bool = False
+    async_scheduling: bool = False
+    draft: str | None = None
+    attention_replicas: int = 2
+    ffn_ranks: int = FFN_RANKS
+
+    @property
+    def attention_ranks(self) -> int:
+        return self.attention_replicas * self.tp
 
     def layout(self, env: CaseEnvironment) -> tuple[Slot, ...]:
         devices = env.devices
@@ -60,19 +72,30 @@ class Profile:
                 Slot("F", port + 1, devices[2:6], None),
             )
         width = self.tp
+        start = self.attention_ranks
+        half = self.ffn_ranks // 2
+        if self.attention_replicas not in (1, 2) or not half or self.ffn_ranks % 2:
+            raise ValueError("Expected one or two A replicas and two equal F shards")
+        attention = (
+            (Slot("A0", port, devices[:start], 0, width),)
+            if self.sp or self.attention_replicas == 1
+            else (
+                Slot("A0", port, devices[:width], 0, width),
+                Slot("A1", port + 2, devices[width:start], 1, width),
+            )
+        )
         return (
-            Slot("A0", port, devices[:width], 0, width),
-            Slot("A1", port + 2, devices[width : 2 * width], 1, width),
-            Slot("F0", port + 1, devices[2 * width : 2 * width + 2], 0),
-            Slot("F1", port + 3, devices[2 * width + 2 : 2 * width + 4], 2),
+            *attention,
+            Slot("F0", port + 1, devices[start : start + half], 0),
+            Slot("F1", port + 3, devices[start + half : start + self.ffn_ranks], half),
         )
 
     def target(self, slot: Slot, host: str, port: int) -> dict:
         target = {
             "host": host,
             "port": port,
-            "num_attention_ranks": 2 * self.tp,
-            "num_ffn_ranks": FFN_RANKS,
+            "num_attention_ranks": self.attention_ranks,
+            "num_ffn_ranks": self.ffn_ranks,
         }
         if slot.offset is not None:
             target["dp_rank_offset" if slot.attention else "ep_rank_offset"] = (
@@ -111,7 +134,7 @@ class Profile:
             --data-parallel-rpc-port {slot.port + DP_PORT_OFFSET}
             --served-model-name {MODEL_NAME} --api-server-count 1
             --shutdown-timeout {NPU_ASYNC_VLLM_SHUTDOWN_TIMEOUT_S}
-            --distributed-executor-backend {executor} --no-async-scheduling
+            --distributed-executor-backend {executor}
             --tensor-parallel-size {slot.tp}
             --data-parallel-size {slot.dp} --data-parallel-size-local {slot.dp}
             --enable-expert-parallel --all2all-backend {backend} --seed 1024
@@ -121,21 +144,62 @@ class Profile:
             --trust-remote-code --no-enable-prefix-caching --enable-chunked-prefill
             --no-disable-hybrid-kv-cache-manager
         """)
+        if self.recovery:
+            cmd.append(
+                "--async-scheduling"
+                if slot.attention and self.async_scheduling
+                else "--no-async-scheduling"
+            )
+        if slot.attention and self.dbo:
+            cmd.extend(
+                [
+                    "--enable-dbo",
+                    "--dbo-decode-token-threshold",
+                    "2",
+                    "--dbo-prefill-token-threshold",
+                    "2",
+                ]
+            )
+        if slot.attention and self.sp:
+            config["enable_flashcomm1"] = True
+        if self.draft:
+            cmd.extend(
+                [
+                    "--speculative-config",
+                    json.dumps(
+                        {
+                            "method": "dspark",
+                            "model": env.model,
+                            "num_speculative_tokens": 5,
+                            "enforce_eager": not (
+                                slot.attention and self.draft == "graph"
+                            ),
+                        }
+                    ),
+                ]
+            )
         if self.weight_filter is not None:
             cmd.append(
                 "--enable-ep-weight-filter"
                 if self.weight_filter
                 else "--no-enable-ep-weight-filter"
             )
-        if self.graph:
+        graph = (
+            self.attention_graph
+            if slot.attention
+            else ("FULL" if self.ffn_graph else None)
+        )
+        if graph:
             cmd.extend(
                 [
                     "--compilation-config",
                     json.dumps(
                         {
                             "mode": 0,
-                            "cudagraph_mode": self.graph if slot.attention else "FULL",
-                            "cudagraph_capture_sizes": GRAPH_BUCKETS,
+                            "cudagraph_mode": graph,
+                            "cudagraph_capture_sizes": (1, 6, 20, 24)
+                            if self.draft and slot.attention
+                            else GRAPH_BUCKETS,
                         }
                     ),
                 ]
@@ -154,10 +218,10 @@ class Profile:
             VLLM_HOST_IP=env.afd_host,
             ASCEND_RT_VISIBLE_DEVICES=",".join(slot.devices),
             VLLM_USE_V2_MODEL_RUNNER="1",
-            TASK_QUEUE_ENABLE="0",
-            VLLM_PLUGINS="ascend,afd" if self.global_dp else "ascend,afd,afd_recovery",
+            TASK_QUEUE_ENABLE="0" if self.recovery else "1",
+            VLLM_PLUGINS="ascend,afd,afd_recovery" if self.recovery else "ascend,afd",
             VLLM_LOGGING_LEVEL="INFO",
-            VLLM_ASCEND_ENABLE_FLASHCOMM1="0",
+            VLLM_ASCEND_ENABLE_FLASHCOMM1="1" if slot.attention and self.sp else "0",
             BATCH_SIZE_FACTOR="0.00390625",
             HCCL_BUFFSIZE="256",
             LCCL_BUFFER_SIZE="408",

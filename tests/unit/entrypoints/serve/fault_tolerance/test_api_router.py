@@ -16,24 +16,29 @@ from tests.unit.fakes.fault_tolerance import (
     PausedClient,
     UtilityClient,
     ft_wire,  # noqa: F401
+    make_replacement_service,  # noqa: F401
     service_config,
     target,
 )
 from tests.unit.fakes.fault_tolerance import anyio_backend as anyio_backend
+from tests.unit.fakes.vllm_config import npu_async_cam_target_graph_config
 
 pytestmark = pytest.mark.anyio
 
 
 @pytest.fixture
 def tp_service():
-    config = service_config()
-    config.additional_config["afd"].update(
-        num_attention_ranks=4, connector_extra_config={"attn_ranks_per_dp": 2}
+    config = npu_async_cam_target_graph_config(
+        tensor_parallel_size=2,
+        data_parallel_size=2,
+        data_parallel_size_local=2,
+        _api_process_count=1,
+        nnodes_within_dp=1,
+        distributed_executor_backend="mp",
+        num_ffn_ranks=4,
     )
-    config.parallel_config.tensor_parallel_size = 2
-    config.parallel_config.nnodes_within_dp = 1
-    config.parallel_config.distributed_executor_backend = "mp"
-    config.scheduler_config.async_scheduling = False
+    config.model_config.enforce_eager = True
+    config.additional_config["afd"].update(dp_rank_offset=0, host="a0", port=12501)
     return config
 
 
@@ -49,20 +54,11 @@ async def test_tp_width_does_not_change_frontend_engine_count(tp_service, role):
 
 
 @pytest.mark.parametrize(
-    ("section", "key", "value"),
-    [
-        ("parallel_config", "distributed_executor_backend", "uni"),
-        ("parallel_config", "nnodes_within_dp", 2),
-        ("parallel_config", "use_sequence_parallel_moe", True),
-        ("scheduler_config", "async_scheduling", True),
-        ("connector_extra_config", "ffn_mega_moe", True),
-    ],
+    "key,value",
+    [("distributed_executor_backend", "uni"), ("nnodes_within_dp", 2)],
 )
-async def test_tp_rejects_uncoordinated_execution(tp_service, section, key, value):
-    if section == "connector_extra_config":
-        tp_service.additional_config["afd"][section][key] = value
-    else:
-        setattr(getattr(tp_service, section), key, value)
+async def test_tp_rejects_uncoordinated_execution(tp_service, key, value):
+    setattr(tp_service.parallel_config, key, value)
     with pytest.raises(ValueError, match="multi-TP recovery"):
         await client_for(tp_service)
 
@@ -166,9 +162,11 @@ async def test_control_schema_distinguishes_invalid_requests_from_conflicts():
 
 
 @pytest.mark.parametrize("failure", [None, "afd_verify_replacement"])
-async def test_replacement_needs_worker_verification_before_inference(failure):
+async def test_replacement_needs_worker_verification_before_inference(
+    failure, replacement_service
+):
     core = PausedClient(fail_at=failure)
-    async with await client_for(service_config(replacement=True), core=core) as client:
+    async with await client_for(replacement_service(), core=core) as client:
         await asyncio.wait_for(core.started.wait(), 5)
         assert (await client.post("/v1/completions")).status_code == 503
         core.release.set()
@@ -186,10 +184,12 @@ async def test_replacement_needs_worker_verification_before_inference(failure):
 
 
 @pytest.mark.parametrize("replacement", [True, False])
-async def test_failed_control_probe_rejects_startup(replacement):
+async def test_failed_control_probe_rejects_startup(replacement, replacement_service):
     core = UtilityClient(fail_at="afd_recovery_rank")
     with pytest.raises(RuntimeError, match="mismatched"):
-        await client_for(service_config(replacement=replacement), core=core)
+        await client_for(
+            replacement_service() if replacement else service_config(), core=core
+        )
     assert core.messages == [("afd_recovery_rank",)]
 
 

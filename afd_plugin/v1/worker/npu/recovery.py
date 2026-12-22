@@ -5,21 +5,29 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from threading import Condition, Event
-from typing import TYPE_CHECKING, Protocol, TypeAlias, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, TypeAlias, cast, runtime_checkable
 
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_session import (
     CAMReceiverStoppedError,
 )
 from afd_plugin.v1.fault_tolerance.worker_control_channel import RecoverCommand
 from afd_plugin.v1.worker.npu import recovery_streams
+from afd_plugin.validation import ordered_attention_finish
 
 if TYPE_CHECKING:
     import torch
     from vllm.v1.outputs import AsyncModelRunnerOutput
 
+    from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
+        AsyncCAMGraphStartup,
+    )
+    from afd_plugin.v1.worker.npu.async_ffn_model_runner import AsyncNPUFFNModelRunner
+    from afd_plugin.v1.worker.npu.attention_model_runner_v2 import (
+        AFDNPUAttentionModelRunnerV2,
+    )
     from afd_plugin.v1.worker.npu.attention_worker import AFDNPUAttentionWorker
     from afd_plugin.v1.worker.npu.ffn_worker import AFDNPUFFNWorker
 
@@ -28,6 +36,7 @@ if TYPE_CHECKING:
 
 @runtime_checkable
 class RecoverySession(Protocol):
+    def submission(self) -> AbstractContextManager[bool]: ...
     def stop_submitting(self) -> None: ...
     def issue_cancel_copy(self) -> torch.npu.Stream: ...
     def wait_submissions_stopped(self, deadline: float) -> bool: ...
@@ -35,10 +44,22 @@ class RecoverySession(Protocol):
 
 @runtime_checkable
 class RecoveryConnector(Protocol):
+    graph_startup: AsyncCAMGraphStartup
+
+    @property
+    def has_pending_attention(self) -> bool: ...
+
+    def commit_graph_startup(self) -> None: ...
     def ffn_session(self) -> RecoverySession: ...
 
     def rebuild_session(
-        self, change_id: str, host: str, port: int, deadline: float
+        self,
+        change_id: str,
+        host: str,
+        port: int,
+        deadline: float,
+        *,
+        release_graph: Callable[[], None] | None = None,
     ) -> bool:
         """Confirm a distinct new window and successful old-group retirement."""
         ...
@@ -61,6 +82,8 @@ class AFDRecoveryState:
     session: RecoverySession
     replacement: str | None
     tp_rank: int | None = None
+    graph: bool = False
+    ordered_finish: bool = False
     generation: int = 0
     command: RecoverCommand | None = None
     prepared: bool = False
@@ -87,10 +110,12 @@ class AFDRecoveryState:
     def _cancelled(self, exc: Exception, stream: torch.npu.Stream) -> bool:
         with self.condition:
             command = self.command
-            if command is None or not self.stopped:
+            if not self.stopped:
                 return False
             if isinstance(exc, CAMReceiverStoppedError):
                 return exc.session is self.session
+            if command is None:
+                return False
         # The synchronizing thread can wake before stream_abort returns.
         # It still owns its submission, so the old session cannot be replaced.
         try:
@@ -116,7 +141,7 @@ class AFDRecoveryState:
                 self.streams = (stream, *dependencies)
                 self.submissions += 1
             else:
-                if self.session is not output_session:
+                if self.session is not output_session or self.command is not None:
                     raise StepCancelledError
                 self.waits += 1
         try:
@@ -154,7 +179,8 @@ class AFDRecoveryState:
                 self.stopped = True
             if self.error is None:
                 self.error = exc
-            exc.add_note(f"AFD rank {self.rank} failed during {self.stage}")
+                exc.add_note(f"AFD rank {self.rank} failed during {self.stage}")
+            self.condition.notify_all()
 
 
 def bind_afd_recovery(worker: NPUWorker, rank: int) -> AFDRecoveryState:
@@ -177,7 +203,14 @@ def bind_afd_recovery(worker: NPUWorker, rank: int) -> AFDRecoveryState:
         raise RuntimeError("AFD session does not support recovery")
     tp_rank = worker.rank if worker.parallel_config.tensor_parallel_size > 1 else None
     return AFDRecoveryState(
-        rank, connector, session, runner.afd_config.change_id, tp_rank
+        rank,
+        connector,
+        session,
+        runner.afd_config.change_id,
+        tp_rank,
+        graph=not worker.model_config.enforce_eager,
+        ordered_finish=worker.afd_expected_role == "attention"
+        and ordered_attention_finish(worker.vllm_config),
     )
 
 
@@ -200,6 +233,7 @@ def prepare_afd_recovery(
         if (
             command.generation != state.generation
             or command.rank != state.rank
+            or state.stopped
             or state.command is not None
             or state.replacement is not None
         ):
@@ -207,7 +241,7 @@ def prepare_afd_recovery(
         state.command = command
         # MP may have broadcast an execute/sample pair that this rank has not
         # consumed yet. Preserve its native collective sequence until finish.
-        state.stopped = state.tp_rank is None
+        state.stopped = not state.ordered_finish
         state.prepared = False
         state.discarded_outputs = []
         state.cancel_done.clear()
@@ -225,15 +259,16 @@ def prepare_afd_recovery(
         command.remaining()
         cancel_stream = session.issue_cancel_copy()
         command.remaining()
-        if state.tp_rank is not None:
-            state.stage = "draining TP"
+        if state.ordered_finish:
+            state.stage = "draining model steps"
             return
-        state.stage = "abort old streams"
-        state.aborted = recovery_streams.abort_recovery_streams(
-            worker.get_afd_recovery_streams(), cancel_stream
-        )
+        if not state.graph:
+            state.stage = "abort old streams"
+            state.aborted = recovery_streams.abort_recovery_streams(
+                worker.get_afd_recovery_streams(), cancel_stream
+            )
     except Exception as exc:
-        state.failed(exc, drain=state.tp_rank is not None)
+        state.failed(exc, drain=state.ordered_finish)
         raise
     finally:
         state.cancel_done.set()
@@ -241,13 +276,13 @@ def prepare_afd_recovery(
 
 
 def finish_afd_execution(worker: NPUWorker, command: RecoverCommand) -> int:
-    """Run after the final model RPC on each TP rank; TP1 finishes inline."""
+    """Fence the last ordered model step or finish inline on the receiver."""
     state = state_for(worker)
     with state.condition:
         command.remaining()
         if state.command != command or state.prepared or not state.cancel_done.is_set():
             raise RuntimeError("matching cancellation required for AFD finish")
-        if state.tp_rank is not None and state.stopped:
+        if state.ordered_finish and state.stopped:
             raise RuntimeError("AFD execution already fenced")
         state.stopped = True
     session = state.session
@@ -261,6 +296,8 @@ def finish_afd_execution(worker: NPUWorker, command: RecoverCommand) -> int:
         command.remaining()
         state.stage = "wait for execution exit"
         worker.wait_afd_execution_exit(command)
+        if state.ordered_finish and state.connector.has_pending_attention:
+            raise RuntimeError("Unpaired CAM receive after Attention drain")
         state.stage = "synchronize device"
         command.remaining()
         worker.synchronize_device()
@@ -303,12 +340,26 @@ def rebuild_afd_group(
             raise RuntimeError("matching PREPARED required for AFD rebuild")
         # Consume before dropping the lock. Never repeat a partial retirement.
         state.prepared = False
-    try:
+    with _isolate_failure(state):
         state.stage = "rebuild session"
         if state.connector.ffn_session() is not state.session:
             raise RuntimeError("prepared AFD session has changed")
         command.remaining()
-        if state.connector.rebuild_session(change_id, host, port, deadline) is not True:
+        if state.graph:
+            runner = cast(
+                "AFDNPUAttentionModelRunnerV2 | AsyncNPUFFNModelRunner",
+                worker.model_runner,
+            )
+            rebuilt = state.connector.rebuild_session(
+                change_id,
+                host,
+                port,
+                deadline,
+                release_graph=runner.release_afd_graph,
+            )
+        else:
+            rebuilt = state.connector.rebuild_session(change_id, host, port, deadline)
+        if rebuilt is not True:
             raise RuntimeError("old AFD group retirement unconfirmed")
         session = state.connector.ffn_session()
         if session is state.session or not isinstance(session, RecoverySession):
@@ -320,16 +371,27 @@ def rebuild_afd_group(
             state.aborted.clear()
             state.session = session
             state.stopped = False
+        # The Sentinel and HTTP admission stay closed throughout recapture.
         worker.resume_afd_execution(command)
-        _verify(worker, state, command)
-        with state.condition:
+        if state.graph and worker.afd_expected_role == "attention":
+            state.stage = "recapture Attention graphs"
             command.remaining()
-            state.generation += 1
-            state.command = None
-            state.stage = "serving"
+            cast(
+                "AFDNPUAttentionModelRunnerV2", worker.model_runner
+            ).recover_afd_graph()
+        _verify(worker, state, command)
         return state.reply_rank
+
+
+@contextmanager
+def _isolate_failure(state: AFDRecoveryState) -> Iterator[None]:
+    try:
+        yield
     except Exception as exc:
+        installed = not state.stopped
         state.failed(exc)
+        if installed:
+            state.connector.graph_startup.fail(exc)
         raise
 
 
@@ -337,16 +399,36 @@ def _verify(
     worker: NPUWorker, state: AFDRecoveryState, command: RecoverCommand
 ) -> None:
     state.stage = "verify new session"
+    session = state.session
+    command.remaining()
+    if state.error is not None:
+        raise state.error
+    worker.check_afd_execution()
+    if state.graph and worker.afd_expected_role == "attention":
+        cast("AFDNPUAttentionModelRunnerV2", worker.model_runner).verify_afd_graph()
     command.remaining()
     if state.connector.verify_session(command.change_id, command.deadline) is not True:
         raise RuntimeError("new AFD session verification failed")
-    if state.connector.ffn_session() is not state.session:
-        raise RuntimeError("AFD session changed during verification")
-    worker.check_afd_execution()
     with state.condition:
         if state.error is not None:
             raise state.error
-    command.remaining()
+        if (
+            state.command != command
+            or state.generation != command.generation
+            or state.session is not session
+            or state.connector.ffn_session() is not session
+        ):
+            raise RuntimeError("AFD session changed during verification")
+        worker.check_afd_execution()
+        command.remaining()
+        if state.connector.graph_startup.uses_graph:
+            state.connector.commit_graph_startup()
+        if state.replacement is None:
+            state.generation += 1
+        else:
+            state.replacement = None
+        state.command = None
+        state.stage = "serving"
 
 
 def verify_afd_replacement(
@@ -354,9 +436,11 @@ def verify_afd_replacement(
 ) -> int:
     """The replacement already started on the new group and owns no old one."""
     state = state_for(worker)
-    command = RecoverCommand(change_id, generation, state.rank, deadline)
+    original = state.connector.graph_startup.deadline
+    if original is None:
+        raise RuntimeError("missing AFD replacement deadline")
+    command = RecoverCommand(change_id, generation, state.rank, min(deadline, original))
     with state.condition:
-        command.remaining()
         if (
             state.replacement != change_id
             or state.generation != generation
@@ -364,14 +448,6 @@ def verify_afd_replacement(
         ):
             raise RuntimeError("unexpected AFD replacement")
         state.command = command
-    try:
+    with _isolate_failure(state):
         _verify(worker, state, command)
-        with state.condition:
-            command.remaining()
-            state.replacement = None
-            state.command = None
-            state.stage = "serving"
         return state.reply_rank
-    except Exception as exc:
-        state.failed(exc)
-        raise

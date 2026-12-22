@@ -9,12 +9,14 @@ from afd_plugin.v1.fault_tolerance.manager import (
     AFDTopologyManager,
     TopologyConflictError,
 )
+from afd_plugin.v1.fault_tolerance.replacement import ReplacementBudget
 from afd_plugin.v1.fault_tolerance.topology import FFNTarget, TargetTopology
 from tests.unit.fakes.fault_tolerance import (
     CHANGE,
     NEXT,
     PausedClient,
     ft_wire,  # noqa: F401
+    make_replacement_service,  # noqa: F401
     service_config,
     target,
 )
@@ -96,8 +98,8 @@ async def test_conflicts_leave_admission_open(manager, fields):
     assert manager.get_change(CHANGE) is None
 
 
-async def test_replacement_can_survive_the_next_change(core):
-    config = parse_afd_config(service_config(replacement=True))
+async def test_replacement_can_survive_the_next_change(core, replacement_service):
+    config = parse_afd_config(replacement_service())
     manager = await AFDTopologyManager.connect(config, 2, core)
     core.release.set()
     await core.finished.wait()
@@ -189,17 +191,81 @@ async def test_missing_rank_stops_the_round_and_keeps_service_paused(fail_at, ph
     assert not manager.accepting_requests
 
 
-async def test_replacement_only_verifies_startup(core):
-    config = parse_afd_config(service_config(replacement=True))
-    manager = await AFDTopologyManager.connect(config, 2, core, clock=lambda: 0)
+async def test_tp_replacement_budget_covers_each_local_worker_and_isolates_slots(
+    replacement_service, tmp_path
+):
+    config = service_config()
+    config.additional_config["afd"].update(
+        change_id=str(CHANGE),
+        num_attention_ranks=8,
+        dp_rank_offset=2,
+        connector_extra_config={"attn_ranks_per_dp": 2},
+    )
+    attention = parse_afd_config(config)
+    ffn = parse_afd_config(replacement_service(80, 81))
+    for rank in range(4, 8):
+        ReplacementBudget(attention, 2).publish(rank, 100 - rank)
+    assert ReplacementBudget(attention, 2).earliest(consume=True) == 93
+    assert ReplacementBudget(ffn, 2).earliest(consume=True) == 80
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("deadlines", [(120, 125), (125, 120)])
+async def test_replacement_probe_spends_the_earliest_worker_budget(
+    replacement_service, deadlines
+):
+    core = PausedClient(pause_at="afd_recovery_rank")
+    config = parse_afd_config(replacement_service(*deadlines))
+    now = 90
+    connect = asyncio.create_task(
+        AFDTopologyManager.connect(config, 2, core, clock=lambda: now)
+    )
     await core.started.wait()
-    assert manager.get_change(CHANGE).status == "pending"
-    assert not manager.accepting_requests
+    now = 110
     core.release.set()
+    manager = await connect
     await core.finished.wait()
     assert manager.get_change(CHANGE).status == "ready"
     assert manager.accepting_requests
     assert core.messages == [
         ("afd_recovery_rank",),
-        ("afd_verify_replacement", str(CHANGE), 0, config.control_timeout_s),
+        ("afd_verify_replacement", str(CHANGE), 0, 120),
     ]
+
+
+@pytest.mark.parametrize("pause_at", ["afd_recovery_rank", "afd_verify_replacement"])
+async def test_late_replacement_ack_never_opens_admission(
+    replacement_service, pause_at
+):
+    core = PausedClient(pause_at=pause_at)
+    config = parse_afd_config(replacement_service(100, 120))
+    now = 90
+    connect = asyncio.create_task(
+        AFDTopologyManager.connect(config, 2, core, clock=lambda: now)
+    )
+    await core.started.wait()
+    now = 100
+    core.release.set()
+    manager = await connect
+    if pause_at == "afd_verify_replacement":
+        await core.finished.wait()
+    assert manager.get_change(CHANGE).status == "failed"
+    assert not manager.accepting_requests
+    assert core.messages[-1][0] == pause_at
+
+
+@pytest.mark.parametrize(
+    ("deadlines", "error"),
+    [
+        ((90, 100), TimeoutError),
+        ((100,), FileNotFoundError),
+        ((100, float("nan")), ValueError),
+    ],
+)
+async def test_invalid_replacement_budget_rejects_startup(
+    core, replacement_service, deadlines, error
+):
+    config = parse_afd_config(replacement_service(*deadlines))
+    with pytest.raises(error):
+        await AFDTopologyManager.connect(config, 2, core, clock=lambda: 90)
+    assert not core.messages

@@ -124,6 +124,11 @@ The worker control channel filters stale PIDs and generations. Preparation compl
 after every local rank reports `PREPARED` and the engine loop is available.
 Rebuilding completes after old resource retirement and new group verification.
 A replacement only verifies its startup. All phases share a monotonic deadline.
+Each replacement Worker writes an exclusive [local record](../../../afd_plugin/v1/fault_tolerance/replacement.py)
+before CAM rendezvous, keyed by change UUID, role, slot and rank. The existing
+plan exchange precedes reading the minimum across local DP and TP Workers.
+After engine startup the frontend consumes the same records before probing.
+Missing, duplicate or invalid records reject startup. No remote clock is read.
 Expiration publishes failure even if an RPC cannot immediately be cancelled.
 An incomplete result or failure leaves admission closed. Motor handles
 cluster routing separately and waits for all services in the same round.
@@ -143,8 +148,8 @@ binding stops startup.
 
 In `init_state`, `AFDTopologyEndpoints` calls `AFDTopologyManager.connect` with
 the AFD configuration, local rank count and `engine_client.engine_core`.
-The manager probes all local engines with an ordinary utility within
-`control_timeout_s` before sending the reserved fault tolerance method.
+The manager probes all local engines with an ordinary utility before sending
+the reserved fault tolerance method. Only cold startup gets a fresh probe budget.
 Missing or mismatched replies stop startup. Only a replacement starts a
 verification round at this point. Native vLLM fault tolerance stays off.
 
@@ -163,17 +168,21 @@ descriptors for mp. Each Worker opens only its executor rank's descriptor.
 The sentinel checks the ordered PID list against the executor at startup
 and closes all pipes before executor shutdown.
 
-For multi-TP or graph Attention the sentinel stops new steps at the native step entry,
+For ordered Attention (TP, graphs, DBO, async scheduling or DSpark)
+the sentinel stops new steps at the native step entry,
 never between forward and sampling. The channel sends the same command to
 all Workers before waiting on any of them. It matches the entire command
 and PID on each pipe, reports ACCEPTED after all old CAM submissions are
 fenced, and completes the utility after every Worker reports CANCEL_ISSUED.
-Eager TP1 and FFN workers complete preparation on their control threads and
+Other eager TP1 Attention and FFN workers complete preparation on their control threads and
 report PREPARED.
 Neither path waits on the blocked inference RPC to deliver cancellation.
 
 The ordinary `afd_pause` utility runs after the admitted step and pauses
-the scheduler. The existing manager barrier then runs the first of two
+the scheduler. Drain queued outputs oldest first under the original deadline.
+MP polls the native FIFO; UniProc can discard lazy copies after cancellation.
+A missing sample exposes its execute error. Keep the failed batch fenced.
+The existing manager barrier then runs the first of two
 ordered executor broadcasts, `finish_afd_execution`. FIFO ordering places
 it after all admitted execute/sample RPCs, even on non-output ranks.
 All ranks must finish device synchronization before the barrier succeeds.

@@ -73,7 +73,7 @@ class Executor:
         return results
 
 
-@pytest.fixture(params=[0, 1, 2], ids=["uni", "mp", "tp2"])
+@pytest.fixture(params=[0, 1, 2, 4], ids=["uni", "mp", "tp2", "tp4"])
 def blocked_executor(request):
     ctx = multiprocessing.get_context("spawn")
     unblock, release = ctx.Event(), ctx.Event()

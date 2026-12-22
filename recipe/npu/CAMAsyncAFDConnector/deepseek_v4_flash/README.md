@@ -181,8 +181,16 @@ service to DP1/TP2 (local DP1, offsets 0 and 1), use
 `--distributed-executor-backend mp --no-async-scheduling` on Attention and
 set `attn_ranks_per_dp=2` on all services. Keep both role totals at four
 and both FFN services at DP2/TP1 with EP and offsets 0 and 2.
-Use eager mode or the documented AsyncPush decode graph profile. Disable
-speculative decoding, DBO and KV transfer.
+Choose eager or the documented AsyncPush graph mode independently per role.
+Keep that choice across replacements. This baseline disables speculation,
+DBO and KV transfer. For the experimental Attention features see
+[fixed-slot configuration](../../../../docs/configuration.md#fixed-slot-recovery).
+For SP combine both Attention replicas into one local DP2/TP2 service
+with offset zero before cold start; do not change layout during recovery.
+For plain graph recovery with one Attention replica, use offset zero and
+set the global Attention rank count to its TP width. For TP4 W4A8 use two
+EP2 shards (offsets 0 and 2); for TP2 W8A8 use two EP4 shards (offsets 0
+and 4) to accommodate the larger expert weights. Keep these profiles separate.
 After all failed process trees exit, send the
 [local target](../../../../docs/configuration.md#fixed-slot-recovery) to
 each survivor. Launch each replacement with its original model and rank

@@ -307,7 +307,9 @@ def layered_startup_runner(modules, monkeypatch, mode, invalid):
     def executor(layers):
         signature = repr(tuple(layer.layer_idx for layer in layers))
         return SimpleNamespace(
-            layer_id_to_slot=None, graph_signature=lambda capacity: signature
+            layer_id_to_slot=None,
+            quantization=layers[0].quantization,
+            graph_signature=lambda capacity: signature,
         )
 
     monkeypatch.setattr(backend, "AsyncCAMLayeredExecutor", executor)
@@ -383,6 +385,31 @@ def test_ffn_startup_validates_target_and_draft_weights(
         runner.initialize_afd_connector()
         assert runner.effective_mode == "eager"
         assert connector.graph_startup.plan.signature == "(2, 5)"
+
+
+@pytest.mark.parametrize("mode,invalid", [("eager", None)])
+def test_recovery_fences_received_work_before_expert_execution(
+    layered_startup_runner, mode, invalid
+):
+    runner, connector = layered_startup_runner
+    cancelled = False
+
+    def receive():
+        nonlocal cancelled
+        cancelled = True
+        # A cancelled receive has no usable layer or routing metadata.
+        return None
+
+    def check_running():
+        if cancelled:
+            raise RuntimeError("retired CAM receive")
+
+    connector.recv_attn_output = receive
+    runner.afd_recovery = SimpleNamespace(check_running=check_running)
+    runner.initialize_afd_connector()
+    assert connector.graph_startup.plan.quantization == "W4A8"
+    with pytest.raises(RuntimeError, match="retired CAM receive"):
+        runner.compute_backend.execute_step()
 
 
 @pytest.mark.parametrize("mode", ["eager", "full"])
@@ -600,7 +627,7 @@ def test_full_row_bound_precedes_hccl_creation(
     monkeypatch.setattr(
         connector,
         "_run_attention_startup",
-        lambda deadline=None: order.append("attention-warmup"),
+        lambda: order.append("attention-warmup"),
     )
     if mode == "full" and tokens // tp > 65535:
         with pytest.raises(ValueError, match="uint16"):
@@ -720,7 +747,7 @@ def test_ffn_announces_service_only_on_receiver_execution(modules):
     assert calls == []
     assert runner.execute_connector_driven_step()
     assert runner.execute_connector_driven_step()
-    assert calls == ["ready", ("submit", 2), ("submit", 2)]
+    assert calls == [("submit", 2), "ready", ("submit", 2)]
 
 
 @pytest.mark.parametrize("session_serves", [False, True])
@@ -789,9 +816,9 @@ def test_ffn_warmup_capture_order_and_failure_propagation(
             attn_size=2,
             tp_size=1,
             graph_startup_chunks=lambda: 2,
+            wait_graph_device=lambda event, deadline: calls.append("device-done"),
         ),
         _ffn_forward_connector_driven=lambda **kw: calls.append("transaction"),
-        _wait_graph_device=lambda event, deadline=None: calls.append("device-done"),
         _initialize_graph=lambda stream: calls.append("graph-resources"),
         _capture_graph=capture,
     )
@@ -833,7 +860,7 @@ def test_attention_finishes_communication_before_opening(modules, mode):
         ),
         send_attn_output=lambda *a, **k: calls.append("send"),
         recv_ffn_output=lambda *a, **k: calls.append("receive"),
-        wait_graph_device=lambda event, deadline=None: calls.append("device-done"),
+        wait_graph_device=lambda event, deadline: calls.append("device-done"),
     )
     connector._run_attention_startup()
     assert calls == ["send", "receive", "device-done"] + (

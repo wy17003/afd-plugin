@@ -5,6 +5,7 @@
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from threading import Event
 from types import SimpleNamespace
 
@@ -13,6 +14,8 @@ import pytest
 from afd_plugin.v1.fault_tolerance import worker_control_channel
 from afd_plugin.v1.fault_tolerance.worker_control_channel import RecoverCommand
 from afd_plugin.v1.worker.npu.recovery import CAMReceiverStoppedError
+from tests.unit.fakes.async_cam import RecoveryTestWorld
+from tests.unit.fakes.async_cam_startup import startup_world
 from tests.unit.fakes.async_ffn import (
     HostAsyncOutput,
     load_async_modules,
@@ -40,6 +43,9 @@ class Session:
         self.cancelled = Event()
         self.drained = True
 
+    def submission(self):
+        return nullcontext(True)
+
     def stop_submitting(self):
         self.events.append("fence")
 
@@ -52,6 +58,9 @@ class Session:
         self.events.append("idle")
         return self.drained
 
+    def confirm_shutdown(self):
+        assert self.drained and self.cancelled.is_set()
+
     def before_first_step(self):
         self.events.append("start")
 
@@ -60,6 +69,7 @@ class Session:
 
 
 class Connector:
+    has_pending_attention = False
     dynamic_quant = 1
     is_initialized = True
     topology = None
@@ -71,6 +81,12 @@ class Connector:
         self.extra_info = SimpleNamespace(ffn_mega_moe=False)
         self.events: list[str | tuple] = []
         self.session = Session(self.events)
+        self.world_rank = RANK
+        self.graph_startup = SimpleNamespace(
+            fail=lambda exc: self.events.append(str(exc)),
+            deadline=time.monotonic() + WAIT * 2,
+            uses_graph=False,
+        )
         self.retired = True
         self.verified = True
 
@@ -83,7 +99,9 @@ class Connector:
         assert session.cancelled.wait(WAIT)
         raise CAMReceiverStoppedError(session)
 
-    def rebuild_session(self, change_id, host, port, deadline):
+    def rebuild_session(self, change_id, host, port, deadline, *, release_graph=None):
+        if release_graph:
+            release_graph()
         self.events.append(("rebuild", change_id, host, port, deadline))
         if self.retired:
             self.session = Session(self.events)
@@ -92,6 +110,9 @@ class Connector:
     def verify_session(self, change_id, deadline):
         self.events.append(("verify", change_id, deadline))
         return self.verified
+
+    def commit_graph_startup(self):
+        pass
 
     def close(self):
         self.events.append("close")
@@ -117,10 +138,18 @@ def workers(monkeypatch):
     monkeypatch.setitem(sys.modules, "acl", SimpleNamespace(rt=acl))
 
     def make(
-        *, receiver=False, replacement=None, bind=True, tp_rank=None, connector=None
+        *,
+        receiver=False,
+        replacement=None,
+        bind=True,
+        tp_rank=None,
+        graph=False,
+        feature=None,
+        connector=None,
     ):
         if connector is None:
             connector = Connector()
+            connector.graph_startup.uses_graph = graph
         if receiver:
             worker = ffn.AFDNPUFFNWorker.__new__(ffn.AFDNPUFFNWorker)
             worker._ffn_thread = worker._ffn_loop_error = None
@@ -134,6 +163,7 @@ def workers(monkeypatch):
                 effective_mode="eager",
                 _first_step=True,
                 _is_shutdown=False,
+                _failure=None,
                 _graph=None,
                 _compute_backend=recovery_ffn_backend(monkeypatch, connector),
             )
@@ -157,9 +187,14 @@ def workers(monkeypatch):
                 execute_model=lambda step: None,
                 execute_model_state=None,
             )
+        if graph and not receiver:
+            model.release_afd_graph = lambda: connector.events.append("release")
+            model.recover_afd_graph = lambda: connector.events.append("capture")
+            model.verify_afd_graph = lambda: connector.events.append("replay")
         model.connector = connector
         model.afd_config = SimpleNamespace(change_id=replacement)
         worker.device = "npu:0"
+        worker.model_config = SimpleNamespace(enforce_eager=not graph)
         worker.model_runner = model
         worker.rank = tp_rank or 0
         worker.parallel_config = SimpleNamespace(
@@ -167,6 +202,19 @@ def workers(monkeypatch):
             tensor_parallel_size=2 if tp_rank is not None else 1,
         )
         worker.synchronize_device = lambda: connector.events.append("sync")
+        worker.vllm_config = SimpleNamespace(
+            model_config=worker.model_config,
+            parallel_config=worker.parallel_config,
+            scheduler_config=SimpleNamespace(async_scheduling=feature == "async"),
+            speculative_config=SimpleNamespace(enforce_eager=True)
+            if feature == "draft"
+            else None,
+        )
+        worker.parallel_config.__dict__.update(
+            enable_dbo=feature == "dbo",
+            use_ubatching=False,
+            use_sequence_parallel_moe=False,
+        )
         if bind:
             worker.bind_afd_recovery(RANK)
             if receiver:
@@ -307,11 +355,68 @@ def test_attention_cancels_between_forward_and_sampling_and_rejects_late_output(
     assert worker.sample_tokens(None).result == "fresh"
 
 
-@pytest.mark.parametrize("before_forward", [True, False])
-def test_tp_cancel_preserves_paired_execution_until_ordered_finish(
-    workers, command, before_forward
+@pytest.mark.parametrize("tp_rank", [None, 0, 1])
+def test_graph_drain_precedes_retirement_and_replay_precedes_probe(
+    workers, command, tp_rank
 ):
-    worker = workers.make(tp_rank=0)
+    worker = workers.make(graph=True, tp_rank=tp_rank)
+    rank = RANK if tp_rank is None else tp_rank
+    workers.acl.stream_abort = lambda _: pytest.fail("graph streams must drain")
+    runner = worker.model_runner
+    events = runner.connector.events
+    runner.execute_model = lambda _: events.append("forward")
+    runner.sample_tokens = lambda _: SimpleNamespace(
+        kv_connector_output=None, sampled_token_ids=[[7]]
+    )
+    prepare(worker, command)
+    assert (
+        worker.execute_model(SimpleNamespace(num_scheduled_tokens={"old": 1})) is None
+    )
+    assert worker.sample_tokens(None).req_ids == ["old"]
+    with pytest.raises(RuntimeError, match="PREPARED"):
+        rebuild(worker, command)
+    assert worker.finish_afd_execution(command.change_id, 0, command.deadline) == rank
+    assert rebuild(worker, command) == rank
+    assert [e[0] if isinstance(e, tuple) else e for e in events] == [
+        "fence",
+        "accepted",
+        "copy",
+        "forward",
+        "idle",
+        "sync",
+        "release",
+        "rebuild",
+        "capture",
+        "replay",
+        "verify",
+    ]
+
+
+def test_failed_recapture_isolates_the_installed_session(workers, command):
+    worker = workers.make(graph=True)
+    runner = worker.model_runner
+
+    def fail():
+        raise RuntimeError("recapture failed")
+
+    runner.recover_afd_graph = fail
+    prepare(worker, command)
+    worker.finish_afd_execution(command.change_id, 0, command.deadline)
+    with pytest.raises(RuntimeError, match="recapture failed"):
+        rebuild(worker, command)
+    assert runner.connector.events[-1] == "recapture failed"
+    assert worker.afd_generation == 0
+    with pytest.raises(RuntimeError, match="PREPARED"):
+        rebuild(worker, command)
+
+
+@pytest.mark.parametrize("before_forward", [True, False])
+@pytest.mark.parametrize("feature", ["tp", "dbo", "async", "draft"])
+def test_cancel_preserves_paired_execution_until_ordered_finish(
+    workers, command, before_forward, feature
+):
+    worker = workers.make(tp_rank=0 if feature == "tp" else None, feature=feature)
+    reply = 0 if feature == "tp" else RANK
     runner = worker.model_runner
     workers.acl.stream_abort = lambda _: pytest.fail("TP streams must drain naturally")
     events = runner.connector.events
@@ -336,12 +441,47 @@ def test_tp_cancel_preserves_paired_execution_until_ordered_finish(
     with pytest.raises(RuntimeError, match="PREPARED"):
         rebuild(worker, command)
     args = command.change_id, command.generation, command.deadline
-    assert worker.finish_afd_execution(*args) == 0
+    assert worker.finish_afd_execution(*args) == reply
     assert events[-1] == "sync"
     with pytest.raises(RuntimeError, match="matching cancellation"):
         worker.finish_afd_execution(*args)
-    assert rebuild(worker, command) == 0
+    assert rebuild(worker, command) == reply
     assert worker.sample_tokens(None).sampled_token_ids == [[7]]
+
+
+def test_unpaired_dbo_receive_prevents_retirement(workers, command):
+    worker = workers.make(feature="dbo")
+    worker.model_runner.connector.has_pending_attention = True
+    prepare(worker, command)
+    with pytest.raises(RuntimeError, match="Unpaired CAM receive"):
+        worker.finish_afd_execution(command.change_id, 0, command.deadline)
+    with pytest.raises(RuntimeError, match="PREPARED"):
+        rebuild(worker, command)
+
+
+def test_lazy_async_batches_discard_old_copies_and_preserve_request_ids(
+    workers, command
+):
+    worker = workers.make(feature="async")
+
+    class Output(HostAsyncOutput):
+        def get_output(self):
+            pytest.fail("fenced output entered the native D2H wait")
+
+        def get_kv_connector_output(self):
+            return "complete"
+
+    worker.model_runner.sample_tokens = lambda _: Output()
+    outputs = []
+    for name in ("one", "two"):
+        worker.execute_model(SimpleNamespace(num_scheduled_tokens={name: 1}))
+        outputs.append(worker.sample_tokens(None))
+    prepare(worker, command)
+    assert outputs[0].get_output().req_ids == ["one"]
+    assert worker.finish_afd_execution(command.change_id, 0, command.deadline) == RANK
+    assert rebuild(worker, command) == RANK
+    late = outputs[1].get_output()
+    assert late.req_ids == ["two"] and late.kv_connector_output == "complete"
 
 
 def test_tp_prepare_failure_cannot_skip_an_already_broadcast_forward(workers, command):
@@ -412,6 +552,64 @@ def test_receiver_exits_without_close_then_restarts_once_on_new_session(
         worker.stop_ffn_server_loop()
 
 
+@pytest.fixture
+def idle_push(workers, monkeypatch):
+    module = sys.modules["afd_plugin.connectors.npu.async_cam"]
+    world = RecoveryTestWorld(monkeypatch, module)
+    world.torch.npu.set_device = lambda device: None
+    connector = world.members[-1]
+    worker = workers.make(receiver=True, connector=connector)
+    entered, cancelled = Event(), Event()
+
+    class Copies(list):
+        def append(self, item):
+            super().append(item)
+            cancelled.set()
+
+    def wait_for_cancel():
+        entered.set()
+        assert cancelled.wait(WAIT)
+
+    world.torch.copies = Copies()
+    world.torch.npu.synchronize = wait_for_cancel
+    worker.start_ffn_server_loop()
+    try:
+        assert entered.wait(WAIT)
+        yield worker, world
+    finally:
+        cancelled.set()
+
+
+@pytest.mark.parametrize("fail_sync", [False, True])
+def test_idle_push_shutdown_fences_receiver_before_releasing_group(
+    idle_push, fail_sync
+):
+    worker, world = idle_push
+    connector = worker.model_runner.connector
+    group = connector.cam_pg
+    with pytest.raises(RuntimeError, match="active Push"):
+        connector.close()
+
+    def synchronize():
+        assert world.torch.copies and not world.torch.destroyed
+        with pytest.raises(RuntimeError, match="not running"):
+            worker.check_afd_execution()
+        if fail_sync:
+            raise OSError("device fence failed")
+
+    worker.synchronize_device = synchronize
+    if fail_sync:
+        with pytest.raises(OSError, match="device fence failed"):
+            worker.stop_ffn_server_loop()
+        with pytest.raises(RuntimeError, match="fenced"):
+            connector.close()
+        assert not world.torch.destroyed
+    else:
+        worker.stop_ffn_server_loop()
+        assert world.torch.destroyed == [group]
+        worker.raise_ffn_loop_error_if_any()
+
+
 def test_rearmed_mega_executor_uses_new_group_and_state(workers):
     connector = Connector()
     connector.extra_info.ffn_mega_moe = True
@@ -470,6 +668,19 @@ def test_expiry_after_device_sync_prevents_rebuild(monkeypatch, workers, command
         )
 
 
+def test_worker_rejects_expired_replacement_even_with_a_fresh_rpc_budget(
+    workers, command
+):
+    worker = workers.make(replacement=command.change_id)
+    connector = worker.model_runner.connector
+    connector.graph_startup.deadline = 0
+    with pytest.raises(TimeoutError):
+        worker.verify_afd_replacement(command.change_id, 0, command.deadline)
+    assert "verify" not in [event[0] for event in connector.events]
+    with pytest.raises(RuntimeError, match="unexpected AFD replacement"):
+        worker.verify_afd_replacement(command.change_id, 0, command.deadline)
+
+
 def test_replacement_verifies_only_the_configured_change(workers, command):
     worker = workers.make(replacement=command.change_id)
     with pytest.raises(RuntimeError, match="unexpected"):
@@ -479,6 +690,101 @@ def test_replacement_verifies_only_the_configured_change(workers, command):
     assert worker.model_runner.connector.events == [
         ("verify", command.change_id, command.deadline)
     ]
+
+
+@pytest.mark.parametrize(
+    "method,args",
+    [
+        ("determine_available_memory", ()),
+        ("initialize_from_config", (None,)),
+        ("compile_or_warm_up_model", ()),
+    ],
+)
+@pytest.mark.parametrize("graph", [True, False])
+def test_replacement_attention_failure_before_binding_reaches_peer(
+    workers, command, monkeypatch, method, args, graph
+):
+    worker = workers.make(graph=graph, replacement=command.change_id, bind=False)
+    startup, peer = startup_world(1, 1)
+    startup.recovery = True
+    worker.model_runner.connector.graph_startup = startup
+
+    def fail(*args):
+        raise OSError("replacement initialization failed")
+
+    monkeypatch.setattr(type(worker).__base__, method, fail, raising=False)
+    with pytest.raises(OSError, match="replacement initialization failed"):
+        getattr(worker, method)(*args)
+    with pytest.raises(RuntimeError, match="replacement initialization failed"):
+        peer.check_failure()
+
+
+@pytest.mark.parametrize("replacement", [True, False])
+@pytest.mark.parametrize("graph", [True, False])
+def test_receiver_failure_interrupts_probe_and_keeps_failed_worker_isolated(
+    workers, command, replacement, graph
+):
+    worker = workers.make(
+        receiver=True,
+        graph=graph,
+        replacement=command.change_id if replacement else None,
+    )
+    connector = worker.model_runner.connector
+    peer, startup = startup_world(1, 1)
+    startup.deadline = command.deadline
+    startup.uses_graph = True
+    connector.graph_startup = startup
+    verifying = Event()
+
+    def fail_receiver(shutdown):
+        assert verifying.wait(WAIT)
+        raise OSError("graph completion failed")
+
+    def verify(change, deadline):
+        verifying.set()
+        startup.phase("probe", deadline)
+        return True
+
+    worker.model_runner.execute_connector_driven_step = fail_receiver
+    connector.verify_session = verify
+    if replacement:
+        worker.start_ffn_server_loop()
+    else:
+        worker.model_runner.release_afd_graph = lambda: None
+        prepare(worker, command)
+    with pytest.raises(OSError, match="graph completion failed"):
+        if replacement:
+            worker.verify_afd_replacement(command.change_id, 0, command.deadline)
+        else:
+            rebuild(worker, command)
+    with pytest.raises(RuntimeError, match="worker loop failed"):
+        worker.wait_afd_execution_exit(command)
+    with pytest.raises(RuntimeError, match="graph completion failed"):
+        peer.check_failure()
+    worker.raise_ffn_loop_error_if_any()
+    with pytest.raises(RuntimeError, match="worker loop failed"):
+        worker.check_afd_execution()
+    assert "close" not in connector.events
+
+
+def test_replacement_receiver_failure_before_verify_reaches_peer(workers, command):
+    worker = workers.make(receiver=True, graph=True, replacement=command.change_id)
+    peer, startup = startup_world(1, 1)
+    startup.deadline = command.deadline
+    startup.uses_graph = True
+    worker.model_runner.connector.graph_startup = startup
+
+    def fail_receiver(shutdown):
+        raise OSError("receiver launch failed")
+
+    worker.model_runner.execute_connector_driven_step = fail_receiver
+    worker.start_ffn_server_loop()
+    with pytest.raises(RuntimeError, match="worker loop failed"):
+        worker.wait_afd_execution_exit(command)
+    with pytest.raises(RuntimeError, match="receiver launch failed"):
+        peer.check_failure()
+    with pytest.raises(OSError, match="receiver launch failed"):
+        worker.verify_afd_replacement(command.change_id, 0, command.deadline)
 
 
 def test_unclaimed_output_does_not_wait_on_a_retired_copy_event(workers, command):

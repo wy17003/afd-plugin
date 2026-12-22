@@ -4,11 +4,15 @@
 
 import asyncio
 import sys
+import tempfile
+import time
 from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
 
+from afd_plugin.config import parse_afd_config
+from afd_plugin.v1.fault_tolerance.replacement import ReplacementBudget
 from afd_plugin.v1.fault_tolerance.topology import TargetTopology
 from tests.unit.fakes.vllm_config import npu_vllm_config
 
@@ -33,12 +37,29 @@ def service_config(*, replacement=False):
         num_attention_ranks=3,
         num_ffn_ranks=3,
     )
+    config.model_config.hf_text_config.model_type = "deepseek_v4"
     afd = config.additional_config["afd"]
     afd.update(host="a0", port=12501, dp_rank_offset=0)
     if replacement:
         del afd["dp_rank_offset"]
         afd.update(port=12502, ep_rank_offset=1, change_id=str(CHANGE))
     return config
+
+
+@pytest.fixture(name="replacement_service")
+def make_replacement_service(monkeypatch, tmp_path):
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+    def make(*deadlines):
+        config = service_config(replacement=True)
+        budget = ReplacementBudget(parse_afd_config(config), 2)
+        for rank, deadline in enumerate(
+            deadlines or [time.monotonic() + 30] * 2, start=1
+        ):
+            budget.publish(rank, deadline)
+        return config
+
+    return make
 
 
 def target(*, change_id=CHANGE, **fields):

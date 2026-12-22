@@ -28,6 +28,7 @@ class FFNGraphPlan:
     signature: str = ""
     layer_ids: tuple[int, ...] = ()
     requires_service_start: bool = False
+    quantization: str | None = None
 
 
 def resolve_ffn_mode(plans: list[FFNGraphPlan]) -> str:
@@ -80,7 +81,13 @@ class AsyncCAMGraphStartup:
         deadline: float | None = None,
     ) -> None:
         self.recovery = recovery
+        # Local ownership and group-wide coordination are distinct. The latter
+        # is resolved from the existing plan exchange, before any CAM traffic.
         self.graph_recovery = graph_recovery
+        self.uses_graph = graph_recovery
+        self.attention_tp = 1
+        self.attention_features: tuple[str, ...] = ()
+        self.draft_layers: tuple[int, ...] = ()
         self.deadline = deadline
         self.world_rank = world_rank
         self.attn_size = attn_size
@@ -135,6 +142,10 @@ class AsyncCAMGraphStartup:
             self._failed.set()
             return True
 
+    def check_deadline(self) -> None:
+        if self.deadline is not None:
+            remaining_seconds(self.deadline)
+
     def raise_if_failed(self) -> None:
         """Local only: also safe during the Worker's final admission check."""
         if self._failure is not None:
@@ -175,6 +186,11 @@ class AsyncCAMGraphStartup:
                 "Could not publish CAM failure for rank %d", self.world_rank
             )
 
+    def _bounded_deadline(self, deadline: float | None) -> float | None:
+        if self.deadline is None:
+            return deadline
+        return self.deadline if deadline is None else min(deadline, self.deadline)
+
     def _wait(
         self,
         keys: list[str],
@@ -183,8 +199,7 @@ class AsyncCAMGraphStartup:
         timeout_seconds: float | None = None,
     ) -> None:
         assert self._store is not None
-        if deadline is None:
-            deadline = self.deadline
+        deadline = self._bounded_deadline(deadline)
         recovery = deadline is not None
         if deadline is None:
             # Cold registration has its own relative timeout. Recovery uses
@@ -205,6 +220,8 @@ class AsyncCAMGraphStartup:
                 raise
             self.raise_if_failed()
             if ready:
+                if recovery:
+                    remaining_seconds(deadline)
                 return
             if time.monotonic() >= deadline:
                 raise TimeoutError(
@@ -215,7 +232,7 @@ class AsyncCAMGraphStartup:
                 if recovery
                 else POLL_SECONDS
             )
-            if self.graph_recovery:
+            if self.uses_graph:
                 self._failed.wait(delay)
             else:
                 time.sleep(delay)
@@ -227,15 +244,10 @@ class AsyncCAMGraphStartup:
         *,
         timeout_seconds: float | None = None,
     ) -> None:
-        if deadline is None:
-            deadline = self.deadline
+        deadline = self._bounded_deadline(deadline)
         if deadline is not None:
             remaining_seconds(deadline)
-        if (
-            stage == "probe"
-            and self.graph_recovery
-            and self.world_rank >= self.attn_size
-        ):
+        if stage == "probe" and self.uses_graph and self.world_rank >= self.attn_size:
             # F already serves traffic. Keep its vote outstanding until every
             # A has completed its round trip, using only the existing keys.
             self._wait(self._keys(stage, range(self.attn_size)), deadline)
@@ -275,6 +287,9 @@ class AsyncCAMGraphStartup:
         assert self._store is not None
         try:
             local_plan = asdict(plan) if plan else None
+            if local_plan and not self.recovery:
+                # Preserve the original cold-start plan for non-recovery peers.
+                del local_plan["quantization"]
             payload = {
                 "transport": transport_signature,
                 "shared_errors": True,
@@ -286,6 +301,8 @@ class AsyncCAMGraphStartup:
                     recovery=True,
                     graph_recovery=self.graph_recovery,
                 )
+                if self.attention_features:
+                    payload["attention_features"] = self.attention_features
             self._publish("plan", json.dumps(payload))
             keys = self._keys("plan", range(self.world_size))
             self._wait(keys, self.deadline)
@@ -305,14 +322,35 @@ class AsyncCAMGraphStartup:
             self.requires_service_start = ffn_plan.requires_service_start
             if any(entry.get("recovery", False) != self.recovery for entry in entries):
                 raise ValueError("Async CAM recovery settings differ across ranks")
-            if self.recovery and (
-                any(
-                    entry.get("graph_recovery", False) != self.graph_recovery
-                    for entry in entries
-                )
-                or (self.mode == "full") != self.graph_recovery
-            ):
-                raise ValueError("Async CAM recovery graph modes differ across ranks")
+            if self.recovery:
+                modes = [entry["graph_recovery"] for entry in entries]
+                if any(mode is not modes[0] for mode in modes[: self.attn_size]) or any(
+                    mode is not (self.mode == "full")
+                    for mode in modes[self.attn_size :]
+                ):
+                    raise ValueError(
+                        "Async CAM recovery graph modes differ within role"
+                    )
+                self.uses_graph = any(modes)
+                if self.uses_graph and transport_signature.startswith("pull_v1:"):
+                    raise ValueError("Async CAM graph recovery requires AsyncPush")
+                features = [
+                    entry.get("attention_features", [])
+                    for entry in entries[: self.attn_size]
+                ]
+                if any(peer != features[0] for peer in features):
+                    raise ValueError("Async CAM recovery Attention features differ")
+                if self.uses_graph or features[0]:
+                    # Use the loaded executor, not a model path or CLI label.
+                    # Keep TP4 and advanced execution on the W4A8 path.
+                    quantizations = {plan.quantization for plan in plans}
+                    if features[0] or self.attention_tp == 4:
+                        if quantizations != {"W4A8"}:
+                            raise ValueError("TP4 or advanced recovery requires W4A8")
+                    elif quantizations not in ({"W4A8"}, {"W8A8"}):
+                        raise ValueError(
+                            "Graph recovery requires homogeneous W4A8 or W8A8"
+                        )
             validate_transport = (
                 self.recovery
                 or self.mode == "full"
@@ -328,6 +366,8 @@ class AsyncCAMGraphStartup:
                 and len({entry["transport"] for entry in entries}) != 1
             ):
                 raise ValueError("Async CAM graph transport signatures differ")
+            if not set(self.draft_layers).issubset(ffn_plan.layer_ids):
+                raise ValueError("FFN plan missing DSpark expert layers")
             if da_offer is not None:
                 from afd_plugin.distributed.cam_v2_pd import DA_MAX_WINDOWS
 
@@ -378,6 +418,7 @@ class AsyncCAMGraphStartup:
         )
 
     def service_ready(self) -> None:
+        self.check_deadline()
         self.check_failure()
         self._publish("service")
 

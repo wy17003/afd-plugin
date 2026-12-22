@@ -78,15 +78,51 @@ Keep `change_id` unset for normal cold starts.
 vLLM loads the endpoints only when its plugin allowlist explicitly includes
 `afd_recovery` (for example, `VLLM_PLUGINS=ascend,afd,afd_recovery`). They use the
 existing service HTTP port. The intended deployment uses `--api-server-count 1`,
-two Attention and two FFN services, native vLLM fault
-tolerance disabled, and no DBO or ubatching. TP1 supports local `uni` or
+one or two Attention and two FFN services, with native vLLM fault
+tolerance disabled. TP1 supports local `uni` or
 `mp` executors. FFN remains TP1 with EP.
 
-Use TP1, synchronous scheduling, no PP, CP, SP, speculation or KV transfer.
+For experimental multi-TP Attention use AsyncPush, a complete local TP
+domain per EngineCore and `--distributed-executor-backend mp`.
+Disable PP, CP and KV transfer.
+Set `connector_extra_config.attn_ranks_per_dp` to the Attention TP width on
+both roles. The Attention offset counts DP replicas, not devices:
+`CAM rank = (dp_rank_offset + local DP rank) × TP + TP rank`.
 Keep offsets, widths and global role totals fixed on restart.
 The launcher owns membership, validates full rank coverage and serializes rounds.
 
-Use synchronous eager execution on both roles during recovery.
+For experimental A3 DeepSeek-V4-Flash ModelSlim W4A8 advanced or graph recovery,
+use AsyncPush with `dynamicQuant=1`, A TP1 or TP2 and F TP1 with EP.
+Two additional experimental graph profiles use synchronous Attention without
+DBO, SP or draft decoding: TP4 with W4A8, or TP1/TP2 with W8A8. All loaded
+FFN ranks must agree on the expert precision. Keep the checkpoint unchanged
+on replacement.
+Choose execution independently per role. Use `--enforce-eager` or compilation
+mode 0 with `FULL` on FFN and `FULL_DECODE_ONLY` on Attention (DSV4 also
+resolves a request for `FULL` to this mode). All services of a role use the
+same mode and Attention features across replacements. Disable prefix caching,
+LoRA and EPLB. Reserve time for all graph buckets. Use identical rebuilt
+extension and vendor packages on all participants.
+
+- For Attention DBO use `--enable-dbo` with eager execution, two native
+  microbatches and no speculative decoding. FFN may still use FULL.
+- For Attention-local FlashComm1 enable `enable_flashcomm1` in the Ascend
+  additional config, TP2, local DP greater than one, EP and
+  `--all2all-backend allgather_reducescatter`. Separate DP1 services do not
+  activate model SP. Leave FFN at TP1.
+- Select `--async-scheduling` on Attention for pipelined output. Use
+  `--no-async-scheduling` for the synchronous baseline and MegaPull.
+- For DSpark use the same `--speculative-config` method, checkpoint and
+  speculative token count on both roles. Draft TP matches local target TP.
+  Set draft `enforce_eager` on FFN and on eager Attention. A graph target
+  may use eager or graph draft; include a full speculative decode bucket.
+
+For a replacement, `control_timeout_s` starts when its first local Worker
+enters CAM rendezvous. Connection, warmup, capture, the frontend startup
+probe and verification share the remaining time. Earlier model loading and
+ordinary cold starts keep their existing startup timeouts. The single frontend
+and its Workers need the same local temporary directory and user. A deadline
+closes admission; it cannot preempt a blocked driver call.
 
 Restrict access to `/afd/topology` and `/afd/changes/` to Motor at the
 network or proxy boundary. The plugin does not authenticate these routes
@@ -96,7 +132,7 @@ On independently numbered Async CAM services, opting in also selects the
 [connector recovery protocol](design/module/connector_contracts.md#cam-session-recovery).
 Set `ffn_mega_moe=false` for AsyncPush or `true` for MegaPull in
 `connector_extra_config` on all four services. Eager Push synchronizes receives
-before consuming metadata.
+before consuming metadata. Graph Push uses a device-side empty transaction.
 Pull uses the STOP field in the session state. Use direct NPU launch (`TASK_QUEUE_ENABLE=0`) for recovery.
 Each survivor needs memory for two independent HCCL windows. Use the same
 recovery protocol revision on all services: every rank, including replacements,

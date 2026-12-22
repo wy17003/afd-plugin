@@ -1084,11 +1084,13 @@ def test_cam_receive_capacity_validates_native_float32_envelope(
         (1, "FULL", False, True),
         (2, "FULL_DECODE_ONLY", False, True),
         (1, "FULL", True, False),
-        (4, "FULL", False, False),
+        (4, "FULL", False, True),
+        (8, "FULL", False, False),
         (1, "PIECEWISE", False, False),
     ],
 )
-def test_fixed_slot_graph_recovery_admission(width, mode, pull, allowed):
+@pytest.mark.parametrize("eager_peer", [False, True])
+def test_fixed_slot_graph_recovery_admission(width, mode, pull, allowed, eager_peer):
     config = npu_async_cam_target_graph_config(
         tensor_parallel_size=width,
         _api_process_count=1,
@@ -1097,11 +1099,65 @@ def test_fixed_slot_graph_recovery_admission(width, mode, pull, allowed):
     )
     config.lora_config = None
     config.cache_config = SimpleNamespace(enable_prefix_caching=False)
-    config.scheduler_config.async_scheduling = False
+    config.model_config.enforce_eager = eager_peer
     config.compilation_config.cudagraph_mode.name = mode
+    if eager_peer and mode == "PIECEWISE":
+        # Local graph settings are irrelevant on the eager peer.
+        allowed = True
     fields = config.additional_config["afd"]
     fields["connector_extra_config"]["ffn_mega_moe"] = pull
     afd = afd_config_from_mapping(fields)
+    if allowed:
+        validate_recovery_runtime(config, afd, graph_peer=eager_peer)
+    else:
+        with pytest.raises(ValueError, match="recovery"):
+            validate_recovery_runtime(config, afd, graph_peer=eager_peer)
+
+
+@pytest.mark.parametrize(
+    ("feature", "width", "graph", "allowed"),
+    [
+        ("dbo", 1, False, True),
+        ("dbo", 2, False, True),
+        ("dbo", 2, True, False),
+        ("sp", 1, False, False),
+        ("sp", 2, False, True),
+        ("sp", 2, True, True),
+        ("async", 1, False, True),
+        ("async", 2, True, True),
+        ("async", 4, True, False),
+        ("dspark", 1, False, True),
+        ("dspark", 1, True, True),
+        ("draft-graph", 1, False, False),
+        ("draft-graph", 1, True, True),
+        ("mtp", 1, False, False),
+        ("dbo-draft", 1, False, False),
+    ],
+)
+def test_recovery_attention_execution_modes(feature, width, graph, allowed):
+    config = npu_async_cam_target_graph_config(
+        tensor_parallel_size=width,
+        data_parallel_size=2,
+        data_parallel_size_local=2,
+        _api_process_count=1,
+        nnodes_within_dp=1,
+        distributed_executor_backend="mp",
+        use_sequence_parallel_moe=feature == "sp",
+        all2all_backend="allgather_reducescatter",
+        enable_dbo=feature.startswith("dbo"),
+        use_ubatching=feature.startswith("dbo"),
+        num_ubatches=2,
+    )
+    config.lora_config = None
+    config.cache_config = SimpleNamespace(enable_prefix_caching=False)
+    config.model_config.enforce_eager = not graph
+    config.scheduler_config.async_scheduling = feature == "async"
+    if feature in ("dspark", "draft-graph", "mtp", "dbo-draft"):
+        config.speculative_config = SimpleNamespace(
+            method="mtp" if feature == "mtp" else "dspark",
+            enforce_eager=feature != "draft-graph",
+        )
+    afd = afd_config_from_mapping(config.additional_config["afd"])
     if allowed:
         validate_recovery_runtime(config, afd)
     else:

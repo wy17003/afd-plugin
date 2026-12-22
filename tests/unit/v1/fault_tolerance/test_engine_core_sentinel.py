@@ -158,6 +158,21 @@ def test_progress_is_independent_and_rebuild_waits_for_the_main_loop(engine):
     assert resumed.result.result["status"] == "healthy"
 
 
+def test_failed_queued_execute_blocks_rebuild_even_if_sampling_returns_none(engine):
+    execute: Future[None] = Future()
+    sample: Future[None] = Future()
+    execute.set_exception(ValueError("old forward failed"))
+    sample.set_result(None)
+    engine.batch_queue.append((sample, None, execute))
+    deadline = time.monotonic() + WAIT
+    _recover(engine, deadline)
+    engine.model_executor.driver_worker.release.set()
+    with pytest.raises(ValueError, match="old forward failed"):
+        engine.ft_sentinel.pause()
+    with pytest.raises(RuntimeError, match="pause"):
+        engine.afd_barrier(str(CHANGE), 0, deadline)
+
+
 @pytest.mark.parametrize("replies", [[0, 1], [0], [1, 1], [False, 1]])
 def test_tp_fence_orders_both_executor_rpcs_and_requires_every_rank(
     engine, monkeypatch, replies
@@ -188,6 +203,7 @@ def test_tp_fence_orders_both_executor_rpcs_and_requires_every_rank(
     _recover(engine, args[-1])
     assert engine.step_fn() == ({}, False)
     sentinel.pause()
+    assert engine.step_fn() == ({}, False)
     with pytest.raises(RuntimeError, match="not prepared"):
         sentinel.rebuild(*args, "store", 12502)
     if replies != [0, 1] or replies[0] is False:

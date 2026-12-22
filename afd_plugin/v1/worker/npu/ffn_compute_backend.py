@@ -117,8 +117,8 @@ class FFNComputeBackend(Protocol):
         """
         ...
 
-    def bind_recovery(self, check_running: Callable[[], None]) -> None:
-        """Fence each transaction against cancellation of the live session."""
+    def bind_recovery(self, check_running: Callable[[], None]) -> str | None:
+        """Fence each native transaction and report the loaded precision."""
         ...
 
     def start(self, connector: CAMAsyncAFDConnector) -> None:
@@ -553,7 +553,7 @@ class MegaFFNServiceBackend:
     def requires_service_start(self) -> bool:
         return self._persistent_pd
 
-    def bind_recovery(self, check_running: Callable[[], None]) -> None:
+    def bind_recovery(self, check_running: Callable[[], None]) -> str | None:
         raise ValueError("Persistent MegaFFN does not support AFD recovery")
 
     def start(self, connector: CAMAsyncAFDConnector) -> None:
@@ -910,12 +910,14 @@ class CamV2ComputeBackend:
         self._signature = self._afd_async_executor.signature
         return self._signature
 
-    def bind_recovery(self, check_running: Callable[[], None]) -> None:
+    def bind_recovery(self, check_running: Callable[[], None]) -> str | None:
         # The session stops new transfers. Fence compute separately: one
         # receiver step may execute several transactions before returning.
-        if self._mega_executor is None and self._layered_executor is None:
+        executor = self._mega_executor or self._layered_executor
+        if executor is None:
             raise ValueError("AFD recovery requires a compact Push or Pull executor")
         self._check_running = check_running
+        return self._layered_executor.quantization if self._layered_executor else None
 
     def start(self, connector: CAMAsyncAFDConnector) -> None:
         if self._mega_executor is not None:
@@ -988,7 +990,11 @@ class CamV2ComputeBackend:
             return FFNTransaction(output, None)
         if self._layered_executor is None or self._connector is None:
             raise RuntimeError("FFN compute backend was not built")
-        payload = self._connector.recv_attn_output()
+        payload = (
+            self._connector.recv_attn_output(capturing=True)
+            if retained_tensors is not None and self._check_running is not None
+            else self._connector.recv_attn_output()
+        )
         if on_payload is not None:
             # A partial capture may already reference the received buffers.
             on_payload(payload)

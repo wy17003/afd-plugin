@@ -600,7 +600,12 @@ vendor library on Ascend 950. Missing source operators fail startup.
 - [Fixed-slot recovery](../configuration.md#fixed-slot-recovery) restarts an
   Attention or FFN service at its original rank interval. Survivors discard
   interrupted requests, rebuild CAM and recapture session-bound graphs.
-  Use AsyncPush for graph recovery; MegaPull recovery is eager TP1 only.
+  AsyncPush allows either role to stay eager while the other recaptures.
+  For eager DBO, Attention SP, async scheduling or DSpark follow the
+  recovery configuration above, including the draft capture restrictions.
+  For TP4 or W8A8 recovery, use the separate plain AsyncPush graph
+  profiles in [configuration](../configuration.md#fixed-slot-recovery).
+  MegaPull recovery is eager TP1 only.
   Keep failed rounds isolated. See [qualified scope](../support.md#tested-runtime-matrix).
 
 - Attention is eager except for the DeepSeek-V4 native decode graph profile above.

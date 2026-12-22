@@ -3,6 +3,7 @@
 """Native CAM message contracts and ownership through the public connector."""
 
 import sys
+import tempfile
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
@@ -12,6 +13,7 @@ from uuid import uuid4
 
 import pytest
 
+from afd_plugin.connectors.npu.async_cam_runtime import async_cam_startup
 from tests.unit.fakes.async_cam import (
     RecoveryTestWorld,
     _FakeTensor,
@@ -23,7 +25,8 @@ from tests.unit.fakes.async_ffn import load_async_modules
 
 
 @pytest.fixture
-def cam(monkeypatch):
+def cam(monkeypatch, tmp_path):
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     _, connector, _ = load_async_modules(monkeypatch)
     return SimpleNamespace(
         create=lambda **kwargs: recording_cam_connector(
@@ -451,6 +454,27 @@ def test_cancel_copy_precedes_ffn_exit_and_discards_unusable_output(
 REPLACEMENTS = ((0,), (3,), (1, 3), (0, 3), (1, 2), (0, 2), (0, 1), (2, 3))
 
 
+@pytest.mark.parametrize("graph_role", ["attention", "ffn"])
+@pytest.mark.parametrize("victim", [1, 3])
+def test_mixed_roles_share_probe_but_only_graph_survivors_retire_graphs(
+    monkeypatch, cam, graph_role, victim
+):
+    world = RecoveryTestWorld(monkeypatch, cam.connector_module, graph_role=graph_role)
+    change = str(uuid4())
+    assert all(world.rebuild(change, victim))
+    graph_ranks = {0, 1} if graph_role == "attention" else {2, 3}
+    assert sorted(world.retired_graphs) == sorted(graph_ranks - {victim})
+    deadline = monotonic() + 5
+    assert all(world.run(lambda member: member.verify_session(change, deadline)))
+    for member in world.members:
+        member.commit_graph_startup()
+    store = world.stores[f"afd_async_cam_{change}"]
+    prefix = "ffn_graph/" + store.get("ffn_graph/nonce").decode()
+    for rank in range(4):
+        assert store.check([f"{prefix}/probe/{rank}"])
+        assert store.check([f"{prefix}/captured/{rank}"]) == (graph_role == "ffn")
+
+
 @pytest.mark.parametrize("replacements", REPLACEMENTS)
 def test_survivors_retire_once_and_verify_replacements(push_world, replacements):
     world = push_world
@@ -528,6 +552,32 @@ def test_replacements_rebind_pull_windows_and_probe_all_ranks(
     assert {args[3] for name, args in ops.calls if name == "mega_combine_recv"} == {
         member.comm_args for member in world.members[:2]
     }
+
+
+def test_pull_shutdown_after_recovery_deadline_uses_fresh_budget(monkeypatch, cam):
+    world = RecoveryTestWorld(monkeypatch, cam.connector_module, mega=True)
+    change = str(uuid4())
+    assert all(world.rebuild(change, 1))
+    deadline = monotonic() + 5
+    assert all(world.run(lambda member: member.verify_session(change, deadline)))
+
+    # Advance only the startup clock beyond both survivor and replacement
+    # budgets. Real quiet/stopped messages still have to cross the Store.
+    monkeypatch.setattr(
+        async_cam_startup,
+        "time",
+        SimpleNamespace(monotonic=lambda: monotonic() + 100, sleep=sleep),
+    )
+
+    def shutdown(member):
+        if member.world_rank >= member.attn_size:
+            session = member.ffn_session()
+            session.drain(lambda: pytest.fail("idle Pull has no active source"))
+            session.finish_receiver()
+        member.close()
+
+    world.run(shutdown)
+    assert all(not member.is_initialized for member in world.members)
 
 
 def test_pull_stop_is_cancellation_only_for_fenced_session(monkeypatch, cam):

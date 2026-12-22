@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -13,6 +14,7 @@ from uuid import UUID
 
 from afd_plugin.config import AFDConfig, validate_recovery_config
 from afd_plugin.v1.fault_tolerance import RECOVER
+from afd_plugin.v1.fault_tolerance.replacement import ReplacementBudget
 from afd_plugin.v1.fault_tolerance.topology import (
     AttentionTarget,
     FFNTarget,
@@ -22,6 +24,9 @@ from afd_plugin.v1.fault_tolerance.topology import (
 if TYPE_CHECKING:
     from vllm.v1.engine.core_client import AsyncMPClient
     from vllm.v1.fault_tolerance.utils import FaultToleranceRequest
+
+
+logger = logging.getLogger(f"vllm.{__name__}")
 
 
 class TopologyConflictError(ValueError):
@@ -76,7 +81,20 @@ class AFDTopologyManager:
             )
         # vLLM dereferences the sentinel unconditionally for FT_UTILITY_METHOD.
         # Confirm each engine has the AFD binding using an ordinary utility first.
-        async with asyncio.timeout(config.control_timeout_s):
+        budget = float(config.control_timeout_s)
+        if manager._current is not None:
+            manager._deadline = ReplacementBudget(config, local_size).earliest(
+                consume=True
+            )
+            logger.info(
+                "AFD replacement change=%s stage=probe deadline=%.6f",
+                manager._current,
+                manager._deadline,
+            )
+            budget = manager._deadline - clock()
+            if budget <= 0:
+                raise TimeoutError("AFD replacement expired before the startup probe")
+        async with asyncio.timeout(budget):
             ranks = await client.call_utility_all_async("afd_recovery_rank")
         manager._check_ranks("afd_recovery_rank", ranks)
         if manager._current is not None:
@@ -144,9 +162,14 @@ class AFDTopologyManager:
 
     def _start(self, change: Change) -> Change:
         self._changes[change.change_id] = change
-        self._deadline = self._clock() + self._timeout
+        now = self._clock()
+        if change.phase != "startup":
+            self._deadline = now + self._timeout
+        if now >= self._deadline:
+            self._expire(change.change_id)
+            return self._changes[change.change_id]
         loop = asyncio.get_running_loop()
-        timer = loop.call_later(self._timeout, self._expire, change.change_id)
+        timer = loop.call_later(self._deadline - now, self._expire, change.change_id)
         self._task = loop.create_task(self._run(change))
         self._task.add_done_callback(lambda _: timer.cancel())
         return change

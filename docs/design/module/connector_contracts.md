@@ -425,16 +425,22 @@ before reading any metadata. Attention still records a refused dispatch in
 its stage FIFO and consumes the matching combine with a zero result of the
 expected shape. The worker discards this output.
 
-Graph Push reuses the same Store phases. Negotiation checks the recovery
-mode and vendor capability before any warmup. A survivor releases its old
-graphs while the old communicator and cancellation tensor are live, before
-publishing the existing candidate acknowledgement. A replacement has no old
-graph. After installing the new group, both paths perform the same striped
-warmup; its busiest destination has to fit in one receive chunk per TP domain.
-The existing captured barrier covers F capture only. F enqueues its receiver,
-then publishes service. A performs native capture and verifies real graph
-dispatch before the final all-FFN probe. The probe never repeats startup
-barriers. No graph-specific Store barrier or controller RPC is required.
+Push recovery negotiates a common transport revision and one execution mode
+per role. The existing plan checks Attention feature agreement and homogeneous
+loaded FFN precision before CAM traffic. Advanced execution and TP4 require
+W4A8; plain TP1/TP2 graphs also admit W8A8. DSpark peers agree on the draft token count and layer
+range and check it against the loaded FFN table before CAM traffic.
+If either role uses graphs, both validate the vendor capability and
+loaded executor plan and watch the new session for failure. Only graph survivors
+release graphs while the old communicator and cancellation tensor are live,
+before publishing the existing candidate acknowledgement.
+
+Every Attention rank in such a session sends a striped warmup. FULL FFN
+consumes one chunk per TP domain, captures, then announces service after
+enqueue. Eager FFN consumes this traffic in its ordinary receiver; neither
+role waits on FFN capture phases in that case. Only graph Attention performs
+native capture and verifies decode replay. The final all-FFN probe never
+repeats warmup barriers. No additional Store phase or controller RPC is needed.
 
 ### MegaPull cancellation
 
