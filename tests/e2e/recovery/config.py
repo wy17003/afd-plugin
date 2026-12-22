@@ -1,0 +1,170 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+"""DeepSeek-V4-Flash W4A8 deployment for the local Async CAM recovery suite."""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+from dataclasses import dataclass
+
+from tests.e2e.case import (
+    NPU_ASYNC_VLLM_SHUTDOWN_TIMEOUT_S,
+    NPU_ASYNC_WORKER_SHUTDOWN_TIMEOUT_S,
+    WORKER_SHUTDOWN_TIMEOUT_ENV,
+    CaseEnvironment,
+)
+from tests.e2e.environment import required_env
+
+DP_PORT_OFFSET = 10000
+GRAPH_BUCKETS = (1, 2, 4)
+FFN_RANKS = 4
+MODEL_NAME = "dsv4"
+CONTROL_TIMEOUT = 1200
+
+
+@dataclass(frozen=True)
+class Slot:
+    name: str
+    port: int
+    devices: tuple[str, ...]
+    offset: int | None
+    tp: int = 1
+
+    @property
+    def attention(self) -> bool:
+        return self.name.startswith("A")
+
+    @property
+    def dp(self) -> int:
+        return len(self.devices) // self.tp
+
+
+@dataclass(frozen=True)
+class Profile:
+    name: str
+    tp: int = 1
+    graph: str | None = None
+    pull: bool = False
+    global_dp: bool = False
+    weight_filter: bool | None = None
+    timeout: int = CONTROL_TIMEOUT
+
+    def layout(self, env: CaseEnvironment) -> tuple[Slot, ...]:
+        devices = env.devices
+        port = env.api_port_base
+        if self.global_dp:
+            return (
+                Slot("A", port, devices[:2], None),
+                Slot("F", port + 1, devices[2:6], None),
+            )
+        width = self.tp
+        return (
+            Slot("A0", port, devices[:width], 0, width),
+            Slot("A1", port + 2, devices[width : 2 * width], 1, width),
+            Slot("F0", port + 1, devices[2 * width : 2 * width + 2], 0),
+            Slot("F1", port + 3, devices[2 * width + 2 : 2 * width + 4], 2),
+        )
+
+    def target(self, slot: Slot, host: str, port: int) -> dict:
+        target = {
+            "host": host,
+            "port": port,
+            "num_attention_ranks": 2 * self.tp,
+            "num_ffn_ranks": FFN_RANKS,
+        }
+        if slot.offset is not None:
+            target["dp_rank_offset" if slot.attention else "ep_rank_offset"] = (
+                slot.offset
+            )
+        return target
+
+    def command(
+        self, env: CaseEnvironment, slot: Slot, port: int, change: str | None = None
+    ) -> list[str]:
+        afd = {
+            **self.target(slot, env.afd_host, port),
+            "role": "attention" if slot.attention else "ffn",
+            "connector": "CAMAsyncAFDConnector",
+            "async_dp": True,
+            "compute_gate_on_attention": True,
+            "connector_extra_config": {
+                "dynamicQuant": 1,
+                "attn_ranks_per_dp": self.tp,
+                "ffn_mega_moe": self.pull,
+            },
+            "control_timeout_s": self.timeout,
+        }
+        if change:
+            afd["change_id"] = change
+        config = {
+            "enable_cpu_binding": False,
+            "enable_force_eplb": False,
+            "multistream_dsv4_dsa_overlap": False,
+            "afd": afd,
+        }
+        executor = "mp" if slot.tp > 1 else "uni"
+        backend = "allgather_reducescatter" if slot.attention else "flashinfer_all2allv"
+        cmd = [env.vllm_bin, "serve", env.model] + shlex.split(f"""
+            --host {env.api_host} --port {slot.port}
+            --data-parallel-rpc-port {slot.port + DP_PORT_OFFSET}
+            --served-model-name {MODEL_NAME} --api-server-count 1
+            --shutdown-timeout {NPU_ASYNC_VLLM_SHUTDOWN_TIMEOUT_S}
+            --distributed-executor-backend {executor} --no-async-scheduling
+            --tensor-parallel-size {slot.tp}
+            --data-parallel-size {slot.dp} --data-parallel-size-local {slot.dp}
+            --enable-expert-parallel --all2all-backend {backend} --seed 1024
+            --max-model-len 4096 --max-num-batched-tokens 512 --max-num-seqs 4
+            --block-size 128 --gpu-memory-utilization 0.85 --quantization ascend
+            --attention_config.indexer_kv_dtype int8 --tokenizer-mode deepseek_v4
+            --trust-remote-code --no-enable-prefix-caching --enable-chunked-prefill
+            --no-disable-hybrid-kv-cache-manager
+        """)
+        if self.weight_filter is not None:
+            cmd.append(
+                "--enable-ep-weight-filter"
+                if self.weight_filter
+                else "--no-enable-ep-weight-filter"
+            )
+        if self.graph:
+            cmd.extend(
+                [
+                    "--compilation-config",
+                    json.dumps(
+                        {
+                            "mode": 0,
+                            "cudagraph_mode": self.graph if slot.attention else "FULL",
+                            "cudagraph_capture_sizes": GRAPH_BUCKETS,
+                        }
+                    ),
+                ]
+            )
+        else:
+            cmd.append("--enforce-eager")
+        return [*cmd, "--additional-config", json.dumps(config)]
+
+    def environment(self, env: CaseEnvironment, slot: Slot) -> dict[str, str]:
+        interface = required_env("HCCL_SOCKET_IFNAME")
+        settings = dict(os.environ)
+        settings.update(
+            HCCL_IF_IP=env.afd_host,
+            GLOO_SOCKET_IFNAME=interface,
+            TP_SOCKET_IFNAME=interface,
+            VLLM_HOST_IP=env.afd_host,
+            ASCEND_RT_VISIBLE_DEVICES=",".join(slot.devices),
+            VLLM_USE_V2_MODEL_RUNNER="1",
+            TASK_QUEUE_ENABLE="0",
+            VLLM_PLUGINS="ascend,afd" if self.global_dp else "ascend,afd,afd_recovery",
+            VLLM_LOGGING_LEVEL="INFO",
+            VLLM_ASCEND_ENABLE_FLASHCOMM1="0",
+            BATCH_SIZE_FACTOR="0.00390625",
+            HCCL_BUFFSIZE="256",
+            LCCL_BUFFER_SIZE="408",
+            OMP_NUM_THREADS="4",
+            PYTHONUNBUFFERED="1",
+        )
+        settings.setdefault(
+            WORKER_SHUTDOWN_TIMEOUT_ENV, str(NPU_ASYNC_WORKER_SHUTDOWN_TIMEOUT_S)
+        )
+        return settings
