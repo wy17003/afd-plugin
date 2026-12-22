@@ -10,9 +10,11 @@ primary_code_paths:
   - "afd_plugin/config.py"
   - "afd_plugin/config_utils.py"
   - "afd_plugin/envs.py"
+  - "afd_plugin/entrypoints/**/*.py"
   - "afd_plugin/validation.py"
   - "afd_plugin/py.typed"
   - "afd_plugin/v1/__init__.py"
+  - "afd_plugin/v1/fault_tolerance/**/*.py"
   - "afd_plugin/v1/worker/__init__.py"
   - "afd_plugin/v1/worker/npu/__init__.py"
   - "pyproject.toml"
@@ -22,16 +24,19 @@ related_code_paths:
 depends_on: []
 validation_paths:
   - "tests/unit/config/**"
+  - "tests/unit/entrypoints/serve/fault_tolerance/**"
   - "tests/unit/package/test_docs_contracts.py"
   - "tests/unit/package/test_package.py"
   - "tests/unit/test_envs.py"
   - "tests/unit/test_sync_attention_gate_validation.py"
+  - "tests/unit/v1/fault_tolerance/**"
   - "tests/unit/v1/worker/test_model_runner_v2.py"
   - "tests/unit/v1/worker/test_runtime_classpaths.py"
 upstream_refs:
   - "GPU: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
   - "NPU target: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
   - "vLLM vllm.general_plugins entry-point group"
+  - "vLLM vllm.endpoint_plugins entry-point group"
   - "vLLM vllm.config.VllmConfig"
 verified_platform_refs:
   - "CPU-only import and configuration tests in tests/unit"
@@ -39,7 +44,7 @@ verified_platform_refs:
 related_issues:
   - "#89"
   - "#129"
-last_reviewed: 2026-11-09
+last_reviewed: 2026-12-15
 ---
 
 # Plugin boundary
@@ -69,13 +74,15 @@ runtime extension surfaces stable.
 | --- | --- | --- |
 | Package import and registration | [`afd_plugin/__init__.py`](../../../afd_plugin/__init__.py), [`pyproject.toml`](../../../pyproject.toml) | [`test_package.py`](../../../tests/unit/package/test_package.py) |
 | Configuration schema and parsing | [`afd_plugin/config.py`](../../../afd_plugin/config.py), [`afd_plugin/config_utils.py`](../../../afd_plugin/config_utils.py) | [`test_config.py`](../../../tests/unit/config/test_config.py) |
+| Recovery HTTP routes | [`api_router.py`](../../../afd_plugin/entrypoints/serve/fault_tolerance/api_router.py) | [`test_api_router.py`](../../../tests/unit/entrypoints/serve/fault_tolerance/test_api_router.py) |
+| Topology and local EngineCore commands | [`manager.py`](../../../afd_plugin/v1/fault_tolerance/manager.py), [`topology.py`](../../../afd_plugin/v1/fault_tolerance/topology.py) | [`test_manager.py`](../../../tests/unit/v1/fault_tolerance/test_manager.py) |
 | Runtime wiring validation | [`afd_plugin/validation.py`](../../../afd_plugin/validation.py) | [`test_validation.py`](../../../tests/unit/config/test_validation.py), [`test_runtime_classpaths.py`](../../../tests/unit/v1/worker/test_runtime_classpaths.py) |
 | Environment switches | [`afd_plugin/envs.py`](../../../afd_plugin/envs.py) | [`test_envs.py`](../../../tests/unit/test_envs.py) |
 | Lazy runtime exports | [`afd_plugin/v1/worker/__init__.py`](../../../afd_plugin/v1/worker/__init__.py), [`afd_plugin/v1/worker/npu/__init__.py`](../../../afd_plugin/v1/worker/npu/__init__.py) | [`test_runtime_classpaths.py`](../../../tests/unit/v1/worker/test_runtime_classpaths.py) |
 
 ## Import and packaging boundary
 
-The installed vLLM entry point is `afd = "afd_plugin:register_afd"` in the
+The general vLLM entry point is `afd = "afd_plugin:register_afd"` in the
 `vllm.general_plugins` group. The package has no mandatory runtime dependency;
 the `vllm` extra pins the supported vLLM release, and the supported Python
 range is declared in `pyproject.toml`.
@@ -87,6 +94,38 @@ worker, and model modules are loaded lazily through `__getattr__`, connector
 factory loaders, or `register_afd()`. This separation supports package and
 configuration inspection on development hosts without vLLM or a device
 backend.
+
+## Recovery endpoint lifecycle
+
+The opt-in `afd_recovery` plugin loads `AFDTopologyEndpoints` on the existing
+vLLM HTTP server. It handles `POST /afd/topology`, `GET /afd/changes/{change_id}`
+and HTTP admission. [Recovery configuration](../../configuration.md#fixed-slot-recovery)
+describes activation limits and deployment access controls. Ordinary services
+without the plugin retain their existing behavior.
+
+Each service owns one `AFDTopologyManager` on its API event loop. The manager
+tracks topology changes and addresses the local EngineCores directly through
+vLLM's async client. It retains targets, results and Store addresses for the
+frontend lifetime. The launcher persists group assignments, confirms failed
+process exit and owns traffic and retries. The manager accepts only an
+unchanged local assignment and a fresh Store. It compares the role-specific
+offset and both worker counts against the validated startup layout. It never
+requests peer identities or orders UUIDs. Removal and resizing are conflicts.
+An identical retry returns the recorded result, including for a replacement
+initialized from startup arguments. A different target under the same ID or
+a competing change while pending or failed returns 409. Phase and error
+details remain local. The server's native request validation handler maps
+malformed bodies and UUIDs to HTTP 400. A valid unknown change ID returns
+404. Neither rejection creates a change or closes admission.
+
+The manager checks each reply against the ordered local ranks starting at zero.
+The worker control channel filters stale PIDs and generations. Preparation completes
+after every local rank reports `PREPARED` and the engine loop is available.
+Rebuilding completes after old resource retirement and new group verification.
+A replacement only verifies its startup. All phases share a monotonic deadline.
+Expiration publishes failure even if an RPC cannot immediately be cancelled.
+An incomplete result or failure leaves admission closed. Motor handles
+cluster routing separately and waits for all services in the same round.
 
 ## Registration lifecycle
 

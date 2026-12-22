@@ -1,0 +1,205 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+import asyncio
+
+import pytest
+
+from afd_plugin.config import parse_afd_config
+from afd_plugin.v1.fault_tolerance.manager import (
+    AFDTopologyManager,
+    TopologyConflictError,
+)
+from afd_plugin.v1.fault_tolerance.topology import FFNTarget, TargetTopology
+from tests.unit.fakes.fault_tolerance import (
+    CHANGE,
+    NEXT,
+    PausedClient,
+    ft_wire,  # noqa: F401
+    service_config,
+    target,
+)
+from tests.unit.fakes.fault_tolerance import anyio_backend as anyio_backend
+
+pytestmark = pytest.mark.anyio
+
+
+@pytest.fixture
+def core():
+    return PausedClient()
+
+
+@pytest.fixture
+async def manager(core):
+    return await AFDTopologyManager.connect(parse_afd_config(service_config()), 2, core)
+
+
+def recovery_messages(change, generation, deadline, port):
+    return [
+        (
+            "handle_fault_tolerance",
+            "recover_afd",
+            str(change),
+            {"generation": generation, "deadline": deadline},
+        ),
+        ("afd_barrier", str(change), generation, deadline),
+        ("afd_rebuild", str(change), generation, deadline, "a0", port),
+        ("afd_resume", str(change), generation, deadline),
+    ]
+
+
+async def test_retries_share_one_deadline_and_never_replay_retired_changes(core):
+    now = 1.0
+    config = parse_afd_config(service_config())
+    manager = await AFDTopologyManager.connect(config, 2, core, clock=lambda: now)
+    change = manager.on_topology(target())
+    await core.started.wait()
+    assert change.status == "pending"
+    assert not manager.accepting_requests
+    now += 10
+    following = target(change_id=NEXT, port=12503)
+    assert manager.on_topology(target()) == change
+    with pytest.raises(TopologyConflictError):
+        manager.on_topology(target(port=12503))
+    with pytest.raises(TopologyConflictError, match="not ready"):
+        manager.on_topology(following)
+    core.release.set()
+    await core.finished.wait()
+    assert manager.accepting_requests
+    assert manager.get_change(CHANGE).status == "ready"
+    with pytest.raises(TopologyConflictError, match="new Store"):
+        manager.on_topology(target(change_id=NEXT))
+    core.finished.clear()
+    manager.on_topology(following)
+    assert manager.on_topology(target()).status == "ready"
+    assert not manager.accepting_requests
+    await core.finished.wait()
+    assert core.messages == [
+        ("afd_recovery_rank",),
+        *recovery_messages(CHANGE, 0, 31, 12502),
+        *recovery_messages(NEXT, 1, 41, 12503),
+    ]
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"num_attention_ranks": 4},
+        {"num_ffn_ranks": 2},
+        {"dp_rank_offset": 1},
+        {"port": 12501},
+    ],
+)
+async def test_conflicts_leave_admission_open(manager, fields):
+    with pytest.raises(TopologyConflictError):
+        manager.on_topology(target(**fields))
+    assert manager.accepting_requests
+    assert manager.get_change(CHANGE) is None
+
+
+async def test_replacement_can_survive_the_next_change(core):
+    config = parse_afd_config(service_config(replacement=True))
+    manager = await AFDTopologyManager.connect(config, 2, core)
+    core.release.set()
+    await core.finished.wait()
+    assignment = {
+        "host": "a0",
+        "port": 12502,
+        "num_attention_ranks": 3,
+        "num_ffn_ranks": 3,
+        "ep_rank_offset": 1,
+    }
+    startup = TargetTopology(change_id=CHANGE, target=FFNTarget(**assignment))
+    assert manager.on_topology(startup).status == "ready"
+    core.finished.clear()
+    assignment["port"] = 12503
+    manager.on_topology(TargetTopology(change_id=NEXT, target=FFNTarget(**assignment)))
+    await core.finished.wait()
+    assert manager.get_change(NEXT).status == "ready"
+    assert manager.accepting_requests
+
+
+@pytest.mark.parametrize("pause_at", ["handle_fault_tolerance", "afd_rebuild"])
+async def test_expired_round_does_not_advance_on_a_late_reply(pause_at):
+    core = PausedClient(pause_at=pause_at)
+    now = 10.0
+    config = parse_afd_config(service_config())
+    manager = await AFDTopologyManager.connect(config, 2, core, clock=lambda: now)
+    manager.on_topology(target())
+    await core.started.wait()
+    sent = list(core.messages)
+    assert sent[-1][0] == pause_at
+    now += config.control_timeout_s
+    failure = manager.get_change(CHANGE)
+    assert failure.status == "failed"
+    await core.cancelled.wait()
+    core.release.set()
+    await core.finished.wait()
+    assert manager.on_topology(target()) == failure
+    assert core.messages == sent
+    assert not manager.accepting_requests
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        [0],
+        [0, 0],
+        [False, 1],
+        [1, 0],
+        RuntimeError("private"),
+        asyncio.CancelledError(),
+    ],
+)
+async def test_prepare_failure_never_rebuilds(failure):
+    core = PausedClient(fail_at="handle_fault_tolerance", failure=failure)
+    manager = await AFDTopologyManager.connect(
+        parse_afd_config(service_config()), 2, core
+    )
+    core.release.set()
+    manager.on_topology(target())
+    await core.finished.wait()
+    result = manager.get_change(CHANGE)
+    assert result.status == "failed" and result.phase == "prepare"
+    assert "private" not in result.error
+    assert [msg[0] for msg in core.messages] == [
+        "afd_recovery_rank",
+        "handle_fault_tolerance",
+    ]
+    assert not manager.accepting_requests
+
+
+@pytest.mark.parametrize(
+    ("fail_at", "phase"),
+    [
+        ("afd_barrier", "prepare"),
+        ("afd_rebuild", "rebuild"),
+        ("afd_resume", "rebuild"),
+    ],
+)
+async def test_missing_rank_stops_the_round_and_keeps_service_paused(fail_at, phase):
+    core = PausedClient(fail_at=fail_at)
+    config = parse_afd_config(service_config())
+    manager = await AFDTopologyManager.connect(config, 2, core)
+    core.release.set()
+    manager.on_topology(target())
+    await core.finished.wait()
+    result = manager.get_change(CHANGE)
+    assert result.status == "failed" and result.phase == phase
+    assert core.messages[-1][0] == fail_at
+    assert not manager.accepting_requests
+
+
+async def test_replacement_only_verifies_startup(core):
+    config = parse_afd_config(service_config(replacement=True))
+    manager = await AFDTopologyManager.connect(config, 2, core, clock=lambda: 0)
+    await core.started.wait()
+    assert manager.get_change(CHANGE).status == "pending"
+    assert not manager.accepting_requests
+    core.release.set()
+    await core.finished.wait()
+    assert manager.get_change(CHANGE).status == "ready"
+    assert manager.accepting_requests
+    assert core.messages == [
+        ("afd_recovery_rank",),
+        ("afd_verify_replacement", str(CHANGE), 0, config.control_timeout_s),
+    ]
