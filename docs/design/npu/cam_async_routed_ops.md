@@ -235,7 +235,8 @@ CR keeps its per-core polling and zero placeholders. A race with ready data
 can leave mixed rows; the complete output is discarded after the native TP
 sequence finishes.
 
-The two-device cancellation check covers live peers only.
+The [two-device cancellation check](../../../tests/npu/README.md#push-receive-cancellation)
+covers live peers only.
 
 ## Validation
 

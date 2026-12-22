@@ -166,7 +166,24 @@ counts to 4 in all four commands and use the same CAM Store address. Give
 each service its own devices and, on a shared host, distinct HTTP and DP RPC
 ports. Add `dp_rank_offset` of 0 or 2 to the respective Attention service's
 `afd` object and `ep_rank_offset` of 0 or 2 to the respective FFN service's
-`afd` object.
+`afd` object. This is a cold start. Omit the experimental
+[recovery fields](../../../../docs/configuration.md#fixed-slot-recovery)
+and leave `afd_recovery` out of the plugin list for these commands.
+
+For a recovery run, enable the endpoint on all services from cold start.
+For the experimental eight-DIE AsyncPush TP2 layout, change each Attention
+service to DP1/TP2 (local DP1, offsets 0 and 1), use
+`--distributed-executor-backend mp --no-async-scheduling` on Attention and
+set `attn_ranks_per_dp=2` on all services. Keep both role totals at four
+and both FFN services at DP2/TP1 with EP and offsets 0 and 2.
+Use eager mode or the documented AsyncPush decode graph profile. Disable
+speculative decoding, DBO and KV transfer.
+After all failed process trees exit, send the
+[local target](../../../../docs/configuration.md#fixed-slot-recovery) to
+each survivor. Launch each replacement with its original model and rank
+interval and the same new round UUID and Store. For an experimental pair,
+start both before waiting for readiness. No role changes its worker count
+or reloads surviving weights.
 
 ## Prefill/Decode deployment
 

@@ -103,12 +103,14 @@ On independently numbered Async CAM services, opting in also selects the
 [connector recovery protocol](design/module/connector_contracts.md#cam-session-recovery).
 Set `ffn_mega_moe=false` for AsyncPush or `true` for MegaPull in
 `connector_extra_config` on all four services. Eager Push synchronizes receives
-before consuming metadata. Graph Push uses a device-side empty transaction. Pull uses the STOP field in the session state. Use direct NPU launch (`TASK_QUEUE_ENABLE=0`) for recovery.
+before consuming metadata. Graph Push uses a device-side empty transaction.
+Pull uses the STOP field in the session state. Use direct NPU launch (`TASK_QUEUE_ENABLE=0`) for recovery.
 Each survivor needs memory for two independent HCCL windows. Use the same
 recovery protocol revision on all services: every rank, including replacements,
 must validate its new window before any survivor retires the old group. Before resuming
 traffic, each Attention rank must complete a round trip through every FFN
-rank with finite results within the recovery deadline.
+rank with finite results within the recovery deadline. See the
+[local E2E suite](../tests/e2e/README.md#async-cam-service-recovery-local-a3).
 
 Pause group traffic and identify all failed slots before submitting a round.
 For one failed service or an experimental pair, confirm **all** failed process
@@ -122,8 +124,8 @@ each survivor with **only its own assignment**, for example:
   "target": {
     "host": "a0",
     "port": 12502,
-    "num_attention_ranks": 3,
-    "num_ffn_ranks": 3,
+    "num_attention_ranks": 2,
+    "num_ffn_ranks": 4,
     "dp_rank_offset": 0
   }
 }

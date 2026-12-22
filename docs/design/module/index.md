@@ -94,7 +94,7 @@ contract. File-level entries deliberately resolve mixed directories.
 | [Compatibility and patches](compatibility_and_patches.md) | `afd_plugin/compat/__init__.py`, `afd_plugin/compat/vllm.py`, `afd_plugin/compat/npu/__init__.py`, `afd_plugin/compat/npu/feature_validation.py`, `afd_plugin/compat/npu/routing_ids.py`, `afd_plugin/compat/npu/runtime.py`, `afd_plugin/compat/npu/runtime_config.py`, `afd_plugin/compat/patches/**/*.py` |
 
 The routing inventory covers runtime and package code under `afd_plugin/**`,
-native sources under `csrc/**` (including [Push receive cancellation](../npu/cam_async_routed_ops.md#push-receive-cancellation)), and packaging files that affect shipped
+native sources under `csrc/**`, and packaging files that affect shipped
 artifacts. Tests, development tools, recipes, generated files, user guides,
 and design documents are outside the production ownership inventory.
 The repository-level test contract is owned separately by
@@ -130,7 +130,7 @@ The following invariants are normative and enforced automatically by
 `tools/pre_commit/check_docs.py` and `tests/unit/package/test_docs_contracts.py`:
 
 - `INDEX-INV-001`: Every shipped production file (`afd_plugin/**/*.py`,
-  `csrc/**` (including [Push receive cancellation](../npu/cam_async_routed_ops.md#push-receive-cancellation)), `setup.py`, `MANIFEST.in`, `pyproject.toml`) MUST be owned by
+  `csrc/**`, `setup.py`, `MANIFEST.in`, `pyproject.toml`) MUST be owned by
   exactly one `docs/design/module/*.md` document via `primary_code_paths`, and
   the production path routing table in this index MUST match those frontmatter
   declarations.
