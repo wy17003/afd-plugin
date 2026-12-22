@@ -142,6 +142,7 @@ def layered_startup_runner(modules, monkeypatch, mode, invalid):
     if invalid == "layers":
         draft = [SimpleNamespace(layer_idx=6)]
     runner = runtime.AsyncNPUFFNModelRunner.__new__(runtime.AsyncNPUFFNModelRunner)
+    runner.afd_config = AFDConfig(role="ffn")
     runner.model = SimpleNamespace(
         get_experts_layer_indices=lambda: (2,),
         get_quantized_expert_weights=lambda: (target, "unsupported target"),
@@ -195,6 +196,7 @@ def test_ffn_startup_validates_target_and_draft_weights(
 def test_mega_executor_failure_is_published_during_startup(modules, monkeypatch, mode):
     _, _, runtime = modules
     runner = runtime.AsyncNPUFFNModelRunner.__new__(runtime.AsyncNPUFFNModelRunner)
+    runner.afd_config = AFDConfig(role="ffn")
     runner.model = SimpleNamespace(
         get_experts_layer_indices=lambda: (2,),
         get_quantized_expert_weights=lambda: ([SimpleNamespace(layer_idx=2)], ""),
@@ -272,6 +274,7 @@ def independent_mega_runner(modules, monkeypatch):
         runtime, "expert_weight_signature", lambda layers, capacity: "weights"
     )
     runner = runtime.AsyncNPUFFNModelRunner.__new__(runtime.AsyncNPUFFNModelRunner)
+    runner.afd_config = AFDConfig(role="ffn")
     runner.__dict__.update(
         model=model,
         draft_model=None,
@@ -331,10 +334,12 @@ def test_removed_two_stream_options_are_rejected(modules, field):
 
 
 @pytest.mark.parametrize("mode", ["eager", "full"])
-@pytest.mark.parametrize("role", ["attention", "ffn"])
+@pytest.mark.parametrize(
+    ("role", "offset"), [("attention", None), ("attention", 0), ("ffn", None)]
+)
 @pytest.mark.parametrize("tokens,tp", [(65535, 1), (65536, 1), (65536, 2), (131072, 2)])
 def test_full_row_bound_precedes_hccl_creation(
-    modules, monkeypatch, mode, role, tokens, tp
+    modules, monkeypatch, mode, role, offset, tokens, tp
 ):  # long-test: negotiated mode gates the same pre-HCCL boundary on both roles
     group, connector_module, _ = modules
     order = []
@@ -359,7 +364,7 @@ def test_full_row_bound_precedes_hccl_creation(
     connector.__dict__.update(
         _initialized=False,
         extra_info=connector_module.AFDAsyncExtraInfo(),
-        afd_config=SimpleNamespace(host="localhost", port=1),
+        afd_config=SimpleNamespace(host="localhost", port=1, dp_rank_offset=offset),
         topology=SimpleNamespace(world_size=tp + 1),
         world_rank=rank,
         attn_size=tp,
@@ -394,7 +399,7 @@ def test_full_row_bound_precedes_hccl_creation(
     )
     monkeypatch.setattr(
         connector,
-        "_run_attention_graph_startup",
+        "_run_attention_startup",
         lambda: order.append("attention-warmup"),
     )
     if mode == "full" and tokens // tp > 65535:
@@ -407,7 +412,7 @@ def test_full_row_bound_precedes_hccl_creation(
         if mode == "full":
             expected.append("validated")
         expected.append("hccl")
-        if mode == "full" and role == "attention":
+        if role == "attention" and (mode == "full" or offset is not None):
             expected.append("attention-warmup")
         assert order == expected
 
@@ -604,7 +609,8 @@ def test_ffn_warmup_capture_order_and_failure_propagation(
     # Receiver readiness is intentionally not published by initialization.
 
 
-def test_attention_keeps_paired_warmup_and_waits_for_receiver(modules):
+@pytest.mark.parametrize("mode", ["eager", "full"])
+def test_attention_finishes_communication_before_opening(modules, mode):
     _, connector_module, _ = modules
     calls: list[str | tuple[str, str | int]] = []
     connector = connector_module.CAMAsyncAFDConnector.__new__(
@@ -616,6 +622,7 @@ def test_attention_keeps_paired_warmup_and_waits_for_receiver(modules):
         activation_dtype="bf16",
         topk=1,
         graph_startup=SimpleNamespace(
+            mode=mode,
             warmup_layer_id=2,
             phase=lambda stage: calls.append(stage),
             wait_service_ready=lambda: calls.append("service"),
@@ -625,8 +632,10 @@ def test_attention_keeps_paired_warmup_and_waits_for_receiver(modules):
         recv_ffn_output=lambda *a, **k: calls.append("receive"),
         wait_graph_device=lambda event: calls.append("device-done"),
     )
-    connector._run_attention_graph_startup()
-    assert calls == ["send", "receive", "device-done", "warmup", "captured", "service"]
+    connector._run_attention_startup()
+    assert calls == ["send", "receive", "device-done"] + (
+        ["warmup", "captured", "service"] if mode == "full" else []
+    )
 
 
 @pytest.fixture(params=["attention", "ffn"])

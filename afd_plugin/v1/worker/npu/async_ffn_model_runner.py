@@ -134,7 +134,21 @@ class AsyncNPUFFNModelRunner:
             decode_query_len,
         )
         set_mc2_mask(self.vllm_config, self.device)
-        loader = get_model_loader(self.vllm_config.load_config)
+        load_config = self.vllm_config.load_config
+        loader = get_model_loader(load_config)
+        if self.afd_config.ep_rank_offset is not None:
+            from vllm.model_executor.model_loader import DefaultModelLoader
+
+            from afd_plugin.model_executor.models.npu.deepseek_v4_cam_shard import (
+                CAMShardModelLoader,
+            )
+
+            if type(loader) is not DefaultModelLoader:
+                raise ValueError("FFN ep_rank_offset requires the default model loader")
+            topology = self.connector.topology
+            loader = CAMShardModelLoader(
+                load_config, topology.role_rank, topology.expert_per_rank
+            )
         with DeviceMemoryProfiler() as profiler:
             self.model = cast(
                 FFNModel,
@@ -331,6 +345,10 @@ class AsyncNPUFFNModelRunner:
             raise ValueError(
                 "layered GMM weights do not cover the remote MoE layer IDs"
             )
+        if self.afd_config.ep_rank_offset is not None and any(
+            layer.w13.shape[0] != self.connector.expert_per_rank for layer in layers
+        ):
+            raise ValueError("loaded FFN expert count differs from CAM placement")
         capacity = cam_receive_capacity()
         if self.connector.extra_info.ffn_mega_moe:
             self._mega_executor = AsyncCAMMegaExecutor(

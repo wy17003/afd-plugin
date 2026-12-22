@@ -23,6 +23,7 @@ from afd_plugin.compat.vllm import (
 from afd_plugin.config import parse_optional_afd_config
 from afd_plugin.validation import (
     afd_worker_qualname_for_platform_default,
+    validate_afd_world_size,
 )
 
 if TYPE_CHECKING:
@@ -91,6 +92,15 @@ def create_engine_config(
         # ### PATCH END: AFD ubatching all2all backend validation
 
     # ### PATCH START: AFD post-config setup
+    afd = parse_optional_afd_config(config)
+    if afd is not None and afd.role_rank_offset is not None:
+        # Here data_parallel_rank still denotes the service's first EngineCore.
+        # After spawn it denotes this worker's own DP rank.
+        if config.parallel_config.data_parallel_rank != 0 or headless:
+            raise ValueError(
+                "AFD rank offsets require a frontend owning native DP ranks starting at 0"
+            )
+        validate_afd_world_size(config, afd)
     if worker_cls_was_auto:
         _select_afd_worker_for_auto(config)
     # Preserve the actual backend before serializing the child config.

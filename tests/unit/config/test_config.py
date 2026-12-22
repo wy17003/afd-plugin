@@ -74,6 +74,25 @@ def test_parse_vllm_like_config_object():
     assert config.is_attention_server
 
 
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"dp_rank_offset": True},
+        {"dp_rank_offset": -1},
+        {"dp_rank_offset": 1.5},
+        {"dp_rank_offset": None},
+        {"dp_rank_offset": "0"},
+        {"ep_rank_offset": 0},
+        {"role": "ffn", "dp_rank_offset": 0},
+        {"dp_rank_offset": 0, "ep_rank_offset": 0},
+        {"connector": "CAMP2pAFDConnector", "dp_rank_offset": 0},
+    ],
+)
+def test_reject_invalid_service_offset(fields):
+    with pytest.raises(ValueError, match="offset"):
+        afd_config_from_mapping({"connector": "CAMAsyncAFDConnector", **fields})
+
+
 def test_compute_gate_on_attention_is_common_config():
     config = parse_afd_config(
         {
