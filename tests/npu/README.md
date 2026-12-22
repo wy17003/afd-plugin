@@ -5,6 +5,9 @@ Device tests run outside CI; CPU harness checks also
 run in the PR and merge unit-test jobs. Each entry states whether it needs a
 device, a multi-rank launch, or only a host Python environment.
 
+Temporary [A3 service recovery validation](recovery_a3/README.md) includes the
+full Push/Pull build, advanced execution evidence and deadline checks outside the PR gate.
+
 | File | Needs | Purpose |
 | --- | --- | --- |
 | `afd_async_precision.py` | torchrun, 2 or 4 ranks | Independent dispatch and weighted-combine reference |

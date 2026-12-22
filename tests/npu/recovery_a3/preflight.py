@@ -1,0 +1,94 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+"""检查实际加载的运行时、端点和完整 Push/Pull 入口。"""
+
+import ctypes
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+from importlib import metadata
+from importlib.util import find_spec
+from pathlib import Path
+
+import acl
+import setproctitle  # noqa: F401
+import torch
+import torch_npu  # noqa: F401
+
+from afd_plugin.compat.npu.ops import (
+    ensure_afd_async_ops_available,
+    ensure_push_graph_recovery_available,
+)
+from afd_plugin.v1.worker.npu.recovery_streams import ensure_host_queue_drained
+
+if not __debug__:
+    raise RuntimeError("预检不支持 python -O")
+expected = {
+    "vllm": "62d4bc3c7e33b1b6c906e233e6af2d3506c482ca",
+    "vllm-ascend": "7dcdb690caf879a17ab07382880d5773f5202e20",
+}
+for name in (*expected, "torch", "torch-npu", "vllm-afd-plugin"):
+    dist = metadata.distribution(name)
+    info = json.loads(dist.read_text("direct_url.json") or "{}")
+    rev = info.get("vcs_info", {}).get("commit_id")
+    if name in expected:
+        spec = find_spec(name.replace("-", "_"))
+        assert spec and spec.origin, name
+        source = Path(spec.origin).resolve().parents[1]
+        if (source / ".git").exists():
+            rev = subprocess.check_output(
+                ["git", "-C", str(source), "rev-parse", "HEAD"], text=True
+            ).strip()
+    print(name, dist.version, rev or "未提供源码提交号")
+    if name in expected and rev and rev != expected[name]:
+        raise RuntimeError(f"{name} 版本偏离固定基线: {rev}")
+assert {"afd", "afd_recovery"} <= {
+    e.name for e in metadata.distribution("vllm-afd-plugin").entry_points
+}
+assert callable(acl.rt.stream_abort)
+if sys.platform != "linux":
+    raise RuntimeError("A3 进程清理需要 Linux pidfd 支持")
+pidfd = os.pidfd_open(os.getpid())
+try:
+    signal.pidfd_send_signal(pidfd, 0)
+finally:
+    os.close(pidfd)
+assert torch.npu.is_available()
+assert torch.npu.device_count() == len(os.environ["AFD_E2E_DEVICES"].split(","))
+print("网卡及地址", os.environ["HCCL_SOCKET_IFNAME"], os.environ["HCCL_IF_IP"])
+with socket.socket() as s:
+    s.bind((os.environ["HCCL_IF_IP"], 0))
+sdk = Path(os.environ["ASCEND_CANN_PACKAGE_PATH"])
+versions = [p for p in (sdk / "version.cfg", sdk / "version.info") if p.is_file()]
+text = "\n".join(p.read_text(errors="replace") for p in versions)
+print(sdk, text[:500])
+if (
+    os.environ["CANN"] not in text
+    and sdk.resolve().name != "cann-" + os.environ["CANN"]
+):
+    raise RuntimeError(
+        "未从 CANN 实际目录或 version.cfg/info 确认目标版本，请核对基础镜像"
+    )
+ensure_host_queue_drained()
+ensure_afd_async_ops_available()
+ensure_push_graph_recovery_available()
+lib = ctypes.CDLL(os.environ["AFD_CUST_OPAPI_LIB_PATH"])
+for op in ("aclnnAfdMegaMoeComm", "aclnnAfdMegaMoePullNative"):
+    for symbol in (op, op + "GetWorkspaceSize"):
+        lib[symbol]
+for op in (
+    "afd_mega_pull_init",
+    "afd_mega_dispatch_send",
+    "afd_mega_combine_recv",
+    "afd_mega_moe_pull_workspace_size",
+    "afd_mega_moe_pull_native",
+):
+    print(getattr(torch.ops.afd_ascend, op))
+weights = json.loads(Path("/model/quant_model_description.json").read_bytes())
+types = {v for k, v in weights.items() if ".experts." in k and k.endswith(".weight")}
+if types != {"W4A8_DYNAMIC"} or str(weights.get("group_size", 0)) != "0":
+    raise RuntimeError("需要 per-channel W4A8_DYNAMIC")
+print("Push、Pull、图恢复和权重预检通过")
