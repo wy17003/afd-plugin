@@ -1,0 +1,267 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+"""AFD counterpart of vLLM's input-thread EngineCoreSentinel."""
+
+from __future__ import annotations
+
+from concurrent.futures import Future
+from functools import partial
+from queue import Queue
+from typing import TYPE_CHECKING, Any
+from uuid import UUID
+
+from vllm.v1.core.sched.interface import PauseState
+from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.engine import (
+    FT_STATUS_CALL_ID,
+    EngineCoreOutputs,
+    EngineCoreRequestType,
+    UtilityOutput,
+)
+from vllm.v1.fault_tolerance.utils import FaultToleranceRequest
+from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.request import RequestStatus
+from vllm.v1.serial_utils import UtilityResult
+
+from afd_plugin.v1.fault_tolerance import RECOVER
+from afd_plugin.v1.fault_tolerance.attention_output_queue import AFDAttentionOutputQueue
+from afd_plugin.v1.fault_tolerance.worker_control_channel import (
+    AFDWorkerControlChannel,
+    RecoverCommand,
+)
+
+if TYPE_CHECKING:
+    from vllm.v1.engine.core import EngineCoreProc
+
+
+class AFDAttentionInputQueue(Queue[tuple[EngineCoreRequestType, Any]]):
+    """Track requests at the input thread's final enqueue point."""
+
+    def __init__(self, output_queue: AFDAttentionOutputQueue) -> None:
+        super().__init__()
+        self.output_queue = output_queue
+
+    def put_nowait(self, item: tuple[EngineCoreRequestType, Any]) -> None:
+        kind, request = item
+        if kind == EngineCoreRequestType.ADD:
+            req, _ = request
+            if not self.output_queue.track(req.request_id, req.client_index):
+                return
+        elif kind == EngineCoreRequestType.ABORT:
+            self.output_queue.discard(request)
+        super().put_nowait(item)
+
+
+class AFDEngineCoreSentinel:
+    """Dispatch RECOVER immediately. Keep all scheduler work on the main loop."""
+
+    def __init__(
+        self,
+        engine: EngineCoreProc,
+        worker_pids: tuple[int, ...],
+        attention_output_queue: AFDAttentionOutputQueue | None,
+        replacement_id: str | None,
+    ) -> None:
+        self.engine = engine
+        self._ordered_finish = len(worker_pids) > 1 or (
+            attention_output_queue is not None
+            and not engine.vllm_config.model_config.enforce_eager
+        )
+        self.control = AFDWorkerControlChannel.bind(
+            engine.model_executor,
+            engine.engine_index,
+            worker_pids,
+            self._ordered_finish,
+        )
+        self._worker_count = len(worker_pids)
+        self.attention_output_queue = attention_output_queue
+        self._replacement_id = replacement_id
+        self._generation = 0
+        self._current: RecoverCommand | None = None
+        self._prepare_reply: Future[int] | None = None
+        self._paused = False
+        self._rebuilt = False
+        self._finished = False
+        if self._ordered_finish:
+            # Linearize admission at entry to the complete native step, never
+            # between execute_model and sample_tokens. PAUSED_ALL still permits
+            # native cleanup-only batches once the main loop has paused.
+            step = engine.step_fn
+
+            def gated_step() -> tuple[dict[int, EngineCoreOutputs], bool]:
+                if self._current is not None and not self._paused:
+                    return {}, False
+                return step()
+
+            engine.step_fn = gated_step
+
+    def shutdown(self) -> None:
+        """Release the worker control channel before executor teardown."""
+        self.control.close()
+
+    def rank(self) -> int:
+        return self.engine.engine_index
+
+    def _enqueue(self, client_idx: int, output: UtilityOutput) -> None:
+        batch = EngineCoreOutputs(
+            engine_index=self.engine.engine_index, utility_output=output
+        )
+        self.engine.output_queue.put_nowait((client_idx, batch))
+
+    def _push_status(self, command: RecoverCommand, phase: str) -> None:
+        # The recovery contract allows one API frontend, at index zero.
+        payload = self._status(command, phase)
+        self._enqueue(
+            0, UtilityOutput(FT_STATUS_CALL_ID, result=UtilityResult(payload))
+        )
+
+    def handle_command(self, client_idx: int, call_id: int, ft_args: dict) -> None:
+        # _invoke_utility_method handles futures, exceptions and exactly one
+        # terminal reply. ACCEPTED must never consume that utility call_id.
+        def start() -> Future[int]:
+            request = FaultToleranceRequest(**ft_args)
+            if request.instruction != RECOVER:
+                raise ValueError("unknown AFD recovery instruction")
+            generation = request.params["generation"]
+            deadline = request.params["deadline"]
+            if self._current is not None or generation != self._generation:
+                raise RuntimeError("stale or overlapping AFD recovery")
+            command = RecoverCommand(
+                str(UUID(request.request_id)),
+                generation,
+                self.engine.engine_index,
+                deadline,
+            )
+            command.remaining()
+            self._current = command
+            if self.attention_output_queue is not None:
+                self.attention_output_queue.close()
+
+            self._prepare_reply = self.control.recover(
+                command, partial(self._push_status, command, "ACCEPTED")
+            )
+            # The pin has no FT_PAUSE request type. This local utility is
+            # deferred by _wait_for_output until after the active step.
+            self.engine.input_queue.put_nowait(
+                (
+                    EngineCoreRequestType.UTILITY,
+                    (client_idx, FT_STATUS_CALL_ID, "afd_pause", ()),
+                )
+            )
+            return self._prepare_reply
+
+        self.engine._invoke_utility_method(
+            RECOVER, start, UtilityOutput(call_id), partial(self._enqueue, client_idx)
+        )
+
+    @staticmethod
+    def _status(command: RecoverCommand, phase: str) -> dict:
+        return {
+            "id": command.rank,
+            "status": phase,
+            "change_id": command.change_id,
+            "generation": command.generation,
+        }
+
+    def pause(self) -> dict:
+        command = self._current
+        if command is None or self._paused:
+            raise RuntimeError("no AFD recovery to pause")
+        if self.attention_output_queue is not None:
+            scheduler = self.engine.scheduler
+            scheduler.set_pause_state(PauseState.PAUSED_ALL)
+            scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+            while self.engine.batch_queue:
+                future, _, _ = self.engine.batch_queue.pop()
+                # Preserve KV completion metadata as in vLLM's
+                # _drain_batch_queue. Unexpected inference errors fail recovery.
+                output = future.result()
+                kv = output.kv_connector_output if output is not None else None
+                if kv is not None and not kv.is_empty():
+                    scheduler.update_from_output(
+                        SchedulerOutput.make_empty(),
+                        ModelRunnerOutput.with_kv_conn_output_only(kv),
+                    )
+        self._paused = True
+        return self._status(command, "PAUSED")
+
+    def _match(
+        self, change_id: str, generation: int, deadline: float
+    ) -> RecoverCommand:
+        command = RecoverCommand(
+            change_id, generation, self.engine.engine_index, deadline
+        )
+        if self._current != command or not self._paused:
+            raise RuntimeError("AFD recovery is stale or the loop did not pause")
+        command.remaining()
+        return command
+
+    def barrier(self, change_id: str, generation: int, deadline: float) -> int:
+        command = self._match(change_id, generation, deadline)
+        if self._prepare_reply is None or not self._prepare_reply.done():
+            raise RuntimeError("AFD worker is not prepared")
+        self._prepare_reply.result()
+        self._prepare_reply = None
+        # This utility runs on the engine loop after the last complete step.
+        # The FIFO broadcast follows all its execute and sample RPCs, even on
+        # ranks that did not return inference output.
+        if self._ordered_finish:
+            self._worker_rpc("finish_afd_execution", command)
+        self._finished = True
+        return command.rank
+
+    def _worker_rpc(
+        self, method: str, command: RecoverCommand, *args: str | int
+    ) -> int:
+        ranks = self.engine.model_executor.collective_rpc(
+            method,
+            args=(command.change_id, command.generation, *args, command.deadline),
+            timeout=command.remaining(),
+        )
+        command.remaining()
+        expected = (
+            [command.rank]
+            if self._worker_count == 1
+            else list(range(self._worker_count))
+        )
+        if ranks != expected or any(type(rank) is not int for rank in ranks):
+            raise RuntimeError(f"invalid AFD worker reply for {method}")
+        return command.rank
+
+    def rebuild(
+        self, change_id: str, generation: int, deadline: float, host: str, port: int
+    ) -> int:
+        command = self._match(change_id, generation, deadline)
+        if not self._finished:
+            raise RuntimeError("AFD worker is not prepared")
+        self._finished = False
+        rank = self._worker_rpc("rebuild_afd_group", command, host, port)
+        self._rebuilt = True
+        return rank
+
+    def resume(self, change_id: str, generation: int, deadline: float) -> int:
+        command = self._match(change_id, generation, deadline)
+        if not self._rebuilt:
+            raise RuntimeError("AFD group is not ready")
+        if self.attention_output_queue is not None:
+            self.engine.scheduler.set_pause_state(PauseState.UNPAUSED)
+            self.attention_output_queue.resume()
+        self._generation += 1
+        self._paused = self._rebuilt = False
+        self._current = None
+        self._push_status(command, "healthy")
+        return command.rank
+
+    def verify_replacement(
+        self, change_id: str, generation: int, deadline: float
+    ) -> int:
+        if (
+            change_id != self._replacement_id
+            or generation != self._generation
+            or self._current
+        ):
+            raise RuntimeError("unexpected AFD replacement")
+        command = RecoverCommand(
+            change_id, generation, self.engine.engine_index, deadline
+        )
+        return self._worker_rpc("verify_afd_replacement", command)

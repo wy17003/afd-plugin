@@ -266,6 +266,47 @@ Attention cleanup and reported two FFN shutdown warnings. Repeat this case with
 the wheel built from this PR to qualify the renamed bindings.
 [0.34 board report](https://github.com/GuangyuZhu04/afd-plugin/tree/a86faab99a4ba46537501b45d2131d79ff8b6d3f/docs/testing/ascend950_umdk_flash_v034_sas_fix_20261130)
 
+## Async CAM service recovery (local A3)
+
+The [recovery suite](recovery/test_async_cam_recovery_npu.py) uses an installed
+DeepSeek-V4-Flash ModelSlim W4A8 checkpoint, matching 910C operators (including
+MegaPull), Linux process titles and pidfds. It starts its own services and
+kills selected process groups. Run serially on dedicated devices, outside
+the four-device PR gate. See [fixed-slot recovery](../../docs/configuration.md#fixed-slot-recovery)
+for deployment constraints.
+
+| ID | DIEs | Checks |
+| --- | ---: | --- |
+| `cold-start` | 6 | Compare both Attention endpoints against native global DP numbering with the independent EP weight filter on and off. |
+| `push-eager` | 6 | TP1 streaming F1 replacement. |
+| `pull-eager` | 6 | TP1 MegaPull A1 replacement. |
+
+```bash
+export AFD_E2E_BACKEND=npu AFD_E2E_DEVICES=0,1,2,3,4,5,6,7
+export AFD_NPU_E2E_MODEL=/path/to/DeepSeek-V4-Flash-W4A8
+export HCCL_SOCKET_IFNAME=eth0 HCCL_IF_IP='<local-communication-ip>'
+python -m pytest -q -s tests/e2e/recovery
+# Or select one case:
+python -m pytest -q -s 'tests/e2e/recovery/test_async_cam_recovery_npu.py::test_async_cam_recovery[push-eager]'
+```
+
+TP1 uses the first six devices. Assign devices in A0, A1,
+F0, F1 order, ascending within each service. Each Attention owns one DP
+replica; each FFN owns two EP ranks. Reserve four consecutive API ports,
+the same ports plus 10000 for DP RPC and three consecutive AFD Store ports.
+Use the common port overrides above. For a host preview use the
+[inspection command](#inspecting-cases-and-host-integration-tests) with
+`tests.e2e.recovery.cases`, the desired ID, `--device-backend npu` and the
+corresponding devices.
+
+Keep `run.json` and the per-stage launches, logs, identity records, topology
+targets, status and responses under the pytest temporary directory. Successful
+rounds require unchanged survivor identities and identical text, token IDs
+and finish reasons against cold start. Interrupted streams must end in
+`abort` and `[DONE]`. The responses do not prove request-time replay, byte-identical weights or native
+group identity. See [operator cancellation](../npu/README.md#push-receive-cancellation)
+for the separate two-device checks.
+
 ## DSV4 Flash sync CAMP2P concurrent requests (local, 4, 8, or 16 NPUs)
 
 Three local-only scenarios run DeepSeek-V4-Flash over synchronous

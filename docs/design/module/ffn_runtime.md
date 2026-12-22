@@ -590,6 +590,17 @@ by [execution platforms](execution_platforms.md).
 
 ## Failure propagation and shutdown
 
+During [NPU worker recovery](execution_platforms.md#npu-worker-recovery)
+the eager receiver records its own stream. A cancelled Push receive exits
+before using the returned metadata or sending expert output. The control
+thread joins the receiver under the original deadline while keeping the old
+session open. Unrelated device and receiver errors still fail the round.
+After successful local group retirement the worker refreshes the runner's
+session and starts one new receiver before verifying traffic. For MegaPull
+the runner keeps the loaded expert weights and binds the existing Mega
+executor to the new communication tensor and group name. It checks for a
+stop before each fused launch.
+
 `execute_model()` on either worker raises immediately if the native scheduler
 tries to drive FFN work. The runner also rejects a normal execution call that
 lacks its connector metadata/work item.
@@ -597,7 +608,6 @@ lacks its connector metadata/work item.
 The daemon catches failures, stores the original exception, logs it, and makes
 the error visible through `raise_ffn_loop_error_if_any()`. Re-entering startup
 or completing shutdown therefore surfaces an earlier background failure.
-
 CUDA shutdown ordering is:
 
 ```text

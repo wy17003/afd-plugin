@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from afd_plugin.connectors.npu.async_cam_runtime.cam_v2_a5_pd_session import (
         CamV2A5PDSession,
     )
+    from afd_plugin.v1.worker.npu.recovery import AFDRecoveryState
 
 
 logger = init_logger(__name__)
@@ -62,6 +63,7 @@ class AsyncNPUFFNModelRunner:
     _compute_backend: FFNComputeBackend | None = None
     _startup_error: Exception | None = None
     effective_mode: Literal["eager", "full"] = "eager"
+    afd_recovery: AFDRecoveryState | None = None
 
     def __init__(
         self,
@@ -101,6 +103,17 @@ class AsyncNPUFFNModelRunner:
             raise ValueError("model parameter size must be nonnegative")
         self.model = model
         self.model_memory_usage = parameter_bytes
+
+    def rebind_afd_session(self) -> None:
+        """Re-arm the eager loop after the old receiver has exited."""
+        if self.effective_mode != "eager" or self._is_shutdown:
+            raise RuntimeError("AFD recovery requires a live eager runner")
+        self.session = self.connector.ffn_session()
+        # Same slot: retain the model and executor. The native Pull backend
+        # binds the replacement window and group; Push uses the live session.
+        self._require_built_backend().start(self.connector)
+        self._first_step = True
+        self._graph_receiver_exited = False
 
     def mark_receiver_exited(self) -> None:
         """Allow release only after the owner joined a successful receive loop."""
@@ -241,6 +254,8 @@ class AsyncNPUFFNModelRunner:
             signature = self._compute_backend.build(
                 self.model, self.draft_model, self.connector, self.layer_ids
             )
+            if self.afd_recovery is not None:
+                self._compute_backend.bind_recovery(self.afd_recovery.check_running)
             if (
                 self._compute_backend.requires_service_start
                 and self.device.type == "npu"

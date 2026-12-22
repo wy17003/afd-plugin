@@ -117,6 +117,10 @@ class FFNComputeBackend(Protocol):
         """
         ...
 
+    def bind_recovery(self, check_running: Callable[[], None]) -> None:
+        """Fence each transaction against cancellation of the live session."""
+        ...
+
     def start(self, connector: CAMAsyncAFDConnector) -> None:
         """Bind communication resources after connector initialization."""
         ...
@@ -549,6 +553,9 @@ class MegaFFNServiceBackend:
     def requires_service_start(self) -> bool:
         return self._persistent_pd
 
+    def bind_recovery(self, check_running: Callable[[], None]) -> None:
+        raise ValueError("Persistent MegaFFN does not support AFD recovery")
+
     def start(self, connector: CAMAsyncAFDConnector) -> None:
         if self._failure is not None:
             raise RuntimeError(
@@ -755,6 +762,7 @@ class CamV2ComputeBackend:
     """
 
     _fixed_capacity_ffn = False
+    _check_running: Callable[[], None] | None = None
 
     def __init__(
         self,
@@ -902,6 +910,13 @@ class CamV2ComputeBackend:
         self._signature = self._afd_async_executor.signature
         return self._signature
 
+    def bind_recovery(self, check_running: Callable[[], None]) -> None:
+        # The session stops new transfers. Fence compute separately: one
+        # receiver step may execute several transactions before returning.
+        if self._mega_executor is None and self._layered_executor is None:
+            raise ValueError("AFD recovery requires a compact Push or Pull executor")
+        self._check_running = check_running
+
     def start(self, connector: CAMAsyncAFDConnector) -> None:
         if self._mega_executor is not None:
             assert connector.comm_args is not None
@@ -927,6 +942,8 @@ class CamV2ComputeBackend:
         on_output: Callable[[torch.Tensor], None] | None = None,
     ) -> FFNTransaction:
         if self._mega_executor is not None:
+            if self._check_running is not None:
+                self._check_running()
             return FFNTransaction(self._mega_executor(), None)
         if self._afd_async_executor is not None:
             executor = self._afd_async_executor
@@ -975,6 +992,8 @@ class CamV2ComputeBackend:
         if on_payload is not None:
             # A partial capture may already reference the received buffers.
             on_payload(payload)
+        if self._check_running is not None:
+            self._check_running()
         states = cast("AFDAsyncTransferState", payload.context.states)
         assert states.token_nums_rankid_layeridx is not None
         assert states.group_list is not None
@@ -989,6 +1008,8 @@ class CamV2ComputeBackend:
         if on_output is not None:
             # The capture pool must own the result before Combine-Send runs.
             on_output(output)
+        if self._check_running is not None:
+            self._check_running()
         self._connector.send_ffn_output(output, payload.context)
         return FFNTransaction(output, payload)
 

@@ -82,23 +82,11 @@ two Attention and two FFN services, native vLLM fault
 tolerance disabled, and no DBO or ubatching. TP1 supports local `uni` or
 `mp` executors. FFN remains TP1 with EP.
 
-For experimental multi-TP Attention use AsyncPush, a complete local TP
-domain per EngineCore, `--distributed-executor-backend mp` and
-`--no-async-scheduling`. Disable PP, CP, SP MoE, speculation and KV transfer.
-Set `connector_extra_config.attn_ranks_per_dp` to the Attention TP width on
-both roles. The Attention offset counts DP replicas, not devices:
-`CAM rank = (dp_rank_offset + local DP rank) × TP + TP rank`.
+Use TP1, synchronous scheduling, no PP, CP, SP, speculation or KV transfer.
 Keep offsets, widths and global role totals fixed on restart.
 The launcher owns membership, validates full rank coverage and serializes rounds.
 
-For experimental A3 DeepSeek-V4-Flash ModelSlim W4A8 graph recovery,
-use AsyncPush with `dynamicQuant=1`, A TP1 or TP2 and F TP1 with EP.
-Set compilation mode 0 and graph mode FULL on both roles. Attention also
-accepts FULL_DECODE_ONLY (the native DSV4 resolution of FULL). Use the same
-synchronous scheduling and parallelism restrictions as multi-TP, including
-on TP1. Disable prefix caching, LoRA, EPLB and FlashComm/SP. Reserve time
-for replacement startup and all graph buckets within the control timeout.
-Use identical rebuilt extension and vendor packages on all participants.
+Use synchronous eager execution on both roles during recovery.
 
 Restrict access to `/afd/topology` and `/afd/changes/` to Motor at the
 network or proxy boundary. The plugin does not authenticate these routes
@@ -108,12 +96,14 @@ On independently numbered Async CAM services, opting in also selects the
 [connector recovery protocol](design/module/connector_contracts.md#cam-session-recovery).
 Set `ffn_mega_moe=false` for AsyncPush or `true` for MegaPull in
 `connector_extra_config` on all four services. Eager Push synchronizes receives
-before consuming metadata. Graph Push uses a device-side empty transaction. Pull uses the STOP field in the session state. Use direct NPU launch (`TASK_QUEUE_ENABLE=0`) for recovery.
+before consuming metadata.
+Pull uses the STOP field in the session state. Use direct NPU launch (`TASK_QUEUE_ENABLE=0`) for recovery.
 Each survivor needs memory for two independent HCCL windows. Use the same
 recovery protocol revision on all services: every rank, including replacements,
 must validate its new window before any survivor retires the old group. Before resuming
 traffic, each Attention rank must complete a round trip through every FFN
-rank with finite results within the recovery deadline.
+rank with finite results within the recovery deadline. See the
+[local E2E suite](../tests/e2e/README.md#async-cam-service-recovery-local-a3).
 
 Pause group traffic and identify all failed slots before submitting a round.
 For one failed service or an experimental pair, confirm **all** failed process
@@ -127,8 +117,8 @@ each survivor with **only its own assignment**, for example:
   "target": {
     "host": "a0",
     "port": 12502,
-    "num_attention_ranks": 3,
-    "num_ffn_ranks": 3,
+    "num_attention_ranks": 2,
+    "num_ffn_ranks": 4,
     "dp_rank_offset": 0
   }
 }
