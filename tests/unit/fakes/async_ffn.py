@@ -80,14 +80,12 @@ def load_async_modules(monkeypatch):
     stub("vllm.forward_context")
     load_host_module(monkeypatch, "afd_plugin.connectors.metadata")
     load_host_module(monkeypatch, "afd_plugin.connectors.base")
-    load_host_module(monkeypatch, "afd_plugin.connectors.npu.async_cam_runtime.backend")
     load_host_module(
         monkeypatch, "afd_plugin.connectors.npu.async_cam_runtime.compact_payload"
     )
     load_host_module(monkeypatch, "afd_plugin.connectors.npu.async_cam_runtime.io_log")
-    load_host_module(
-        monkeypatch, "afd_plugin.connectors.npu.async_cam_runtime.async_cam_session"
-    )
+    # Don't reload the CPU-safe session and backend contracts: the worker
+    # checks the exact exception and session types raised by the connector.
     # These modules capture torch at import time. Scope their module entries
     # and parent attributes to the same fixture as the substituted runtime.
     load_host_module(

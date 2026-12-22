@@ -7,6 +7,7 @@
 namespace AfdMegaComm {
 using namespace AscendC;
 using Cam::Pull::Fence;
+constexpr int64_t PULL_CANCELLED = -10;
 
 // Publish only to the local A window. Statistics retain the existing Combine prefix layout.
 __aicore__ inline void Publish(GM_ADDR x, GM_ADDR ids, GM_ADDR state,
@@ -168,7 +169,8 @@ __aicore__ inline bool WaitCombine(GM_ADDR state, const Cam::AfdMegaMoeCommTilin
     const auto local = Cam::Pull::Window(c[7], c[7]);
     if (GetBlockIdx() == 0) while (true) {
         auto error = control.ReadState(Cam::Pull::FAILURE);
-        if (!error) error = control.Read(local + layout.header + Cam::Pull::ERROR * Cam::Pull::ALIGNMENT);
+        if (error) break;
+        error = control.Read(local + layout.header + Cam::Pull::ERROR * Cam::Pull::ALIGNMENT);
         bool ready = true;
         for (uint32_t f = 0; f < c[4]; ++f) {
             if (!error) error = control.Read(local + layout.errors + f * Cam::Pull::ALIGNMENT);
@@ -179,6 +181,10 @@ __aicore__ inline bool WaitCombine(GM_ADDR state, const Cam::AfdMegaMoeCommTilin
             break;
         }
         if (ready) break;
+        if (control.ReadState(Cam::Pull::STOP)) {
+            control.WriteState(Cam::Pull::FAILURE, PULL_CANCELLED);
+            break;
+        }
     }
     SyncAll<true>();
     return !control.ReadState(Cam::Pull::FAILURE);
@@ -288,11 +294,14 @@ extern "C" __global__ __aicore__ void afd_mega_moe_comm(
         {
             Cam::Pull::Transport transport(state, shape, c[7], t.aivNum, pipe);
             SyncAll<true>();
-            if (transport.ReadState(Cam::Pull::FAILURE)) {}
-            else if (c[0] == 0) transport.Initialize();
-            else if (c[0] == 1) Publish(x, ids, state, t, pipe, transport, layout);
-            else if (c[0] == 4 && WaitCombine(state, t, layout, transport)) {
-                Combine(ids, probabilities, combined, t, layout, pipe);
+            // All lanes enter the same barrier even if lane zero publishes a cancellation.
+            if (c[0] == 4) {
+                if (WaitCombine(state, t, layout, transport)) {
+                    Combine(ids, probabilities, combined, t, layout, pipe);
+                }
+            } else if (!transport.ReadState(Cam::Pull::FAILURE)) {
+                if (c[0] == 0) transport.Initialize();
+                else if (c[0] == 1) Publish(x, ids, state, t, pipe, transport, layout);
             }
         }
         SyncAll<true>();

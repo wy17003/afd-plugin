@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from datetime import timedelta
 from typing import Any
@@ -69,6 +70,7 @@ def init_afd_process_group(
     timeout: timedelta,
     pg_options: Any | None = None,
     store_callback: Callable[[Store], None] | None = None,
+    deadline: float | None = None,
 ) -> ProcessGroup:
     """Create a plugin-owned process group without patching vLLM source.
 
@@ -77,17 +79,27 @@ def init_afd_process_group(
     unavailable.
     """
 
+    def remaining_timeout() -> timedelta:
+        if deadline is None:
+            return timeout
+        remaining = timedelta(seconds=deadline - time.monotonic())
+        if remaining <= timedelta(0):
+            raise TimeoutError("AFD process group deadline expired")
+        return min(timeout, remaining)
+
     rendezvous_iterator = rendezvous(
         init_method,
         rank,
         world_size,
-        timeout=timeout,
+        timeout=remaining_timeout(),
     )
     store, rank, world_size = next(rendezvous_iterator)
-    store.set_timeout(timeout)
+    store.set_timeout(remaining_timeout())
     prefixed_store = PrefixStore(group_name, store)
     if store_callback is not None:
         store_callback(prefixed_store)
+        if deadline is not None:
+            store.set_timeout(remaining_timeout())
     backend_value = Backend(backend) if backend else Backend("undefined")
     pg_options_param_name = (
         "backend_options" if is_torch_equal_or_newer("2.6.0") else "pg_options"
@@ -101,7 +113,7 @@ def init_afd_process_group(
         prefixed_store,
         group_name=group_name,
         **{pg_options_param_name: pg_options},
-        timeout=timeout,
+        timeout=remaining_timeout(),
     )
 
     group_ranks = {i: i for i in range(world_size)}
