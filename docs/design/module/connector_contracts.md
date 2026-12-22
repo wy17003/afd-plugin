@@ -77,6 +77,7 @@ native vLLM DBO retains scheduling and microbatch ownership.
 | Ascend CAMP2P | [`npu/camp2p/connector.py`](../../../afd_plugin/connectors/npu/camp2p/connector.py) | [`test_camp2p_connector.py`](../../../tests/unit/connectors/test_camp2p_connector.py), [`test_camp2p_token_ids.py`](../../../tests/unit/connectors/test_camp2p_token_ids.py), [`test_external_routing.py`](../../../tests/unit/connectors/test_external_routing.py), [DeepSeek-V2-Lite E2E](../../../tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py) |
 | Ascend CAM async | [`npu/async_cam.py`](../../../afd_plugin/connectors/npu/async_cam.py), [`Push/Pull sessions`](../../../afd_plugin/connectors/npu/async_cam_runtime/async_cam_session.py) | [Connector unit tests](../../../tests/unit/connectors/test_async_cam_connector.py), [CAM host contracts](../../../tests/unit/connectors/npu/test_async_cam.py), [fused routing device test](../../../tests/npu/test_async_cam_connector.py), [`test_async_cam_npu.py`](../../../tests/e2e/models/deepseek_v4_flash/test_async_cam_npu.py) |
 | Ascend Mega (A5) | [`npu/async_mega/`](../../../afd_plugin/connectors/npu/async_mega/) | [`test_connector.py`](../../../tests/unit/connectors/npu/async_mega/test_connector.py), [`test_dispatch.py`](../../../tests/unit/connectors/npu/async_mega/test_dispatch.py), [`test_mega_remote.py`](../../../tests/unit/connectors/npu/async_mega/test_mega_remote.py), [`test_mega_topology.py`](../../../tests/unit/connectors/npu/test_mega_topology.py) |
+| [CAM session recovery](#cam-session-recovery) | [Window inspection](../../../afd_plugin/connectors/npu/async_cam_runtime/async_cam_window.py), [phase synchronization](../../../afd_plugin/connectors/npu/async_cam_runtime/async_cam_startup.py) | [Window tests](../../../tests/unit/connectors/npu/async_cam_runtime/test_async_cam_window.py), [startup tests](../../../tests/unit/connectors/npu/test_async_cam_startup.py), [connector tests](../../../tests/unit/connectors/npu/test_async_cam.py) |
 | Process-group construction | [`afd_process_group.py`](../../../afd_plugin/distributed/afd_process_group.py) | Connector initialization tests plus platform E2E paths |
 
 ## Factory and construction
@@ -389,6 +390,120 @@ The input-ID cache still records shapes when graphs are enabled, including
 eager fallback shapes; it does not yet share the hidden-state retention policy.
 See [`test_p2p_connector.py`](../../../tests/unit/connectors/test_p2p_connector.py)
 for capture-address reuse and eager-cache regression coverage.
+
+## CAM session recovery
+
+An explicit [recovery configuration](../../configuration.md#fixed-slot-recovery)
+selects eager or graph AsyncPush, or TP1 eager MegaPull. Multi-TP Attention requires
+AsyncPush on both roles; Pull's local cancellation exception could skip
+a peer's pending collective. The opt-in applies to
+all ranks in the same world. Independently numbered Attention services also
+run a startup transfer on a cold start. A replacement defers its probe until
+the receiver is running on every FFN rank.
+
+### AsyncPush cancellation
+
+Push recovery sessions select the
+[native cancellation protocol](../npu/cam_async_routed_ops.md#push-receive-cancellation)
+explicitly, so an ordinary one-element placeholder is never polled.
+
+The [worker](execution_platforms.md#npu-worker-recovery) stops admission before
+issuing a pinned host-to-device copy of one into the first 32-bit word of
+`comm_args` on a dedicated stream. The session retains the source, stream
+and destination through device synchronization. Every admitted native call
+leaves its submission scope before the worker can complete preparation.
+Eager FFN waits for receive completion in that scope and rejects cancelled results
+before reading any metadata. Attention still records a refused dispatch in
+its stage FIFO and consumes the matching combine with a zero result of the
+expected shape. The worker discards this output.
+
+Graph Push reuses the same Store phases. Negotiation checks the recovery
+mode and vendor capability before any warmup. A survivor releases its old
+graphs while the old communicator and cancellation tensor are live, before
+publishing the existing candidate acknowledgement. A replacement has no old
+graph. After installing the new group, both paths perform the same striped
+warmup; its busiest destination has to fit in one receive chunk per TP domain.
+The existing captured barrier covers F capture only. F enqueues its receiver,
+then publishes service. A performs native capture and verifies real graph
+dispatch before the final all-FFN probe. The probe never repeats startup
+barriers. No graph-specific Store barrier or controller RPC is required.
+
+### MegaPull cancellation
+
+The same dedicated copy writes one to the existing 64-bit STOP word at
+index 104 of the Pull state. Idle FFN selection already reads STOP. On
+Attention, lane zero checks STOP while waiting for combine flags. It
+publishes status `-10` before the shared barrier. Only the fenced local
+session treats this status as cancellation. The worker also stops further
+Mega launches and aborts busy streams. A surviving FFN does not consult
+the old Store during normal recovery-enabled polling. The quiet/drain
+handshake still applies to ordinary shutdown.
+
+### Rebuild and verification
+
+Survivors use the original deadline for a fresh Store, startup negotiation,
+process group and verification. The group name includes the change UUID.
+The HCCL backend supplies the communicator name for operators and for the
+[local window query](../../../afd_plugin/connectors/npu/async_cam_runtime/async_cam_window.py).
+Before creating the new group, each rank publishes a quiescence record on
+the new Store under the change UUID and session nonce. A survivor can enter
+this handshake only through rebuild after device synchronization and local
+engine preparation. It reports its old session epoch. A replacement reports
+no old session; the launcher has already confirmed all failed process trees
+exited. Several ranks, including an entire role, can report replacement in
+one round. The remaining ranks have to agree on one nonzero old epoch.
+An all-replacement world has no such epoch and uses cold startup instead.
+With unchanged numbering this accounts for the host state of each slot.
+Missing records, inconsistent survivor epochs or timeout prevent retirement.
+The replacement record is not an acknowledgement from the failed device.
+Neither Store phase controls the lifetime of a mapping owned by a killed
+process. Local range checks cannot detect reuse of a peer's backing memory.
+The [Push cancellation contract](../npu/cam_async_routed_ops.md#push-receive-cancellation)
+describes the transport guarantees needed before qualifying device reuse.
+
+The replacement's `store_connected` log identifies its UUID and rank on
+entry to the Store callback, before negotiation. This distinguishes a
+partial join from a launch failure even if the API never starts. It does
+not imply candidate readiness. Survivor logs identify the change UUID,
+CAM rank and old session epoch.
+The connector uses the vLLM logger hierarchy so the normal INFO events and
+the retained-window WARNING reach the same worker log. Capture at INFO for
+retirement validation; a missing event is incomplete evidence.
+`prepared` follows local synchronization and a valid old window query.
+`destroying` records the attempted retirement after the handshake, and
+`released` follows successful destruction and session release. A join failure
+before retirement emits `retained`. These markers describe host control flow;
+they do not establish the completion time of remote device writes.
+
+Each survivor holds both groups until it has two valid disjoint ranges.
+After local session initialization and window validation, every rank,
+including every replacement rank, publishes `candidate` on the new Store.
+The barrier uses the original deadline. Quiescence alone does not authorize
+destruction: a failed window query or a missing candidate keeps the old
+groups on all survivors. The recovery transport signature includes
+`candidate_v1` to reject peers that would skip this barrier.
+Each survivor then destroys its own old group once and releases the old session after
+successful retirement. A replacement only joins the new group. A failed or
+late operation retains the outstanding resources and its local stage.
+Neither a duplicate command nor shutdown retries an uncertain destruction.
+
+Each FFN rank starts its receiver, announces service readiness on the new
+Store and enters `phase("probe", deadline)`. Once all receivers are ready,
+each Attention rank dispatches to every FFN rank and waits for the device
+event after combine receive. It then joins the same phase. All ranks wait
+for every `ready` marker under the new session nonce before serving traffic.
+For graph recovery, FFN serves immediately after enqueue but withholds its
+probe marker until all Attention probe markers exist. Attention publishes
+first, so this reuses the same keys without a second barrier. The startup
+object latches the first local failure and wakes local waiters before any
+Store write. The shared error uses first-writer semantics; the per-rank
+signal remains for older peers. Neither peer errors nor broken Store reads
+are echoed back. Publication and cancellation failures are secondary errors.
+Transfer errors, non-finite outputs and expired deadlines fail the probe.
+The finite check runs only during recovery-enabled startup and verification.
+Failure at verification leaves admission closed; it cannot restore a retired
+group. Mapping lifetime after peer failure remains a transport and driver
+dependency; the candidate phase covers participating ranks only.
 
 ## Failure behavior
 
