@@ -90,11 +90,11 @@ contract. File-level entries deliberately resolve mixed directories.
 | [FFN runtime](ffn_runtime.md) | `afd_plugin/ffn_faas/**`, `afd_plugin/v1/worker/ffn_metadata.py`, `afd_plugin/v1/worker/ffn_model_runner.py`, `afd_plugin/v1/worker/ffn_routed_experts_model_runner.py`, `afd_plugin/v1/worker/ffn_worker.py`, `afd_plugin/v1/worker/npu/ffn_model_runner.py`, `afd_plugin/v1/worker/npu/async_ffn_model_runner.py`, `afd_plugin/v1/worker/npu/async_mega_ffn_model_runner.py`, `afd_plugin/v1/worker/npu/ffn_worker.py` |
 | [Connector contracts](connector_contracts.md) | `afd_plugin/connectors/**/*.py`, `afd_plugin/connectors/npu/bin/**`, `afd_plugin/distributed/**/*.py` |
 | [Model integration](model_integration.md) | `afd_plugin/model_executor/**/*.py` (including [CAM FFN shard placement](../../../afd_plugin/model_executor/models/npu/deepseek_v4_cam_shard.py)), `afd_plugin/forward_context.py` |
-| [Execution platforms](execution_platforms.md) | `afd_plugin/compat/profiler.py`, `afd_plugin/compat/npu/forward_context.py`, `afd_plugin/compat/npu/ops.py`, `afd_plugin/compat/npu/profiler.py`, `afd_plugin/v1/worker/cuda_graph.py`, `afd_plugin/v1/worker/dbo.py`, `afd_plugin/v1/worker/npu/mla_graph.py`, `afd_plugin/v1/worker/npu/ubatch_runner.py`, `csrc/**`, `setup.py`, `MANIFEST.in` |
+| [Execution platforms](execution_platforms.md) | `afd_plugin/compat/profiler.py`, `afd_plugin/compat/npu/forward_context.py`, `afd_plugin/compat/npu/ops.py`, `afd_plugin/compat/npu/profiler.py`, `afd_plugin/v1/worker/cuda_graph.py`, `afd_plugin/v1/worker/dbo.py`, `afd_plugin/v1/worker/npu/mla_graph.py`, `afd_plugin/v1/worker/npu/ubatch_runner.py`, `csrc/**` (including [Push receive cancellation](../npu/cam_async_routed_ops.md#push-receive-cancellation)), `setup.py`, `MANIFEST.in` |
 | [Compatibility and patches](compatibility_and_patches.md) | `afd_plugin/compat/__init__.py`, `afd_plugin/compat/vllm.py`, `afd_plugin/compat/npu/__init__.py`, `afd_plugin/compat/npu/feature_validation.py`, `afd_plugin/compat/npu/routing_ids.py`, `afd_plugin/compat/npu/runtime.py`, `afd_plugin/compat/npu/runtime_config.py`, `afd_plugin/compat/patches/**/*.py` |
 
 The routing inventory covers runtime and package code under `afd_plugin/**`,
-native sources under `csrc/**`, and packaging files that affect shipped
+native sources under `csrc/**` (including [Push receive cancellation](../npu/cam_async_routed_ops.md#push-receive-cancellation)), and packaging files that affect shipped
 artifacts. Tests, development tools, recipes, generated files, user guides,
 and design documents are outside the production ownership inventory.
 The repository-level test contract is owned separately by
@@ -130,7 +130,7 @@ The following invariants are normative and enforced automatically by
 `tools/pre_commit/check_docs.py` and `tests/unit/package/test_docs_contracts.py`:
 
 - `INDEX-INV-001`: Every shipped production file (`afd_plugin/**/*.py`,
-  `csrc/**`, `setup.py`, `MANIFEST.in`, `pyproject.toml`) MUST be owned by
+  `csrc/**` (including [Push receive cancellation](../npu/cam_async_routed_ops.md#push-receive-cancellation)), `setup.py`, `MANIFEST.in`, `pyproject.toml`) MUST be owned by
   exactly one `docs/design/module/*.md` document via `primary_code_paths`, and
   the production path routing table in this index MUST match those frontmatter
   declarations.
