@@ -15,6 +15,8 @@ primary_code_paths:
   - "afd_plugin/v1/worker/cuda_graph.py"
   - "afd_plugin/v1/worker/dbo.py"
   - "afd_plugin/v1/worker/npu/mla_graph.py"
+  - "afd_plugin/v1/worker/npu/recovery.py"
+  - "afd_plugin/v1/worker/npu/recovery_streams.py"
   - "afd_plugin/v1/worker/npu/ubatch_runner.py"
   - "csrc/**"
   - "setup.py"
@@ -39,6 +41,8 @@ validation_paths:
   - "tests/unit/v1/worker/test_dbo.py"
   - "tests/unit/v1/worker/test_model_runner_v2.py"
   - "tests/unit/v1/worker/test_npu_mla_graph.py"
+  - "tests/unit/v1/worker/npu/test_recovery.py"
+  - "tests/unit/v1/worker/npu/test_recovery_streams.py"
   - "tests/unit/v1/worker/test_npu_runtime.py"
   - "tests/unit/v1/worker/test_npu_model_runner_v2.py"
   - "tests/unit/connectors/npu/async_cam_runtime/test_async_cam_dbo.py"
@@ -72,6 +76,72 @@ limits and validation evidence live in the [support reference](../../support.md)
 [Attention](attention_runtime.md) and [FFN](ffn_runtime.md) retain role
 lifecycle orchestration; [connector contracts](connector_contracts.md) retain
 transport and topology semantics.
+
+## NPU worker recovery
+
+The [worker control channel](plugin_boundary.md#engine-recovery-control)
+binds a separate [recovery state](../../../afd_plugin/v1/worker/npu/recovery.py)
+to each explicitly enabled Async CAM worker before serving. Binding checks the
+local DP rank, session and connector capabilities, and direct device launch.
+The [Async CAM connector](connector_contracts.md#cam-session-recovery) implements
+the host contract. The [native Push receivers](../npu/cam_async_routed_ops.md#push-receive-cancellation)
+check cancellation after an unsuccessful scan. All vector cores reach the
+same barrier even when some skip their rows. The
+[stream adapter](../../../afd_plugin/v1/worker/npu/recovery_streams.py)
+requires `torch_npu.npu.get_task_queue_enable()` to return zero. An enabled
+host queue could post old operations after a stream abort. Recovery leaves
+this setting unchanged.
+
+The worker calls `session.stop_submitting()` before
+acknowledging acceptance. Before issuing cancellation it emits the
+`afd.worker.cancel` Python audit event (change UUID, local EngineCore rank,
+monotonic deadline) and rechecks the deadline. A delayed control thread
+cannot issue a late copy or report preparation after expiry.
+The session's `issue_cancel_copy()` starts an
+asynchronous write and returns its dedicated stream.
+
+On eager TP1, Prepare also fences model execution, aborts each distinct busy or
+unconfirmed execution stream except the cancellation stream and finishes
+inline. With graph Attention or multiple Attention ranks, Prepare leaves already broadcast
+model work runnable, even when cancellation fails locally. It never aborts
+execution or HCCL streams. Only the ordered `finish_afd_execution` RPC
+fences the Worker. No control thread issues a compensating collective.
+The `afd.worker.tp` audit event exposes the phase, change ID and Worker at
+binding, successful device sync and session verification for A3 diagnostics.
+
+Graph workers never abort streams. FFN fences each replay, drains the admitted
+prefix of its batch and joins the receiver before reporting preparation.
+A graph-capable Attention step follows the ordered path even on native eager
+fallback. The worker supplies a local graph release callback inside rebuild;
+the connector invokes it after window validation and before candidate publication.
+A new-session watcher can cancel blocked CAM waits on shared failure or timeout;
+it never releases resources. It exits before successful admission.
+Replacement Attention reports profile, KV allocation and compilation failures
+to the joined session even before the Sentinel binds. At final graph admission
+the Worker rechecks the session, command, generation, receiver and deadline
+under the same local lock used to record receiver failures. Only then can the
+connector admit normal close or another rebuild and the Worker emit `verified`.
+This is a local commit, not an atomic cluster-wide transition.
+
+Both paths wait for producers to leave, require
+`session.wait_submissions_stopped(deadline)` to return true and recheck
+direct launch. After [Attention output waits](attention_runtime.md#failure-and-cleanup-behavior)
+or the [FFN receiver](ffn_runtime.md#failure-propagation-and-shutdown) exit,
+the worker synchronizes its device once. Preparation remains invalid until
+the original deadline, command, generation and session have been checked
+again. Blocking operations run outside the per-worker condition.
+
+A rebuild consumes preparation before calling
+`connector.rebuild_session(change_id, host, port, deadline)`. Success requires
+a distinct session and explicit confirmation of old-group retirement.
+After rebinding the runner, `verify_session(change_id, deadline)` confirms
+traffic on the new group. A replacement performs only verification. A
+failed round keeps its command and failure stage, preventing another
+attempt to retire the same resources. The
+[worker tests](../../../tests/unit/v1/worker/npu/test_recovery.py) and
+[stream tests](../../../tests/unit/v1/worker/npu/test_recovery_streams.py)
+cover host ordering, races and error handling. Stream cancellation,
+transport safety and device reuse still need hardware validation.
 
 ## Ownership and dependency direction
 

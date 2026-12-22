@@ -41,12 +41,34 @@ layered FFN FULL, without DBO; see
 [MRV2 deployment](npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md#modelrunnerv2-deployment).
 
 Independent Async CAM service numbering for DeepSeek-V4 is experimental.
+The [recovery probe](design/module/connector_contracts.md#cam-session-recovery)
+checks HCCL round-trip completion and finite output. The
+[A3 procedure](../tests/npu/AFD_RECOVERY_A3.md) exercises fixed-slot
+replacement for AsyncPush and MegaPull. A3 testing at `8fb1914` covered
+TP1 eager AsyncPush F1/A1 replacement, streaming abort and missing or killed
+F1 replacements. That run predates the all-rank candidate window barrier;
+it does not qualify the new handshake or MegaPull. On A3 with TP1 eager
+W4A8, `bfdcf55` passed 12 AsyncPush cases (all four slots, streaming and
+six failure paths); `7514a33` passed six MegaPull cases (F1/A1, streaming
+and two early failures). Each case replaced or attempted to replace one
+service. Same-round pairs are experimental and await separate A3 validation.
+Host retirement logs do not establish device-side remote-write completion.
+
 Four-service A3 qualification on a CANN 9.3.0.P257 host with the W4A8 MTP
 checkpoint, TP1, eager execution, no speculative decoding: token-identical
 output versus native global DP numbering from both Attention entries,
 byte-identical expert shard weights (every slot of every layer, full
 tensor digests) with the EP weight filter on and off, and negative launch
 checks. DSpark, Attention TP2 and FULL are not covered.
+These results cover cold starts. The experimental
+[fixed-slot recovery path](configuration.md#fixed-slot-recovery) supports
+same-slot A or F replacement only. Healthy workers keep their weights and
+native groups. AsyncPush graph recovery targets A3 DeepSeek-V4-Flash
+ModelSlim W4A8, Attention TP1/TP2 and FFN TP1 with EP. It remains experimental:
+the G1-G5 operator probes and Eager results do not qualify FULL service recovery.
+MegaPull recovery remains eager TP1 only. Resizing and expert redistribution are unsupported.
+The [unmatched receive test](../tests/npu/README.md#push-receive-cancellation)
+covers local polling only.
 
 Current `vLLM 0.34.0` validation records (see [installation](installation.md)
 for exact stack pins):

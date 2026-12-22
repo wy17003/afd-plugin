@@ -312,12 +312,36 @@ For the experimental FlashComm1/SP cases, set
 `VLLM_ASCEND_ENABLE_FLASHCOMM1=1` only on Attention. Set it to `0` for plain TP
 Attention and on every FFN process.
 
+The [recovery probe](../design/module/connector_contracts.md#cam-session-recovery)
+checks that dispatch and combine complete across the rebuilt HCCL group.
+
 At initialization, the runtime verifies all four
 `torch.ops.afd_ascend.afd_async_*` operators and logs the plugin version and
 actual vendor library path. Missing source operators fail startup.
 
 ## Current limitations
 
+- [Fixed-slot recovery](../configuration.md#fixed-slot-recovery) provides
+  experimental HTTP endpoints for AsyncPush and eager TP1 MegaPull.
+  For graph recovery use the DeepSeek-V4 decode profile above, explicit FULL
+  on F, and the narrower recovery restrictions in the linked configuration.
+  Graph recovery reports a receiver failure or replacement Attention
+  initialization failure through the new session. Inspect the first failing
+  Worker log even if a peer reports a Store disconnect. Failed changes stay
+  isolated; the control timeout still bounds admission when a process or
+  device cannot report its error.
+  Replacements join paired warmup before verification. Surviving services
+  recapture their CAM-bound graphs; old requests are discarded.
+  For multi-TP Attention, keep all TP ranks in one service, use the local
+  mp executor and set the same Attention width on the TP1 FFN services.
+  Rebuild both native components before following the
+  [single-container recovery procedure](../../tests/npu/AFD_RECOVERY_A3.md).
+  Keep rank totals and offsets fixed. Each survivor receives its own target;
+  all replacements start with the same round UUID and new Store. Even when
+  both slots of one role fail, every rank needs a valid candidate window
+  before any survivor destroys its old group. Use matching builds on all
+  services. See [A3 coverage](../support.md#tested-runtime-matrix) for the
+  distinction between single-service results and experimental pairs.
 - Attention is eager except for the DeepSeek-V4 native decode graph profile above.
   FFN FULL targets homogeneous W4A8 or W8A8 layers on A3/910C;
   see [supported configuration](../design/npu/async_ffn_runtime.md#selection-and-startup)

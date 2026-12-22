@@ -187,7 +187,11 @@ capture; layer selection remains controlled by the device `layer_index` tensor.
 Layered and Mega W8A8 retain unclipped computation regardless of the model
 `swiglu_limit`; the executors pass zero and the native W8A8 Plan skips clamp.
 Native Mega W4A8 applies the limit in its MC2 ACT epilogue and bounded-column
-fallback. Native W8A8 uses an INT8 GEMM with INT32 intermediate results and a
+fallback. The [MC2 header adapter](../../../csrc/npu/README.md#pull-mega-mc2-dependency)
+matches the fallback's rounding: take the reciprocal of the rounded
+`absmax / 127` scale for nonzero rows, then cast FP32 to FP16 before INT8.
+The batched epilogue uses the same rule for each maximum and both tile
+conversions. Native W8A8 uses an INT8 GEMM with INT32 intermediate results and a
 bounded-column activation; weight scales stay FP32 for W13 and BF16 for W2.
 Both plans share Pull transport and the BF16 return path. W8A8 applies weight
 and token scales in Vector before activation, preserving the Layered rounding

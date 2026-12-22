@@ -5,8 +5,21 @@ Device tests run outside CI; CPU harness checks also
 run in the PR and merge unit-test jobs. Each entry states whether it needs a
 device, a multi-rank launch, or only a host Python environment.
 
+See the [A3 Docker validation guide (中文)](AFD_RECOVERY_A3.md) for a
+DeepSeek-V4-Flash W4A8 walkthrough covering AsyncPush followed by MegaPull.
+Each round targets one service or a pair. In section 6.4, `A1+F1` stops both
+before rebuilding one world; `F1 A1` still means two successive rounds.
+The other services keep their original processes.
+
 | File | Needs | Purpose |
 | --- | --- | --- |
+| [`afd_recovery_a3.py`](afd_recovery_a3.py) | Docker for `check-pull` and `build`; A3 and W4A8 model for `run` | Verify MC2 and full builds, then exercise single or paired service recovery. See [Attention TP2 service validation](AFD_RECOVERY_A3.md#66-step-21-dattention-tp2-服务恢复) for the four stages. Use `--dry-run` for host planning. |
+| [`afd_recovery_skew.py`](afd_recovery_skew.py) | TP2 A3 validation image, optional dynamic msprof | Check [delayed AllGather during F1 recovery](AFD_RECOVERY_A3.md#67-补测tp2-延迟-allgather-时替换-f1) via the service driver. |
+| [`afd_tp_recovery_a3.py`](afd_tp_recovery_a3.py) | Section 6.4 image, 4 free A3 DIEs, no weights | [Probe Eager TP2 reuse after AsyncPush cancellation](AFD_RECOVERY_A3.md#65-tp2-eager) independently of service recovery. |
+| [`afd_peer_loss_a3.py`](afd_peer_loss_a3.py) | Section 6.18 image, 2 free A3 DIEs (3 for sparse DS), no weights | [Observe DS/CS sender or receiver loss](AFD_RECOVERY_A3.md#618-d5双端-dscs-算子取证) via `afd_tp_recovery_a3.py`. A recorded injection does not certify remote write completion. |
+| [`afd_graph_recovery_a3.py`](afd_graph_recovery_a3.py) | Section 6.7 image, 4 free A3 DIEs, synthetic weights | Run [AsyncPush graph drain, binding and recapture](AFD_RECOVERY_A3.md#68-asyncpush-图恢复预研) or [FFN and Attention cancellation probes](AFD_RECOVERY_A3.md#69-图取消补充实验) via `afd_tp_recovery_a3.py`. These are subgraph probes, not FULL service qualification. |
+| [`afd_recovery_inject.py`](afd_recovery_inject.py) | A3 validation image only | Record TP group and parameter identity, or hold or fail a selected recovery boundary in one service tree. The driver verifies rank and round evidence. |
+| [`afd_recovery_evidence.py`](afd_recovery_evidence.py) | CPU for offline reports; A3 for opt-in recording | Correlate replacement startup, TP calls, Store and device evidence using [the service driver](AFD_RECOVERY_A3.md#615-h6启动阶段取证). |
 | `afd_async_precision.py` | torchrun, 4 ranks | Independent dispatch and weighted-combine reference |
 | `afd_async_performance.py` | torchrun, 4 ranks | Per-operator and complete-round measurements |
 | `afd_async_common.py` | - | Protocol planning, HCCL setup, and four-stage execution |
@@ -164,7 +177,7 @@ rank. Multi-node launches use the usual torchrun rendezvous arguments;
 
 The harness creates a Gloo world for control traffic and a separate full-rank
 HCCL group for payloads. It passes the actual HCCL communicator name to every
-operator. `comm_id=0` and FP16 `comm_args` are reserved ABI placeholders.
+operator. Ordinary runs pass `comm_id=0` and a single FP16 placeholder.
 No ordinary HCCL collective is issued on the payload group's windows.
 
 `--window-mb` sets `HCCL_BUFFSIZE` and the HCCL group's `hccl_buffer_size`
@@ -200,6 +213,33 @@ timeout --kill-after=30s 600s torchrun --standalone --nproc_per_node=6 \
 Run both dtypes with quantization 0 and 1, and both balanced/sparse routing.
 The default input has distinct token/rank/layer values, distinct top-k IDs,
 nonuniform FP32 weights, and a deterministic expert-dependent affine transform.
+
+### Push receive cancellation
+
+Build the 910C extension and ACLNN package from the same checkout. Use
+direct launch, as required by the
+[worker recovery path](../../docs/design/module/execution_platforms.md#npu-worker-recovery).
+The following case uses two A3 devices and no model weights.
+
+```bash
+TASK_QUEUE_ENABLE=0 timeout --kill-after=30s 300s torchrun --standalone --nproc_per_node=2 \
+  tests/npu/afd_async_precision.py --attn-ranks 1 --moe-ranks 1 --tp-size 1 \
+  --dtype bf16 --dynamic-quant 1 --cancel-receives
+```
+
+With `--cancel-receives`, all precision rounds keep `comm_id=0` and use a
+zero-initialized `float16[2]` cancellation word. After
+the numerical checks pass, each rank repeats its last receive with both
+sends omitted. The test checks that each receive is pending before the
+session writes its cancellation word. It requires both streams to finish
+without a stream abort and checks for zero Attention output. FFN metadata
+is discarded. A successful report includes both ranks under `cancellation`.
+The watchdog terminates a worker if a receive hangs.
+
+Repeat with `--dtype fp16 --dynamic-quant 0 --lengths 64 --capacity 64`
+to cover the larger-batch combine path. Add `--dry-run` to inspect a plan
+without launching kernels. This check leaves both services alive and
+does not qualify recovery from a failed peer.
 
 ### CPU golden
 

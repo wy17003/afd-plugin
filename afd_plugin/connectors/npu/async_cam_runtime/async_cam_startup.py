@@ -5,9 +5,12 @@
 from __future__ import annotations
 
 import json
+import logging
+import math
 import time
 import uuid
 from dataclasses import asdict, dataclass
+from threading import Event, Lock
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
@@ -15,6 +18,7 @@ if TYPE_CHECKING:
 
 GRAPH_STARTUP_TIMEOUT_SECONDS = 30.0
 POLL_SECONDS = 0.02
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -50,10 +54,29 @@ def resolve_ffn_mode(plans: list[FFNGraphPlan]) -> str:
     return mode
 
 
+def remaining_seconds(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if not math.isfinite(remaining) or remaining <= 0:
+        raise TimeoutError("Async CAM recovery deadline expired")
+    return remaining
+
+
 class AsyncCAMGraphStartup:
     """Own Store negotiation and barriers, never device or service resources."""
 
-    def __init__(self, world_rank: int, attn_size: int, world_size: int) -> None:
+    def __init__(
+        self,
+        world_rank: int,
+        attn_size: int,
+        world_size: int,
+        *,
+        recovery: bool = False,
+        graph_recovery: bool = False,
+        deadline: float | None = None,
+    ) -> None:
+        self.recovery = recovery
+        self.graph_recovery = graph_recovery
+        self.deadline = deadline
         self.world_rank = world_rank
         self.attn_size = attn_size
         self.world_size = world_size
@@ -64,11 +87,16 @@ class AsyncCAMGraphStartup:
         self._store: Store | None = None
         self._prefix = ""
         self._shared_errors = False
+        self._failed = Event()
+        self._failure_lock = Lock()
+        self._failure: Exception | None = None
 
     def initialize(self, store: Store, transport_signature: str) -> None:
         self._store = store
         if self.world_rank == 0:
             store.set("ffn_graph/nonce", uuid.uuid4().hex)
+        if self.deadline is not None:
+            self._wait(["ffn_graph/nonce"], self.deadline)
         nonce = store.get("ffn_graph/nonce").decode()
         self.session_epoch = int(nonce[:15], 16) or 1
         self._prefix = f"ffn_graph/{nonce}/"
@@ -82,13 +110,32 @@ class AsyncCAMGraphStartup:
 
     def _publish(self, stage: str, value: str = "ready") -> None:
         assert self._store is not None
-        if stage == "error":
-            # Publish the shared signal first so new peers still fail if the
-            # compatibility publication below loses its Store connection.
-            self._store.set(f"{self._prefix}error", value)
         self._store.set(f"{self._prefix}{stage}/{self.world_rank}", value)
 
+    def _latch(self, error: Exception) -> bool:
+        with self._failure_lock:
+            if self._failure is not None:
+                return False
+            self._failure = error
+            self._failed.set()
+            return True
+
+    def raise_if_failed(self) -> None:
+        """Local only: also safe during the Worker's final admission check."""
+        if self._failure is not None:
+            raise self._failure
+
     def check_failure(self) -> None:
+        self.raise_if_failed()
+        try:
+            self._check_store_failure()
+        except Exception as exc:
+            # A peer already published, or the Store is gone. Never echo the
+            # failure back to that Store from the watcher or RPC exception path.
+            self._latch(exc)
+        self.raise_if_failed()
+
+    def _check_store_failure(self) -> None:
         assert self._store is not None
         signal = f"{self._prefix}error"
         if self._store.check([signal]):
@@ -100,25 +147,89 @@ class AsyncCAMGraphStartup:
                 raise RuntimeError(self._store.get(key).decode())
 
     def fail(self, error: Exception) -> None:
-        if self._store is not None:
-            self._publish("error", str(error))
+        if not self._latch(error) or self._store is None:
+            return
+        # Wake local waiters before any potentially blocking Store operation.
+        # Keep the first shared cause and the per-rank legacy signal.
+        try:
+            message = str(error) or type(error).__name__
+            self._store.compare_set(f"{self._prefix}error", "", message)
+            self._publish("error", message)
+        except Exception:
+            logger.exception(
+                "Could not publish CAM failure for rank %d", self.world_rank
+            )
 
-    def _wait(self, keys: list[str]) -> None:
+    def _wait(self, keys: list[str], deadline: float | None = None) -> None:
         assert self._store is not None
-        deadline = time.monotonic() + GRAPH_STARTUP_TIMEOUT_SECONDS
+        if deadline is None:
+            deadline = self.deadline
+        recovery = deadline is not None
+        if deadline is None:
+            deadline = time.monotonic() + GRAPH_STARTUP_TIMEOUT_SECONDS
         while True:
+            self.raise_if_failed()
+            if recovery:
+                remaining_seconds(deadline)
             self.check_failure()
-            if self._store.check(keys):
+            try:
+                ready = self._store.check(keys)
+            except Exception as exc:
+                self._latch(exc)
+                self.raise_if_failed()
+                raise
+            self.raise_if_failed()
+            if ready:
                 return
             if time.monotonic() >= deadline:
                 raise TimeoutError(
                     "Async FFN graph handshake timed out; retain resources"
                 )
-            time.sleep(POLL_SECONDS)
+            delay = (
+                min(POLL_SECONDS, remaining_seconds(deadline))
+                if recovery
+                else POLL_SECONDS
+            )
+            if self.graph_recovery:
+                self._failed.wait(delay)
+            else:
+                time.sleep(delay)
 
-    def phase(self, stage: str) -> None:
+    def phase(self, stage: str, deadline: float | None = None) -> None:
+        if deadline is None:
+            deadline = self.deadline
+        if deadline is not None:
+            remaining_seconds(deadline)
+        if (
+            stage == "probe"
+            and self.graph_recovery
+            and self.world_rank >= self.attn_size
+        ):
+            # F already serves traffic. Keep its vote outstanding until every
+            # A has completed its round trip, using only the existing keys.
+            self._wait(self._keys(stage, range(self.attn_size)), deadline)
+        self.raise_if_failed()
         self._publish(stage)
-        self._wait(self._keys(stage, range(self.world_size)))
+        self._wait(self._keys(stage, range(self.world_size)), deadline)
+        if deadline is not None:
+            self.check_failure()
+            remaining_seconds(deadline)
+
+    def confirm_retirement(self, previous_epoch: int | None, deadline: float) -> None:
+        """Account for every potential writer before destroying any old window."""
+        assert self._store is not None
+        remaining_seconds(deadline)
+        self._publish(
+            "quiescent",
+            "replacement" if previous_epoch is None else str(previous_epoch),
+        )
+        keys = self._keys("quiescent", range(self.world_size))
+        self._wait(keys, deadline)
+        epochs = {self._store.get(key) for key in keys} - {b"replacement"}
+        if len(epochs) != 1 or b"0" in epochs:
+            raise RuntimeError("CAM survivors disagree on the retired session")
+        self.check_failure()
+        remaining_seconds(deadline)
 
     def _negotiate(self, plan: FFNGraphPlan | None, transport_signature: str) -> None:
         assert self._store is not None
@@ -129,12 +240,14 @@ class AsyncCAMGraphStartup:
                     {
                         "transport": transport_signature,
                         "shared_errors": True,
+                        "recovery": self.recovery,
+                        "graph_recovery": self.graph_recovery,
                         "ffn": asdict(plan) if plan else None,
                     }
                 ),
             )
             keys = self._keys("plan", range(self.world_size))
-            self._wait(keys)
+            self._wait(keys, self.deadline)
             entries = [json.loads(self._store.get(key)) for key in keys]
             # Old peers publish only per-rank errors; keep their original check path.
             self._shared_errors = all(
@@ -147,8 +260,20 @@ class AsyncCAMGraphStartup:
                 plans.append(FFNGraphPlan(**fields))
             self.mode = resolve_ffn_mode(plans)
             ffn_plan = plans[0]
-            validate_transport = self.mode == "full" or any(
-                entry["transport"].startswith("pull_v1:") for entry in entries
+            if any(entry.get("recovery", False) != self.recovery for entry in entries):
+                raise ValueError("Async CAM recovery settings differ across ranks")
+            if self.recovery and (
+                any(
+                    entry.get("graph_recovery", False) != self.graph_recovery
+                    for entry in entries
+                )
+                or (self.mode == "full") != self.graph_recovery
+            ):
+                raise ValueError("Async CAM recovery graph modes differ across ranks")
+            validate_transport = (
+                self.recovery
+                or self.mode == "full"
+                or any(entry["transport"].startswith("pull_v1:") for entry in entries)
             )
             if (
                 validate_transport
@@ -164,5 +289,7 @@ class AsyncCAMGraphStartup:
         self.check_failure()
         self._publish("service")
 
-    def wait_service_ready(self) -> None:
-        self._wait(self._keys("service", range(self.attn_size, self.world_size)))
+    def wait_service_ready(self, deadline: float | None = None) -> None:
+        self._wait(
+            self._keys("service", range(self.attn_size, self.world_size)), deadline
+        )

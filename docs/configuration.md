@@ -39,6 +39,8 @@ ModelRunnerV2; FFN is connector-driven. Send requests only to the Attention API.
 | `num_ffn_ranks` | `1` | Positive total FFN worker count, including DP/TP ranks. |
 | `dp_rank_offset` | omitted | Async CAM Attention only. Nonnegative integer, measured in DP replicas. |
 | `ep_rank_offset` | omitted | Async CAM FFN only. Nonnegative integer, measured in EP shards. |
+| `change_id` | omitted | UUID string supplied at replacement startup only. Requires an independently numbered Async CAM service and the [recovery endpoint](#fixed-slot-recovery). |
+| `control_timeout_s` | `30` | Positive integer seconds for one local recovery round, including command delivery, preparation, rebuild and verification. Retries do not reset it. |
 | `compute_gate_on_attention` | `false` | Gate placement; allowed values depend on the connector and model. |
 | `connector_extra_config` | `{}` | Connector-specific mapping; unknown keys fail in the selected connector parser. |
 
@@ -57,6 +59,104 @@ indivisible counts at admission. For PCP=1, Attention uses
 fits. Omitting offsets uses native global DP numbering and requires the role
 count to equal DP × TP. See the
 [four-service example](../recipe/npu/CAMAsyncAFDConnector/deepseek_v4_flash/README.md#independently-numbered-services).
+
+## Fixed-slot recovery
+
+The control API is experimental and off by default. When enabled,
+`AFDTopologyManager` probes every local EngineCore at startup. An
+unsupported Worker or failed probe stops the launch.
+The [native receive path](design/npu/cam_async_routed_ops.md#push-receive-cancellation)
+requires matching rebuilt bindings and kernels. See the
+[tested scope](support.md#tested-runtime-matrix) for A3 evidence.
+Keep `change_id` unset for normal cold starts. Do not configure the retired
+`addr` or `peer_control_addrs` registration fields.
+
+vLLM loads the endpoints only when its plugin allowlist explicitly includes
+`afd_recovery` (for example, `VLLM_PLUGINS=ascend,afd,afd_recovery`). They use the
+existing service HTTP port. The intended deployment uses `--api-server-count 1`,
+two Attention and two FFN services, native vLLM fault
+tolerance disabled, and no DBO or ubatching. TP1 supports local `uni` or
+`mp` executors. FFN remains TP1 with EP.
+
+For experimental multi-TP Attention use AsyncPush, a complete local TP
+domain per EngineCore, `--distributed-executor-backend mp` and
+`--no-async-scheduling`. Disable PP, CP, SP MoE, speculation and KV transfer.
+Set `connector_extra_config.attn_ranks_per_dp` to the Attention TP width on
+both roles. The Attention offset counts DP replicas, not devices:
+`CAM rank = (dp_rank_offset + local DP rank) × TP + TP rank`.
+Keep offsets, widths and global role totals fixed on restart.
+The launcher owns membership, validates full rank coverage and serializes rounds.
+
+For experimental A3 DeepSeek-V4-Flash ModelSlim W4A8 graph recovery,
+use AsyncPush with `dynamicQuant=1`, A TP1 or TP2 and F TP1 with EP.
+Set compilation mode 0 and graph mode FULL on both roles. Attention also
+accepts FULL_DECODE_ONLY (the native DSV4 resolution of FULL). Use the same
+synchronous scheduling and parallelism restrictions as multi-TP, including
+on TP1. Disable prefix caching, LoRA, EPLB and FlashComm/SP. Reserve time
+for replacement startup and all graph buckets within the control timeout.
+Use identical rebuilt extension and vendor packages on all participants.
+
+Restrict access to `/afd/topology` and `/afd/changes/` to Motor at the
+network or proxy boundary. The plugin does not authenticate these routes
+and vLLM's inference API key does not protect them.
+
+On independently numbered Async CAM services, opting in also selects the
+[connector recovery protocol](design/module/connector_contracts.md#cam-session-recovery).
+Set `ffn_mega_moe=false` for AsyncPush or `true` for MegaPull in
+`connector_extra_config` on all four services. Eager Push synchronizes receives
+before consuming metadata. Graph Push uses a device-side empty transaction. Pull uses the STOP field in the session state. Use direct NPU launch (`TASK_QUEUE_ENABLE=0`) for recovery.
+Each survivor needs memory for two independent HCCL windows. Use the same
+recovery protocol revision on all services: every rank, including replacements,
+must validate its new window before any survivor retires the old group. Before resuming
+traffic, each Attention rank must complete a round trip through every FFN
+rank with finite results within the recovery deadline. See the
+[A3 validation procedure](../tests/npu/AFD_RECOVERY_A3.md).
+
+Pause group traffic and identify all failed slots before submitting a round.
+For one failed service or an experimental pair, confirm **all** failed process
+trees have exited before reusing any slot. Allocate one fresh Store address
+and one UUID for the whole round. Send `POST /afd/topology` concurrently to
+each survivor with **only its own assignment**, for example:
+
+```json
+{
+  "change_id": "4ff3de0f-c22f-495e-9470-432cf18bf696",
+  "target": {
+    "host": "a0",
+    "port": 12502,
+    "num_attention_ranks": 3,
+    "num_ffn_ranks": 3,
+    "dp_rank_offset": 0
+  }
+}
+```
+
+Counts are global worker totals. Include exactly one offset, even at zero:
+Attention uses `dp_rank_offset` (DP replicas), FFN uses `ep_rank_offset`
+(EP shards). The counts and offset must match startup. A missing or malformed
+target or malformed UUID returns 400 via vLLM's request validation handler.
+A valid but unknown GET UUID returns 404. Explicit `null` means removal and returns 409, as do
+changes to the assignment. These rejections do not pause inference.
+
+Start all replacements in their original slots with the same new `host`,
+`port` and `change_id` in `afd`. Do not POST to them or wait for one to
+become ready before starting the others. For example, if A1 and F1 fail
+together, only A0 and F0 receive POST. Both new processes participate in
+the same six-rank handshake in the A3 six-DIE layout. If A0 fails, its
+replacement provides the new Store. With no survivor, use a cold start
+without a change ID. Do not add a new failure to a pending round.
+Poll all services via
+`GET /afd/changes/{change_id}` as their HTTP endpoints become available.
+Both routes return only `change_id` and `status` on success. POST returns
+202 while pending, 200 on a terminal replay. Retry uncertain delivery with
+the identical body. A conflicting UUID assignment, reused Store or competing
+round returns 409. Unknown GET IDs return 404; retry transient unavailability
+within the deadline. UUIDs have no ordering.
+
+Resume routing only after every submission is confirmed and every target
+reports `ready` for this UUID. Keep traffic paused on `failed`, timeout or
+unresolved submission. Reconcile before retrying interrupted requests:
+already streamed tokens cannot be withdrawn.
 
 ## Compatibility aliases
 

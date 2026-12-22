@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -41,6 +42,8 @@ from afd_plugin.model_executor.models.model_utils import (
     configure_afd_dspark,
     get_afd_model_config,
 )
+from afd_plugin.v1.fault_tolerance.worker_control_channel import RecoverCommand
+from afd_plugin.v1.worker.npu import recovery
 from afd_plugin.v1.worker.npu.async_ffn_model_runner import AsyncNPUFFNModelRunner
 from afd_plugin.v1.worker.npu.async_mega_ffn_model_runner import MegaNPUFFNModelRunner
 from afd_plugin.v1.worker.npu.ffn_model_runner import AFDNPUFFNModelRunner
@@ -90,7 +93,61 @@ class AFDNPUFFNWorker(NPUWorker):
         self._ffn_thread: threading.Thread | None = None
         self._ffn_shutdown_event: threading.Event | None = None
         self._ffn_loop_error: BaseException | None = None
+        self._receiver_failed_during_startup = False
         self._cpu_binding_attempted = False
+
+    afd_recovery: recovery.AFDRecoveryState | None = None
+
+    def bind_afd_recovery(self, rank: int) -> None:
+        if self._ffn_thread is not None or not isinstance(
+            self.model_runner, AsyncNPUFFNModelRunner
+        ):
+            raise RuntimeError("bind AFD recovery before starting the CAM loop")
+        state = recovery.bind_afd_recovery(self, rank)
+        self.model_runner.afd_recovery = self.afd_recovery = state
+
+    @property
+    def afd_generation(self) -> int:
+        return recovery.state_for(self).generation
+
+    def prepare_afd_recovery(
+        self, command: RecoverCommand, accepted: Callable[[], None]
+    ) -> None:
+        recovery.prepare_afd_recovery(self, command, accepted)
+
+    def rebuild_afd_group(
+        self, change_id: str, generation: int, host: str, port: int, deadline: float
+    ) -> int:
+        return recovery.rebuild_afd_group(
+            self, change_id, generation, host, port, deadline
+        )
+
+    def verify_afd_replacement(
+        self, change_id: str, generation: int, deadline: float
+    ) -> int:
+        return recovery.verify_afd_replacement(self, change_id, generation, deadline)
+
+    def get_afd_recovery_streams(self) -> tuple[torch.npu.Stream, ...]:
+        return recovery.state_for(self).streams
+
+    def wait_afd_execution_exit(self, command: RecoverCommand) -> None:
+        thread = self._ffn_thread
+        if thread is not None:
+            thread.join(timeout=command.remaining())
+            if thread.is_alive():
+                raise TimeoutError("old AFD receive thread still running")
+        self._raise_receiver_error()
+
+    def resume_afd_execution(self, command: RecoverCommand) -> None:
+        assert isinstance(self.model_runner, AsyncNPUFFNModelRunner)
+        self.model_runner.rebind_afd_session()
+        command.remaining()
+        self.start_ffn_server_loop()
+
+    def check_afd_execution(self) -> None:
+        self._raise_receiver_error()
+        if self._ffn_thread is None or not self._ffn_thread.is_alive():
+            raise RuntimeError("new AFD receive thread not running")
 
     def init_device(self) -> None:
         afd_config = assert_compatible_afd_stack(
@@ -153,10 +210,10 @@ class AFDNPUFFNWorker(NPUWorker):
 
     def start_ffn_server_loop(self) -> None:
         if self._ffn_thread is not None and self._ffn_thread.is_alive():
-            self.raise_ffn_loop_error_if_any()
+            self._raise_receiver_error()
             return
 
-        self.raise_ffn_loop_error_if_any()
+        self._raise_receiver_error()
         connector = self.model_runner.connector
         if not connector.is_initialized:
             self.model_runner.initialize_afd_connector()
@@ -164,6 +221,17 @@ class AFDNPUFFNWorker(NPUWorker):
         self._bind_cpus_once()
         self._ffn_shutdown_event = threading.Event()
         self._ffn_loop_error = None
+        self._receiver_failed_during_startup = False
+        state = self.afd_recovery
+        session = state.session if state is not None else None
+        startup_command = state.command if state is not None else None
+        startup = (
+            cast(CAMAsyncAFDConnector, connector).graph_startup
+            if state is not None
+            and state.graph
+            and (state.command is not None or state.replacement is not None)
+            else None
+        )
 
         def ffn_worker_loop() -> None:
             try:
@@ -171,6 +239,14 @@ class AFDNPUFFNWorker(NPUWorker):
                 if self._requires_async_drain():
                     assert isinstance(self.model_runner, AsyncNPUFFNModelRunner)
                     self.model_runner.mark_receiver_exited()
+                if (
+                    startup is not None
+                    and state is not None
+                    and not state.stopped
+                    and self._ffn_shutdown_event is not None
+                    and not self._ffn_shutdown_event.is_set()
+                ):
+                    raise RuntimeError("CAM graph receiver exited unexpectedly")
             except Exception as exc:
                 shutdown_event = self._ffn_shutdown_event
                 if (
@@ -183,7 +259,24 @@ class AFDNPUFFNWorker(NPUWorker):
                         exc_info=True,
                     )
                     return
-                self._ffn_loop_error = exc
+                if state is not None and startup is not None:
+                    with state.condition:
+                        if state.session is not session:
+                            logger.exception("Retired CAM receiver failed")
+                            return
+                        self._ffn_loop_error = exc
+                        # A new receiver can outlive its verification RPC. Do
+                        # not contact its old Store on a later Prepare.
+                        self._receiver_failed_during_startup = (
+                            state.command is not None
+                            and state.command == startup_command
+                        ) or state.replacement is not None
+                        if self._receiver_failed_during_startup:
+                            state.failed(exc)
+                    if self._receiver_failed_during_startup:
+                        startup.fail(exc)
+                else:
+                    self._ffn_loop_error = exc
                 logger.exception("AFD NPU FFN worker loop failed")
 
         self._ffn_thread = threading.Thread(
@@ -222,9 +315,27 @@ class AFDNPUFFNWorker(NPUWorker):
         if isinstance(self.model_runner, AsyncNPUFFNModelRunner):
             # The runner consults the session once per step; a second
             # predicate here would add Store round trips to the Pull hot path.
-            while self.model_runner.execute_connector_driven_step(event.is_set()):
-                if self.model_runner.effective_mode == "eager":
-                    torch.npu.synchronize()
+            state = self.afd_recovery
+            if state is not None:
+                # Capture on the receiver thread, not the control thread.
+                stream = torch.npu.current_stream(self.device)
+                try:
+                    while True:
+                        with state.operation(stream):
+                            if not self.model_runner.execute_connector_driven_step(
+                                event.is_set()
+                            ):
+                                break
+                            state.check_running()
+                            if not state.graph:
+                                torch.npu.synchronize()
+                except recovery.StepCancelledError:
+                    # Recovery keeps the old group alive. Shutdown owns close.
+                    return
+            else:
+                while self.model_runner.execute_connector_driven_step(event.is_set()):
+                    if self.model_runner.effective_mode == "eager":
+                        torch.npu.synchronize()
             self.model_runner.drain()
             self.model_runner.session.finish_receiver()
             return
@@ -263,9 +374,19 @@ class AFDNPUFFNWorker(NPUWorker):
         )
 
     def raise_ffn_loop_error_if_any(self) -> None:
+        # EngineCore polling must not kill an already isolated engine. The
+        # recovery RPC, restart and shutdown still see the sticky failure.
+        state = self.afd_recovery
+        if state is not None and state.graph:
+            with state.condition:
+                if state.stopped and self._receiver_failed_during_startup:
+                    return
+        self._raise_receiver_error()
+
+    def _raise_receiver_error(self) -> None:
         error = self._ffn_loop_error
         if error is not None:
-            if not self._requires_async_drain():
+            if self.afd_recovery is None and not self._requires_async_drain():
                 self._ffn_loop_error = None
             raise RuntimeError("AFD NPU FFN worker loop failed") from error
 
@@ -287,7 +408,7 @@ class AFDNPUFFNWorker(NPUWorker):
                     raise RuntimeError(
                         "Async graph receive is pending; retain resources"
                     )
-            self.raise_ffn_loop_error_if_any()
+            self._raise_receiver_error()
             self.model_runner.shutdown()
             self._ffn_thread = None
             self._ffn_shutdown_event = None
@@ -303,7 +424,7 @@ class AFDNPUFFNWorker(NPUWorker):
                 thread.join(timeout=FFN_SHUTDOWN_TIMEOUT_SECONDS)
                 if thread.is_alive():
                     raise RuntimeError("Mega FFN step is pending; retain resources")
-            self.raise_ffn_loop_error_if_any()
+            self._raise_receiver_error()
             self.model_runner.shutdown()
             self._ffn_thread = None
             self._ffn_shutdown_event = None
@@ -324,7 +445,7 @@ class AFDNPUFFNWorker(NPUWorker):
                 )
         self._ffn_thread = None
         self._ffn_shutdown_event = None
-        self.raise_ffn_loop_error_if_any()
+        self._raise_receiver_error()
 
     def shutdown(self) -> None:
         # Stop the connector-driven daemon before NPUWorker releases the model

@@ -151,6 +151,7 @@ class HarnessConfig:
     soc_version: str = "910c"
     aiv_count: int | None = None
     ub_budget_bytes: int | None = None
+    cancel_receives: bool = False
 
     @property
     def world_size(self) -> int:
@@ -676,7 +677,23 @@ class NativeHarness:
             self.group_name = backend.get_hccl_comm_name(self.rank, init_comm=True)
             if not isinstance(self.group_name, str) or not self.group_name:
                 raise RuntimeError("HCCL returned an empty communicator name")
-            self.comm_args = torch.zeros(1, device=self.device, dtype=torch.float16)
+            if config.cancel_receives:
+                from afd_plugin.connectors.npu.async_cam_runtime import (
+                    async_cam_session,
+                )
+                from afd_plugin.v1.worker.npu.recovery_streams import (
+                    ensure_host_queue_drained,
+                )
+
+                ensure_host_queue_drained()
+                self.session = async_cam_session.PushCAMSession(
+                    self.dtype, recovery=True
+                )
+                self.session.initialize(str(self.device), self.group_name)
+                assert self.session.comm_args is not None
+                self.comm_args = self.session.comm_args
+            else:
+                self.comm_args = torch.zeros(1, device=self.device, dtype=torch.float16)
             self.anchor = torch.zeros(1, device=self.device, dtype=self.dtype)
             self.plans = (
                 chunk_plans(config, self.rank - config.attn_ranks)
@@ -973,6 +990,9 @@ class NativeHarness:
         event_ms: dict[str, list[float]],
         host_ms: dict[str, list[float]],
     ):
+        if self.config.cancel_receives and name.endswith("_recv"):
+            # Retain the validated receive inputs for one final unmatched launch.
+            self._last_receive = name, arguments
         if before_op is not None:
             before_op(name)
         if timed:
@@ -994,6 +1014,38 @@ class NativeHarness:
             host_ms[name].append((time.perf_counter() - host_start) * 1000)
             event_ms[name].append(start.elapsed_time(end))
         return result
+
+    def check_receive_cancellation(self) -> dict:
+        """After a checked round, omit both sends and wake only with an H2D copy."""
+        if not self.config.cancel_receives:
+            raise RuntimeError("Push recovery is disabled")
+        name, arguments = self._last_receive
+        torch = self.torch
+        watchdog = threading.Timer(self.config.timeout_seconds, self._watchdog_abort)
+        watchdog.daemon = True
+        watchdog.start()
+        try:
+            with torch.inference_mode():
+                before = torch.npu.Event()
+                after = torch.npu.Event()
+                before.record()
+                output = self.operations[name](*arguments)
+                after.record()
+                before.synchronize()
+                self.dist.barrier(group=self.control_group)
+                if after.query():
+                    raise AssertionError(f"{name} completed without a matching send")
+                self.session.stop_submitting()
+                self.session.issue_cancel_copy()
+                torch.npu.synchronize()
+                if not after.query():
+                    raise AssertionError(f"{name} did not leave the receive stream")
+                # FFN metadata is invalid on cancellation and must never be read.
+                if name == "combine_recv" and torch.count_nonzero(output).item():
+                    raise AssertionError("Cancelled combine returned nonzero rows")
+                return {"rank": self.rank, "cancelled": name}
+        finally:
+            watchdog.cancel()
 
     def _watchdog_abort(self) -> None:
         print(

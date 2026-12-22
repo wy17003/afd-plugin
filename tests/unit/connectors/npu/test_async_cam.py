@@ -4,11 +4,16 @@
 
 import sys
 import weakref
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from time import monotonic, sleep
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
 from tests.unit.fakes.async_cam import (
+    RecoveryTestWorld,
     _FakeTensor,
     _topk_payload,
     recording_cam_connector,
@@ -315,3 +320,312 @@ def test_window_allocation_failure_reaches_peer_before_ready(cam, monkeypatch, m
         peer.check_failure()
     assert not connector.is_initialized and connector.cam_pg is group
     assert connector.comm_args is None
+
+
+@pytest.fixture
+def push_world(monkeypatch, cam):
+    return RecoveryTestWorld(monkeypatch, cam.connector_module)
+
+
+def test_recovery_receivers_use_push_id_with_cancel_word(push_world):
+    attention, _, ffn, _ = push_world.members
+    hidden = _FakeTensor((3, 16))
+    module = push_world.module
+    context = module.AFDTransferContext(module.AFDTransferMetadata(2, 0, [3]))
+    attention.send_attn_output(hidden, context, **_topk_payload(3))
+    attention.recv_ffn_output(hidden, context=context)
+    ffn.recv_attn_output()
+    _, (_, combine), (_, dispatch) = push_world.torch.ops.afd_ascend.calls
+    for args, comm_id in (combine[3:5], dispatch[1:3]):
+        assert comm_id == 0
+        assert args.shape == (2,) and args.dtype == push_world.torch.float16
+
+
+@pytest.mark.parametrize("fence_after_send", [False, True])
+def test_fenced_attention_keeps_one_matching_zero_result(push_world, fence_after_send):
+    connector = push_world.members[0]
+    module = push_world.module
+    session = connector.ffn_session()
+    hidden = _FakeTensor((3, 16))
+    context = module.AFDTransferContext(module.AFDTransferMetadata(2, 0, [3]))
+    if not fence_after_send:
+        session.stop_submitting()
+    connector.send_attn_output(hidden, context, **_topk_payload(3))
+    if fence_after_send:
+        session.stop_submitting()
+    assert connector.has_pending_attention
+    result = connector.recv_ffn_output(hidden, context=context)
+    assert (result.shape, result.dtype) == (hidden.shape, hidden.dtype)
+    assert not connector.has_pending_attention
+    assert [name for name, _ in push_world.torch.ops.afd_ascend.calls] == (
+        ["dispatch_send"] if fence_after_send else []
+    )
+    with pytest.raises(RuntimeError, match="Retain"):
+        connector.close()
+    assert push_world.torch.destroyed == []
+
+
+def test_cancel_copy_precedes_ffn_exit_and_discards_unusable_output(
+    push_world, monkeypatch
+):
+    connector = push_world.members[2]
+    session = connector.ffn_session()
+    torch = push_world.torch
+    entered, released = Event(), Event()
+
+    def wait_for_input():
+        entered.set()
+        assert released.wait(3)
+
+    monkeypatch.setattr(torch.npu, "synchronize", wait_for_input)
+    # Unpacking this result would fail before the expected stop marker.
+    monkeypatch.setattr(
+        torch.ops.afd_ascend, "afd_async_dispatch_recv", lambda **k: None
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(connector.recv_attn_output)
+        try:
+            assert entered.wait(3)
+            session.stop_submitting()
+            stream = session.issue_cancel_copy()
+            assert not session.wait_submissions_stopped(0)
+            (copy,) = torch.copies
+            dest, word_type, source, nonblocking, issued_on = copy
+            assert dest is connector.comm_args and word_type == torch.int32
+            assert source.device == "cpu" and source.pinned
+            assert source.dtype == torch.int32 and nonblocking
+            assert issued_on is stream
+            with pytest.raises(RuntimeError):
+                session.issue_cancel_copy()
+        finally:
+            released.set()
+        with pytest.raises(push_world.module.CAMReceiverStoppedError) as exc:
+            pending.result(timeout=3)
+    assert exc.value.session is session
+    assert session.wait_submissions_stopped(monotonic() + 1)
+    with pytest.raises(RuntimeError, match="Retain"):
+        connector.close()
+    with pytest.raises(push_world.module.CAMReceiverStoppedError):
+        connector.recv_attn_output()
+
+
+REPLACEMENTS = ((0,), (3,), (1, 3), (0, 3), (1, 2), (0, 2), (0, 1), (2, 3))
+
+
+@pytest.mark.parametrize("replacements", REPLACEMENTS)
+def test_survivors_retire_once_and_verify_replacements(push_world, replacements):
+    world = push_world
+    change_id = str(uuid4())
+    old = [member.cam_pg for member in world.members]
+    sessions = [member.ffn_session() for member in world.members]
+    assert all(world.rebuild(change_id, *replacements))
+    assert sorted(map(id, world.torch.destroyed)) == sorted(
+        id(group) for rank, group in enumerate(old) if rank not in replacements
+    )
+    assert set(world.requests[4:]) == {
+        (f"afd_async_cam_{change_id}", "tcp://fresh:1234", rank) for rank in range(4)
+    }
+    for rank, member in enumerate(world.members):
+        assert member.ffn_session() is not sessions[rank]
+        assert member.group_name == f"comm-afd_async_cam_{change_id}-{rank}"
+        if rank not in replacements:
+            assert sessions[rank].comm_args is None
+    assert not world.torch.ops.afd_ascend.calls
+    deadline = monotonic() + 5
+    assert all(world.run(lambda member: member.verify_session(change_id, deadline)))
+    store = world.stores[f"afd_async_cam_{change_id}"]
+    nonce = store.get("ffn_graph/nonce").decode()
+    for rank in range(4):
+        marker = store.get(f"ffn_graph/{nonce}/quiescent/{rank}")
+        assert (marker == b"replacement") == (rank in replacements)
+        assert store.get(f"ffn_graph/{nonce}/candidate/{rank}") == b"ready"
+        assert store.get(f"ffn_graph/{nonce}/probe/{rank}") == b"ready"
+    assert world.torch.routes == [[0, 4]] * 4
+    assert sorted(name for name, _ in world.torch.ops.afd_ascend.calls) == [
+        "combine_recv",
+        "combine_recv",
+        "dispatch_send",
+        "dispatch_send",
+    ]
+    for member in world.members:
+        member.close()
+        member.close()
+    assert (
+        len(world.torch.destroyed)
+        == len({id(pg) for pg in world.torch.destroyed})
+        == len(old) + len(world.members) - len(replacements)
+    )
+
+
+@pytest.mark.parametrize("replacements", REPLACEMENTS)
+def test_replacements_rebind_pull_windows_and_probe_all_ranks(
+    monkeypatch, cam, replacements
+):
+    world = RecoveryTestWorld(monkeypatch, cam.connector_module, mega=True)
+    old = [
+        member.comm_args
+        for rank, member in enumerate(world.members)
+        if rank not in replacements
+    ]
+    epoch = world.members[0].graph_startup.session_epoch
+    # A failed Store owner must not stop F before local cancellation.
+    world.members[0].graph_startup.fail(RuntimeError("old world gone"))
+    for rank in (2, 3):
+        if rank not in replacements:
+            assert world.members[rank].ffn_session().keep_serving(False)
+    change_id = str(uuid4())
+    assert all(world.rebuild(change_id, *replacements))
+    assert [state.words for state in old] == [{32: -1, 104: 1}] * len(old)
+    assert len(world.torch.destroyed) == len(old)
+    assert all(member.comm_args.words == {32: -1} for member in world.members)
+    next_epoch = world.members[0].graph_startup.session_epoch
+    assert next_epoch != epoch
+    ops = world.torch.ops.afd_ascend
+    assert {args[4]: args[3] for name, args in ops.calls if name == "pull_init"} == {
+        member.group_name: next_epoch for member in world.members
+    }
+    deadline = monotonic() + 5
+    assert all(world.run(lambda member: member.verify_session(change_id, deadline)))
+    assert {args[3] for name, args in ops.calls if name == "mega_combine_recv"} == {
+        member.comm_args for member in world.members[:2]
+    }
+
+
+def test_pull_stop_is_cancellation_only_for_fenced_session(monkeypatch, cam):
+    world = RecoveryTestWorld(monkeypatch, cam.connector_module, mega=True)
+    member = world.members[0]
+    session = member.ffn_session()
+    member.comm_args.words[24] = -10
+    with pytest.raises(RuntimeError, match="status -10"):
+        session.after_step()
+    session.stop_submitting()
+    session.issue_cancel_copy()
+    with pytest.raises(world.module.CAMReceiverStoppedError):
+        session.after_step()
+    member.comm_args.words[24] = -7
+    with pytest.raises(RuntimeError, match="status -7"):
+        session.after_step()
+
+
+def test_nonfinite_recovery_probe_fails_the_round(push_world, monkeypatch):
+    change_id = str(uuid4())
+    assert all(push_world.rebuild(change_id, 3))
+    invalid = SimpleNamespace(all=lambda: SimpleNamespace(item=lambda: False))
+    monkeypatch.setattr(push_world.torch, "isfinite", lambda output: invalid)
+
+    def verify(member):
+        with pytest.raises(RuntimeError, match="non-finite"):
+            member.verify_session(change_id, monotonic() + 5)
+
+    push_world.run(verify)
+
+
+@pytest.mark.parametrize("op", ["afd_async_dispatch_send", "afd_async_combine_recv"])
+def test_probe_transfer_error_fails_all_ranks(push_world, monkeypatch, op):
+    change_id = str(uuid4())
+    assert all(push_world.rebuild(change_id))
+    ops = push_world.torch.ops.afd_ascend
+    transfer = getattr(ops, op)
+
+    def fail_one_attention(**kwargs):
+        if kwargs["attn_rank_id"] == 0:
+            raise RuntimeError("CAM transfer failed")
+        return transfer(**kwargs)
+
+    monkeypatch.setattr(ops, op, fail_one_attention)
+
+    def verify(member):
+        with pytest.raises(RuntimeError, match="CAM transfer failed"):
+            member.verify_session(change_id, monotonic() + 5)
+        with pytest.raises(RuntimeError, match="unexpected CAM verification"):
+            member.verify_session(change_id, monotonic() + 5)
+        with pytest.raises(RuntimeError, match="Retain"):
+            member.close()
+
+    push_world.run(verify)
+    assert len(push_world.torch.destroyed) == 4
+
+
+def test_disagreeing_old_sessions_keep_all_windows(push_world):
+    members = push_world.members
+    sessions = [member.ffn_session() for member in members]
+    members[0].graph_startup.session_epoch += 1
+    with pytest.raises(RuntimeError, match="retired session"):
+        push_world.rebuild(str(uuid4()))
+    assert not push_world.torch.destroyed
+    for member, session in zip(members, sessions, strict=True):
+        assert member.ffn_session() is session
+        assert session.comm_args is not None
+        with pytest.raises(RuntimeError, match="Retain"):
+            member.close()
+
+
+@pytest.mark.parametrize("mega", [False, True], ids=["push", "pull"])
+@pytest.mark.parametrize("replacements", [(3,), (1, 3)])
+def test_failed_replacement_window_preserves_every_survivor(
+    monkeypatch, cam, mega, replacements
+):
+    world = RecoveryTestWorld(monkeypatch, cam.connector_module, mega=mega)
+    survivors = [m for m in world.members if m.world_rank not in replacements]
+    old = [member.ffn_session() for member in survivors]
+
+    def window(name, rank):
+        if rank == 3:
+            raise RuntimeError("replacement window unavailable")
+        return world.window(name, rank)
+
+    monkeypatch.setattr(world.module, "query_hccl_window", window)
+    with pytest.raises(RuntimeError, match="replacement window unavailable"):
+        world.rebuild(str(uuid4()), *replacements)
+    assert not world.torch.destroyed
+    for member, session in zip(survivors, old, strict=True):
+        assert member.ffn_session() is session
+        assert session.comm_args is not None
+        with pytest.raises(RuntimeError, match="Retain"):
+            member.close()
+
+
+@pytest.mark.parametrize("failure", ["group", "overlap", "destroy", "late"])
+def test_rebuild_failure_never_retries_retirement(push_world, failure, monkeypatch):
+    world, connector = push_world, push_world.members[0]
+    session, group = connector.ffn_session(), connector.cam_pg
+    now = SimpleNamespace(monotonic=monotonic, sleep=sleep)
+    monkeypatch.setattr(sys.modules[connector.graph_startup.__module__], "time", now)
+
+    def create(**kwargs):
+        candidate = world.join(**kwargs)
+        if kwargs["rank"] != 0:
+            return candidate
+        if failure == "group":
+            raise RuntimeError("group unavailable")
+        if failure == "overlap":
+            world.windows[f"comm-{kwargs['group_name']}-0"] = world.windows[
+                connector.group_name
+            ]
+        return candidate
+
+    def destroy(pg):
+        world.torch.destroyed.append(pg)
+        if pg is not group:
+            return
+        if failure == "destroy":
+            raise RuntimeError("destroy failed")
+        now.monotonic = lambda: float("inf")
+
+    monkeypatch.setattr(world.module, "init_afd_process_group", create)
+    monkeypatch.setattr(world.torch.distributed, "destroy_process_group", destroy)
+    args = (str(uuid4()), "fresh", 1234, monotonic() + 5)
+    with pytest.raises(
+        (TimeoutError, RuntimeError), match="group|overlap|destroy|expired"
+    ):
+        world.rebuild(args[0])
+    with pytest.raises((TimeoutError, RuntimeError)):
+        connector.rebuild_session(*args)
+    with pytest.raises(RuntimeError, match="Retain"):
+        connector.close()
+    assert connector.cam_pg is (None if failure == "late" else group)
+    assert session.comm_args is not None
+    if failure in {"destroy", "late"}:
+        assert sum(pg is group for pg in world.torch.destroyed) == 1
+    else:
+        assert not world.torch.destroyed

@@ -3,10 +3,17 @@
 """Host recording boundary for CAM native messages; no device simulation."""
 
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from inspect import Parameter, Signature
+from threading import local
+from time import monotonic
 from types import SimpleNamespace
 
 from afd_plugin.config import AFDConfig
+from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import FFNGraphPlan
+from afd_plugin.connectors.npu.async_cam_runtime.async_cam_window import HCCLWindow
+from tests.unit.fakes.async_cam_startup import MemoryStore
 
 
 class _FakeTensor:
@@ -14,6 +21,7 @@ class _FakeTensor:
         self.shape = (shape,) if isinstance(shape, int) else tuple(shape)
         self.dtype = dtype
         self.device = device
+        self.pinned = False
 
     def to(self, *, dtype):
         self.dtype = dtype
@@ -40,6 +48,14 @@ class FakePullState(_FakeTensor):
         return self
 
     def __getitem__(self, index):
+        if isinstance(index, slice):
+
+            def copy(source, *, non_blocking):
+                assert source.pinned and source.dtype == "int64" and non_blocking
+                assert index.stop == index.start + 1
+                self.words[index.start] = 1
+
+            return SimpleNamespace(copy_=copy)
         return SimpleNamespace(
             item=lambda: self.words.get(index, 0),
             fill_=lambda value: self.words.__setitem__(index, value),
@@ -227,8 +243,152 @@ def recording_cam_connector(
         _afd_config(role=role),
         0,
     )
-    monkeypatch.setattr(connector.graph_startup, "phase", lambda phase: None)
+    monkeypatch.setattr(
+        connector.graph_startup, "phase", lambda phase, deadline=None: None
+    )
     connector.ffn_session().initialize("npu:0", "recorded")
     connector._initialized = True
     fake_torch.ops.afd_ascend.calls.clear()
     return SimpleNamespace(connector=connector, torch=fake_torch)
+
+
+class RecordingCAMTorch(_FakeTorch):
+    """Record pinned writes, stream waits and probe launches at the torch API."""
+
+    def __init__(self):
+        super().__init__()
+        self.copies = []
+        self.routes = []
+        self.stream = local()
+        self.destroyed: list[SimpleNamespace] = []
+        self.distributed = SimpleNamespace(destroy_process_group=self.destroyed.append)
+        self.inference_mode = nullcontext
+        self.npu.Stream = lambda device: object()
+        self.npu.stream = self.use_stream
+        self.npu.current_stream = lambda device=None: self.npu
+        self.npu.Event = lambda: SimpleNamespace(
+            record=lambda: None, query=lambda: True
+        )
+
+    def use_stream(self, stream):
+        self.stream.current = stream
+        return nullcontext()
+
+    def ones(self, shape, *, dtype, device="cpu", pin_memory=False):
+        tensor = _FakeTensor(shape, dtype=dtype, device=device)
+        tensor.pinned = pin_memory
+        return tensor
+
+    def zeros(self, shape, *, dtype, device):
+        dest = super().zeros(shape, dtype=dtype, device=device)
+
+        def view(word_dtype):
+            def copy(source, *, non_blocking):
+                self.copies.append(
+                    (dest, word_dtype, source, non_blocking, self.stream.current)
+                )
+
+            return SimpleNamespace(copy_=copy)
+
+        dest.view = view
+        return dest
+
+    def tensor(self, routes, *, dtype, device):
+        self.routes.append(routes)
+        return SimpleNamespace(view=lambda *shape: _FakeTensor(shape, dtype=dtype))
+
+    def full(self, shape, value, *, device):
+        return _FakeTensor(shape, dtype="fp32", device=device)
+
+    def isfinite(self, tensor):
+        return SimpleNamespace(all=lambda: SimpleNamespace(item=lambda: True))
+
+
+class RecoveryTestWorld:
+    """Real startup negotiation over a fresh in-memory Store per group."""
+
+    def __init__(self, monkeypatch, module, *, mega=False):
+        self.mega = mega
+        self.module = module
+        self.torch = RecordingCAMTorch()
+        self.stores = {}
+        self.requests = []
+        self.windows = {}
+        monkeypatch.setitem(sys.modules, "torch", self.torch)
+        monkeypatch.setitem(
+            sys.modules,
+            "vllm",
+            SimpleNamespace(
+                envs=SimpleNamespace(VLLM_PLUGINS=["afd_recovery"]),
+            ),
+        )
+        monkeypatch.setattr(module, "torch", self.torch)
+        monkeypatch.setattr(module, "init_afd_process_group", self.join)
+        monkeypatch.setattr(module, "query_hccl_window", self.window)
+        self.members = [self.connector(rank) for rank in range(4)]
+        self.run(lambda member: member.init_afd_connector())
+        self.torch.ops.afd_ascend.calls.clear()
+
+    def connector(self, rank, change_id=None):
+        config = cam_vllm_config(
+            extra_config={"ffn_mega_moe": self.mega, "dynamicQuant": 1}
+        )
+        config.parallel_config.__dict__.update(
+            _api_process_count=1,
+            data_parallel_size_local=1,
+            enable_dbo=False,
+            use_ubatching=False,
+        )
+        config.model_config.enforce_eager = True
+        afd = AFDConfig(
+            connector="CAMAsyncAFDConnector",
+            async_dp=True,
+            num_attention_ranks=2,
+            num_ffn_ranks=2,
+            role="attention" if rank < 2 else "ffn",
+            dp_rank_offset=rank if rank < 2 else None,
+            ep_rank_offset=rank - 2 if rank >= 2 else None,
+            change_id=change_id,
+            host="fresh" if change_id else "old",
+            port=1234,
+        )
+        member = self.module.CAMAsyncAFDConnector(0, 0, config, afd, rank % 2)
+        if rank >= 2:
+            member.graph_startup.plan = FFNGraphPlan(signature="loaded", layer_ids=(3,))
+        return member
+
+    def join(self, *, group_name, init_method, rank, store_callback, **kwargs):
+        self.requests.append((group_name, init_method, rank))
+        store = self.stores.setdefault(group_name, MemoryStore())
+        store_callback(store)
+        name = f"comm-{group_name}-{rank}"
+        self.windows[name] = HCCLWindow(len(self.stores) * 1024, 512)
+        backend = SimpleNamespace(
+            get_hccl_comm_name=lambda r: name if r == rank else ""
+        )
+        return SimpleNamespace(_get_backend=lambda device: backend)
+
+    def window(self, name, rank):
+        assert name.endswith(f"-{rank}")
+        return self.windows[name]
+
+    def run(self, operation):
+        with ThreadPoolExecutor(max_workers=len(self.members)) as pool:
+            futures = [pool.submit(operation, member) for member in self.members]
+            return [future.result(timeout=5) for future in futures]
+
+    def rebuild(self, change_id, *replacements):
+        deadline = monotonic() + 5
+        for rank in replacements:
+            self.members[rank] = self.connector(rank, change_id)
+
+        def switch(member):
+            if member.world_rank in replacements:
+                member.init_afd_connector()
+                return member.is_initialized
+            session = member.ffn_session()
+            session.stop_submitting()
+            session.issue_cancel_copy()
+            return member.rebuild_session(change_id, "fresh", 1234, deadline)
+
+        return self.run(switch)

@@ -1,0 +1,745 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+"""Exercise the worker protocol with host-only NPU and CAM boundaries."""
+
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from threading import Event
+from types import SimpleNamespace
+
+import pytest
+
+from afd_plugin.v1.fault_tolerance import worker_control_channel
+from afd_plugin.v1.fault_tolerance.worker_control_channel import RecoverCommand
+from afd_plugin.v1.worker.npu.recovery import CAMReceiverStoppedError
+from tests.unit.fakes.async_cam_startup import startup_world
+from tests.unit.fakes.async_ffn import (
+    HostAsyncOutput,
+    load_async_modules,
+    load_ffn_owners,
+    load_host_module,
+)
+from tests.unit.fakes.fault_tolerance import CHANGE, NEXT
+
+WAIT = 10
+RANK = 1
+
+
+def stream(handle):
+    return SimpleNamespace(npu_stream=handle, query=lambda: False)
+
+
+class Session:
+    requires_drain = False
+
+    def __init__(self, events):
+        self.events = events
+        self.entered = Event()
+        self.cancelled = Event()
+        self.drained = True
+
+    def submission(self):
+        return nullcontext(True)
+
+    def stop_submitting(self):
+        self.events.append("fence")
+
+    def issue_cancel_copy(self):
+        self.events.append("copy")
+        self.cancelled.set()
+        return stream(90)
+
+    def wait_submissions_stopped(self, deadline):
+        self.events.append("idle")
+        return self.drained
+
+    def before_first_step(self):
+        self.events.append("start")
+
+    def keep_serving(self, shutdown):
+        return not shutdown
+
+
+class Connector:
+    is_initialized = True
+
+    def __init__(self):
+        self.events: list[str | tuple] = []
+        self.session = Session(self.events)
+        self.world_rank = RANK
+        self.graph_startup = SimpleNamespace(
+            fail=lambda exc: self.events.append(str(exc))
+        )
+        self.retired = True
+        self.verified = True
+
+    def ffn_session(self):
+        return self.session
+
+    def recv_attn_output(self):
+        session = self.session
+        session.entered.set()
+        assert session.cancelled.wait(WAIT)
+        raise CAMReceiverStoppedError(session)
+
+    def rebuild_session(self, change_id, host, port, deadline, *, release_graph=None):
+        if release_graph:
+            release_graph()
+        self.events.append(("rebuild", change_id, host, port, deadline))
+        if self.retired:
+            self.session = Session(self.events)
+        return self.retired
+
+    def verify_session(self, change_id, deadline):
+        self.events.append(("verify", change_id, deadline))
+        return self.verified
+
+    def commit_graph_startup(self):
+        pass
+
+    def close(self):
+        self.events.append("close")
+        self.session.cancelled.set()
+
+
+@pytest.fixture
+def workers(monkeypatch):
+    _, runner, ffn = load_ffn_owners(monkeypatch, load_async_modules(monkeypatch))
+    monkeypatch.setitem(
+        sys.modules,
+        "afd_plugin.v1.worker.npu.attention_model_runner_v2",
+        SimpleNamespace(AFDNPUAttentionModelRunnerV2=object),
+    )
+    attention = load_host_module(
+        monkeypatch, "afd_plugin.v1.worker.npu.attention_worker"
+    )
+    ffn.torch.npu.current_stream.return_value = stream(10)
+    monkeypatch.setitem(
+        sys.modules, "torch_npu.npu", SimpleNamespace(get_task_queue_enable=lambda: 0)
+    )
+    acl = SimpleNamespace(stream_abort=lambda handle: 0)
+    monkeypatch.setitem(sys.modules, "acl", SimpleNamespace(rt=acl))
+
+    def make(*, receiver=False, replacement=None, bind=True, tp_rank=None, graph=False):
+        connector = Connector()
+        if receiver:
+            worker = ffn.AFDNPUFFNWorker.__new__(ffn.AFDNPUFFNWorker)
+            worker._ffn_thread = worker._ffn_loop_error = None
+            worker._cpu_binding_attempted = True
+            model = runner.AsyncNPUFFNModelRunner.__new__(runner.AsyncNPUFFNModelRunner)
+            model.__dict__.update(
+                model=object(),
+                prof=None,
+                layer_ids=(1,),
+                session=connector.session,
+                effective_mode="eager",
+                _first_step=True,
+                _is_shutdown=False,
+                _failure=None,
+                _graph=None,
+                _mega_executor=None,
+                _layered_executor=object(),
+            )
+        else:
+            worker = attention.AFDNPUAttentionWorker.__new__(
+                attention.AFDNPUAttentionWorker
+            )
+            slots: dict[str, int] = {}
+
+            def finish_requests(output):
+                for request_id in output.finished_req_ids:
+                    slots.pop(request_id, None)
+
+            model = SimpleNamespace(
+                req_states=SimpleNamespace(req_id_to_index=slots),
+                finish_requests=finish_requests,
+                main_stream=stream(11),
+                output_copy_stream=stream(12),
+                speculator=None,
+                sync_spec_pp_cpu_counts=False,
+                execute_model=lambda step: None,
+                execute_model_state=None,
+            )
+        if graph and not receiver:
+            model.release_afd_graph = lambda: connector.events.append("release")
+            model.recover_afd_graph = lambda: connector.events.append("capture")
+            model.verify_afd_graph = lambda: connector.events.append("replay")
+        model.connector = connector
+        model.afd_config = SimpleNamespace(change_id=replacement)
+        worker.device = "npu:0"
+        worker.model_config = SimpleNamespace(enforce_eager=not graph)
+        worker.model_runner = model
+        worker.rank = tp_rank or 0
+        worker.parallel_config = SimpleNamespace(
+            data_parallel_rank=RANK,
+            tensor_parallel_size=2 if tp_rank is not None else 1,
+        )
+        worker.synchronize_device = lambda: connector.events.append("sync")
+        if bind:
+            worker.bind_afd_recovery(RANK)
+        return worker
+
+    return SimpleNamespace(make=make, acl=acl)
+
+
+@pytest.fixture
+def command():
+    return RecoverCommand(str(CHANGE), 0, RANK, time.monotonic() + WAIT)
+
+
+def prepare(worker, command):
+    events = worker.model_runner.connector.events
+    worker.prepare_afd_recovery(command, lambda: events.append("accepted"))
+
+
+def rebuild(worker, command):
+    return worker.rebuild_afd_group(
+        command.change_id, command.generation, "store", 13501, command.deadline
+    )
+
+
+def test_concurrent_workers_do_not_share_locks_or_consume_prepared_twice(
+    workers, command
+):
+    one, two = workers.make(), workers.make()
+    syncing, release = Event(), Event()
+
+    def synchronize():
+        syncing.set()
+        assert release.wait(WAIT)
+
+    one.synchronize_device = synchronize
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(prepare, one, command)
+        try:
+            assert syncing.wait(WAIT)
+            with pytest.raises(RuntimeError, match="PREPARED"):
+                rebuild(one, command)
+            pool.submit(prepare, two, command).result(WAIT)
+            assert rebuild(two, command) == RANK
+        finally:
+            release.set()
+        first.result(WAIT)
+        attempts = [pool.submit(rebuild, one, command) for _ in range(2)]
+        errors = [attempt.exception(WAIT) for attempt in attempts]
+        assert errors.count(None) == 1
+        assert sum(isinstance(e, RuntimeError) for e in errors) == 1
+    assert one.afd_generation == two.afd_generation == 1
+    with pytest.raises(RuntimeError, match="stale"):
+        prepare(one, command)
+    assert one.model_runner.connector.events == [
+        "fence",
+        "accepted",
+        "copy",
+        "idle",
+        ("rebuild", str(CHANGE), "store", 13501, command.deadline),
+        ("verify", str(CHANGE), command.deadline),
+    ]
+
+
+@pytest.mark.parametrize("bad_stream", [False, True])
+def test_attention_wait_checks_the_actual_aborted_copy_stream(
+    workers, command, bad_stream
+):
+    worker = workers.make()
+    runner = worker.model_runner
+    events = runner.connector.events
+    waiting, wake = Event(), Event()
+
+    class Output(HostAsyncOutput):
+        def get_output(self):
+            waiting.set()
+            assert wake.wait(WAIT)
+            raise RuntimeError("ACL_ERROR_RT_STREAM_ABORT")
+
+        def get_kv_connector_output(self):
+            return "kv-finished"
+
+    def abort(handle):
+        events.append(("abort", handle))
+        wake.set()
+        return 0
+
+    if bad_stream:
+        runner.output_copy_stream.query = lambda: True
+    workers.acl.stream_abort = abort
+    runner.sample_tokens = lambda grammar: Output()
+    worker.execute_model(SimpleNamespace(num_scheduled_tokens={"one": 1}))
+    pending = worker.sample_tokens(None)
+    with ThreadPoolExecutor(1) as pool:
+        result = pool.submit(pending.get_output)
+        assert waiting.wait(WAIT)
+        if bad_stream:
+            with pytest.raises(RuntimeError, match="ACL_ERROR_RT_STREAM_ABORT"):
+                prepare(worker, command)
+            with pytest.raises(RuntimeError, match="ACL_ERROR_RT_STREAM_ABORT"):
+                result.result(WAIT)
+            assert "sync" not in events
+            return
+        prepare(worker, command)
+        output = result.result(WAIT)
+    assert output.req_ids == ["one"] and output.kv_connector_output == "kv-finished"
+    assert events == [
+        "fence",
+        "accepted",
+        "copy",
+        ("abort", 11),
+        ("abort", 12),
+        "idle",
+        "sync",
+    ]
+
+
+def test_attention_cancels_between_forward_and_sampling_and_rejects_late_output(
+    workers, command
+):
+    worker = workers.make()
+    runner = worker.model_runner
+    runner.sample_tokens = lambda grammar: SimpleNamespace(result="fresh")
+    assert (
+        worker.execute_model(SimpleNamespace(num_scheduled_tokens={"old": 1})) is None
+    )
+    runner.execute_model_state = object()
+    runner.req_states.req_id_to_index.update(old=0, previous=1)
+    prepare(worker, command)
+    assert worker.sample_tokens(None).req_ids == ["old"]
+    assert worker.execute_model(
+        SimpleNamespace(num_scheduled_tokens={"queued": 1})
+    ).req_ids == ["queued"]
+    assert worker.sample_tokens(None).req_ids == ["queued"]
+    assert rebuild(worker, command) == RANK
+    assert runner.execute_model_state is None
+    assert not runner.req_states.req_id_to_index
+    assert worker.sample_tokens(None).result == "fresh"
+
+
+@pytest.mark.parametrize("tp_rank", [None, 0, 1])
+def test_graph_drain_precedes_retirement_and_replay_precedes_probe(
+    workers, command, tp_rank
+):
+    worker = workers.make(graph=True, tp_rank=tp_rank)
+    rank = RANK if tp_rank is None else tp_rank
+    workers.acl.stream_abort = lambda _: pytest.fail("graph streams must drain")
+    runner = worker.model_runner
+    events = runner.connector.events
+    runner.execute_model = lambda _: events.append("forward")
+    runner.sample_tokens = lambda _: SimpleNamespace(
+        kv_connector_output=None, sampled_token_ids=[[7]]
+    )
+    prepare(worker, command)
+    assert (
+        worker.execute_model(SimpleNamespace(num_scheduled_tokens={"old": 1})) is None
+    )
+    assert worker.sample_tokens(None).req_ids == ["old"]
+    with pytest.raises(RuntimeError, match="PREPARED"):
+        rebuild(worker, command)
+    assert worker.finish_afd_execution(command.change_id, 0, command.deadline) == rank
+    assert rebuild(worker, command) == rank
+    assert [e[0] if isinstance(e, tuple) else e for e in events] == [
+        "fence",
+        "accepted",
+        "copy",
+        "forward",
+        "idle",
+        "sync",
+        "release",
+        "rebuild",
+        "capture",
+        "replay",
+        "verify",
+    ]
+
+
+def test_failed_recapture_isolates_the_installed_session(workers, command):
+    worker = workers.make(graph=True)
+    runner = worker.model_runner
+
+    def fail():
+        raise RuntimeError("recapture failed")
+
+    runner.recover_afd_graph = fail
+    prepare(worker, command)
+    worker.finish_afd_execution(command.change_id, 0, command.deadline)
+    with pytest.raises(RuntimeError, match="recapture failed"):
+        rebuild(worker, command)
+    assert runner.connector.events[-1] == "recapture failed"
+    assert worker.afd_generation == 0
+    with pytest.raises(RuntimeError, match="PREPARED"):
+        rebuild(worker, command)
+
+
+@pytest.mark.parametrize("before_forward", [True, False])
+def test_tp_cancel_preserves_paired_execution_until_ordered_finish(
+    workers, command, before_forward
+):
+    worker = workers.make(tp_rank=0)
+    runner = worker.model_runner
+    workers.acl.stream_abort = lambda _: pytest.fail("TP streams must drain naturally")
+    events = runner.connector.events
+    runner.execute_model = lambda _: events.append("forward")
+
+    def sample(_):
+        events.append("sample")
+        return SimpleNamespace(kv_connector_output="kv", sampled_token_ids=[[7]])
+
+    runner.sample_tokens = sample
+    step = SimpleNamespace(num_scheduled_tokens={"old": 1})
+    if before_forward:
+        prepare(worker, command)
+    assert worker.execute_model(step) is None
+    if not before_forward:
+        prepare(worker, command)
+    result = worker.sample_tokens(None)
+    assert (result.req_ids, result.kv_connector_output) == (["old"], "kv")
+    assert not getattr(result, "sampled_token_ids", None)
+    assert events.index("forward") < events.index("sample")
+    assert "copy" in events and "sync" not in events
+    with pytest.raises(RuntimeError, match="PREPARED"):
+        rebuild(worker, command)
+    args = command.change_id, command.generation, command.deadline
+    assert worker.finish_afd_execution(*args) == 0
+    assert events[-1] == "sync"
+    with pytest.raises(RuntimeError, match="matching cancellation"):
+        worker.finish_afd_execution(*args)
+    assert rebuild(worker, command) == 0
+    assert worker.sample_tokens(None).sampled_token_ids == [[7]]
+
+
+def test_tp_prepare_failure_cannot_skip_an_already_broadcast_forward(workers, command):
+    worker = workers.make(tp_rank=1)
+    runner = worker.model_runner
+
+    def fail():
+        raise RuntimeError("cancel copy failed")
+
+    runner.connector.session.issue_cancel_copy = fail
+    with pytest.raises(RuntimeError, match="cancel copy failed"):
+        prepare(worker, command)
+    assert (
+        worker.execute_model(SimpleNamespace(num_scheduled_tokens={"old": 1})) is None
+    )
+    with pytest.raises(RuntimeError, match="cancel copy failed"):
+        worker.finish_afd_execution(
+            command.change_id, command.generation, command.deadline
+        )
+    with pytest.raises(RuntimeError, match="PREPARED"):
+        rebuild(worker, command)
+
+
+def test_tp_finish_propagates_non_output_rank_execution_failure(workers, command):
+    worker = workers.make(tp_rank=1)
+    prepare(worker, command)
+
+    def fail(_):
+        raise RuntimeError("collective failed")
+
+    worker.model_runner.sample_tokens = fail
+    with pytest.raises(RuntimeError, match="collective failed"):
+        worker.sample_tokens(None)
+    with pytest.raises(RuntimeError, match="collective failed"):
+        worker.finish_afd_execution(
+            command.change_id, command.generation, command.deadline
+        )
+    with pytest.raises(RuntimeError, match="PREPARED"):
+        rebuild(worker, command)
+
+
+def test_receiver_exits_without_close_then_restarts_once_on_new_session(
+    workers, command
+):
+    worker = workers.make(receiver=True)
+    connector = worker.model_runner.connector
+    old = connector.session
+    worker.start_ffn_server_loop()
+    try:
+        assert old.entered.wait(WAIT)
+        prepare(worker, command)
+        assert connector.events == [
+            "start",
+            "fence",
+            "accepted",
+            "copy",
+            "idle",
+            "sync",
+        ]
+        assert rebuild(worker, command) == RANK
+        assert connector.session is not old and connector.session.entered.wait(WAIT)
+        with pytest.raises(RuntimeError, match="PREPARED"):
+            rebuild(worker, command)
+        worker.raise_ffn_loop_error_if_any()
+        assert connector.events.count("start") == 2
+        assert "close" not in connector.events
+    finally:
+        worker.stop_ffn_server_loop()
+
+
+def test_rearmed_mega_executor_uses_new_group_and_state(workers):
+    model = workers.make(receiver=True).model_runner
+    connector = model.connector
+    connector.session = Session(connector.events)
+    connector.comm_args, connector.group_name = object(), "rebuilt"
+    bound = []
+    model._mega_executor = SimpleNamespace(
+        bind_communication=lambda *arguments: bound.append(arguments)
+    )
+    model.rebind_afd_session()
+    assert model.session is connector.session
+    assert bound == [(connector.comm_args, "rebuilt")]
+    assert not model.receiver_exited
+
+
+@pytest.mark.parametrize("failure", ["drain", "sync", "retirement", "verify"])
+def test_failure_seals_the_round_and_retains_original_error(workers, command, failure):
+    worker = workers.make()
+    connector = worker.model_runner.connector
+    connector.session.drained = failure != "drain"
+    connector.retired = failure != "retirement"
+    connector.verified = failure != "verify"
+    if failure == "sync":
+
+        def fail():
+            raise OSError("device failure")
+
+        worker.synchronize_device = fail
+    if failure in ("drain", "sync"):
+        with pytest.raises(OSError if failure == "sync" else RuntimeError):
+            prepare(worker, command)
+        assert not any(isinstance(e, tuple) for e in connector.events)
+    else:
+        prepare(worker, command)
+        with pytest.raises(RuntimeError, match="retirement|verification"):
+            rebuild(worker, command)
+    with pytest.raises(RuntimeError, match="PREPARED"):
+        rebuild(worker, command)
+    with pytest.raises(RuntimeError, match="overlapping"):
+        prepare(worker, command)
+    assert worker.afd_generation == 0
+
+
+def test_expiry_after_device_sync_prevents_rebuild(monkeypatch, workers, command):
+    worker = workers.make()
+    clock = SimpleNamespace(monotonic=lambda: command.deadline - 1)
+    monkeypatch.setattr(worker_control_channel, "time", clock)
+    worker.synchronize_device = lambda: setattr(
+        clock, "monotonic", lambda: command.deadline
+    )
+    with pytest.raises(TimeoutError):
+        prepare(worker, command)
+    with pytest.raises(RuntimeError, match="PREPARED"):
+        worker.rebuild_afd_group(
+            command.change_id, 0, "store", 13501, command.deadline + 1
+        )
+
+
+def test_replacement_verifies_only_the_configured_change(workers, command):
+    worker = workers.make(replacement=command.change_id)
+    with pytest.raises(RuntimeError, match="unexpected"):
+        worker.verify_afd_replacement(str(NEXT), 0, command.deadline)
+    assert worker.verify_afd_replacement(command.change_id, 0, command.deadline) == RANK
+    assert worker.afd_generation == 0
+    assert worker.model_runner.connector.events == [
+        ("verify", command.change_id, command.deadline)
+    ]
+
+
+@pytest.mark.parametrize(
+    "method,args",
+    [
+        ("determine_available_memory", ()),
+        ("initialize_from_config", (None,)),
+        ("compile_or_warm_up_model", ()),
+    ],
+)
+def test_replacement_attention_failure_before_binding_reaches_peer(
+    workers, command, monkeypatch, method, args
+):
+    worker = workers.make(graph=True, replacement=command.change_id, bind=False)
+    startup, peer = startup_world(1, 1)
+    worker.model_runner.connector.graph_startup = startup
+
+    def fail(*args):
+        raise OSError("replacement initialization failed")
+
+    monkeypatch.setattr(type(worker).__base__, method, fail, raising=False)
+    with pytest.raises(OSError, match="replacement initialization failed"):
+        getattr(worker, method)(*args)
+    with pytest.raises(RuntimeError, match="replacement initialization failed"):
+        peer.check_failure()
+
+
+@pytest.mark.parametrize("replacement", [True, False])
+def test_receiver_failure_interrupts_probe_and_keeps_failed_worker_isolated(
+    workers, command, replacement
+):
+    worker = workers.make(
+        receiver=True,
+        graph=True,
+        replacement=command.change_id if replacement else None,
+    )
+    connector = worker.model_runner.connector
+    peer, startup = startup_world(1, 1)
+    connector.graph_startup = startup
+    verifying = Event()
+
+    def fail_receiver(shutdown):
+        assert verifying.wait(WAIT)
+        raise OSError("graph completion failed")
+
+    def verify(change, deadline):
+        verifying.set()
+        startup.phase("probe", deadline)
+        return True
+
+    worker.model_runner.execute_connector_driven_step = fail_receiver
+    connector.verify_session = verify
+    if replacement:
+        worker.start_ffn_server_loop()
+    else:
+        worker.model_runner.release_afd_graph = lambda: None
+        prepare(worker, command)
+    with pytest.raises(OSError, match="graph completion failed"):
+        if replacement:
+            worker.verify_afd_replacement(command.change_id, 0, command.deadline)
+        else:
+            rebuild(worker, command)
+    with pytest.raises(RuntimeError, match="worker loop failed"):
+        worker.wait_afd_execution_exit(command)
+    with pytest.raises(RuntimeError, match="graph completion failed"):
+        peer.check_failure()
+    worker.raise_ffn_loop_error_if_any()
+    with pytest.raises(RuntimeError, match="worker loop failed"):
+        worker.check_afd_execution()
+    assert "close" not in connector.events
+
+
+def test_replacement_receiver_failure_before_verify_reaches_peer(workers, command):
+    worker = workers.make(receiver=True, graph=True, replacement=command.change_id)
+    peer, startup = startup_world(1, 1)
+    worker.model_runner.connector.graph_startup = startup
+
+    def fail_receiver(shutdown):
+        raise OSError("receiver launch failed")
+
+    worker.model_runner.execute_connector_driven_step = fail_receiver
+    worker.start_ffn_server_loop()
+    with pytest.raises(RuntimeError, match="worker loop failed"):
+        worker.wait_afd_execution_exit(command)
+    with pytest.raises(RuntimeError, match="receiver launch failed"):
+        peer.check_failure()
+    with pytest.raises(OSError, match="receiver launch failed"):
+        worker.verify_afd_replacement(command.change_id, 0, command.deadline)
+
+
+def test_unclaimed_output_does_not_wait_on_a_retired_copy_event(workers, command):
+    worker = workers.make()
+
+    class Output(HostAsyncOutput):
+        def get_output(self):
+            pytest.fail("old copy event must never be read")
+
+        def get_kv_connector_output(self):
+            return None
+
+    worker.model_runner.sample_tokens = lambda grammar: Output()
+    worker.execute_model(SimpleNamespace(num_scheduled_tokens={"old": 1}))
+    pending = worker.sample_tokens(None)
+    prepare(worker, command)
+    assert rebuild(worker, command) == RANK
+    worker.execute_model(SimpleNamespace(num_scheduled_tokens={"fresh": 1}))
+    assert pending.get_output().req_ids == ["old"]
+
+
+def test_unrelated_receiver_failure_is_not_an_expected_cancel(workers, command):
+    worker = workers.make(receiver=True)
+    connector = worker.model_runner.connector
+    session = connector.session
+
+    def fail():
+        session.entered.set()
+        assert session.cancelled.wait(WAIT)
+        raise CAMReceiverStoppedError(Session([]))
+
+    connector.recv_attn_output = fail
+    worker.start_ffn_server_loop()
+    assert session.entered.wait(WAIT)
+    with pytest.raises(CAMReceiverStoppedError) as caught:
+        prepare(worker, command)
+    assert caught.value.session is not session
+    assert "sync" not in connector.events
+    with pytest.raises(RuntimeError, match="PREPARED"):
+        rebuild(worker, command)
+
+
+def test_prepared_round_rejects_an_unrelated_deadline_or_changed_session(
+    workers, command
+):
+    worker = workers.make()
+    connector = worker.model_runner.connector
+    prepare(worker, command)
+    with pytest.raises(RuntimeError, match="PREPARED"):
+        worker.rebuild_afd_group(str(CHANGE), 0, "store", 13501, command.deadline + 1)
+    connector.session = Session([])
+    with pytest.raises(RuntimeError, match="changed"):
+        rebuild(worker, command)
+    assert connector.events[-1] == "sync"
+
+
+def test_model_streams_include_speculative_copy_dependencies(workers, command):
+    worker = workers.make()
+    runner = worker.model_runner
+    runner.speculator = object()
+    runner.draft_tokens_handler = SimpleNamespace(copy_stream=stream(13))
+    runner.num_computed_tokens_stream = stream(14)
+    aborted = []
+
+    def abort(handle):
+        aborted.append(handle)
+        return 0
+
+    workers.acl.stream_abort = abort
+    worker.execute_model(SimpleNamespace(num_scheduled_tokens={"old": 1}))
+    prepare(worker, command)
+    assert set(aborted) == {11, 12, 13, 14}
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_cancellation_as_sampling_returns_keeps_kv_completion(
+    workers, command, asynchronous
+):
+    worker = workers.make()
+    runner = worker.model_runner
+    sampling = Event()
+    session = runner.connector.session
+
+    class Output(HostAsyncOutput):
+        def get_kv_connector_output(self):
+            return "kv-finished"
+
+    def sample(grammar):
+        sampling.set()
+        assert session.cancelled.wait(WAIT)
+        if asynchronous:
+            return Output()
+        return SimpleNamespace(
+            kv_connector_output="kv-finished", sampled_token_ids=[[7]]
+        )
+
+    runner.sample_tokens = sample
+    worker.execute_model(SimpleNamespace(num_scheduled_tokens={"old": 1}))
+    with ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(worker.sample_tokens, None)
+        assert sampling.wait(WAIT)
+        prepare(worker, command)
+        result = pending.result(WAIT)
+    assert result.req_ids == ["old"]
+    assert result.kv_connector_output == "kv-finished"
+    assert not getattr(result, "sampled_token_ids", [])
+
+
+def test_binding_rejects_a_connector_without_rebuild_and_verification(workers):
+    worker = workers.make(bind=False)
+    worker.model_runner.connector = SimpleNamespace(ffn_session=lambda: Session([]))
+    with pytest.raises(RuntimeError, match="connector does not support recovery"):
+        worker.bind_afd_recovery(RANK)

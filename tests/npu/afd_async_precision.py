@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -52,9 +53,18 @@ def main(argv: list[str] | None = None) -> int:
         help="Repeated reuse of the same HCCL windows",
     )
     parser.add_argument("--output", type=Path, help="Optional rank-zero JSON report")
+    parser.add_argument(
+        "--cancel-receives",
+        action="store_true",
+        help="Cancel unmatched TP1 Push receives after precision checks",
+    )
     args = parser.parse_args(argv)
     try:
         config = config_from_args(args)
+        if args.cancel_receives:
+            if config.tp_size != 1:
+                raise ValueError("--cancel-receives requires --tp-size 1")
+            config = replace(config, cancel_receives=True)
         if not 1 <= args.iterations <= MAX_LAYER_INDEX + 1:
             raise ValueError("iterations must be positive and fit uint32 layer IDs")
     except ValueError as error:
@@ -80,6 +90,10 @@ def main(argv: list[str] | None = None) -> int:
                         flush=True,
                     )
             passed = not any(rank["failures"] for ranks in rounds for rank in ranks)
+            if passed and config.cancel_receives:
+                report["cancellation"] = harness.gather_reports(
+                    harness.check_receive_cancellation()
+                )
             report.update(status="passed" if passed else "failed", rounds=rounds)
         report["cleanup_complete"] = True
         if harness.rank == 0:

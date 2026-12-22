@@ -159,6 +159,11 @@ vllm serve "$MODEL" "${COMMON_ARGS[@]}" "${A_EXEC_ARGS[@]}" \
 
 ## Independently numbered services
 
+The [recovery probe](../../../../docs/design/module/connector_contracts.md#cam-session-recovery)
+runs on independently numbered Attention ranks during cold start and when
+verifying a rebuilt group. The [single-container A3 procedure](../../../../tests/npu/AFD_RECOVERY_A3.md)
+uses the target model without speculative decoding and starts each service separately.
+
 For two Attention and two FFN services on eight devices, run the commands
 above once per service with TP1 and
 `--data-parallel-size 2 --data-parallel-size-local 2`. Set both global role
@@ -166,7 +171,25 @@ counts to 4 in all four commands and use the same CAM Store address. Give
 each service its own devices and, on a shared host, distinct HTTP and DP RPC
 ports. Add `dp_rank_offset` of 0 or 2 to the respective Attention service's
 `afd` object and `ep_rank_offset` of 0 or 2 to the respective FFN service's
-`afd` object.
+`afd` object. This is a cold start. Omit the experimental
+[recovery fields](../../../../docs/configuration.md#fixed-slot-recovery)
+and leave `afd_recovery` out of the plugin list for these commands.
+Run the [native receive cancellation check](../../../../tests/npu/README.md#push-receive-cancellation)
+in a separate launch.
+
+For a recovery run, enable the endpoint on all services from cold start.
+For the experimental eight-DIE AsyncPush TP2 layout, change each Attention
+service to DP1/TP2 (local DP1, offsets 0 and 1), use
+`--distributed-executor-backend mp --no-async-scheduling` on Attention and
+set `attn_ranks_per_dp=2` on all services. Keep both role totals at four
+and both FFN services at DP2/TP1 with EP and offsets 0 and 2.
+Use eager mode without speculative decoding, DBO or KV transfer.
+After all failed process trees exit, send the
+[local target](../../../../docs/configuration.md#fixed-slot-recovery) to
+each survivor. Launch each replacement with its original model and rank
+interval and the same new round UUID and Store. For an experimental pair,
+start both before waiting for readiness. No role changes its worker count
+or reloads surviving weights.
 
 ## Prefill/Decode deployment
 
