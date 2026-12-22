@@ -76,6 +76,8 @@ runtime extension surfaces stable.
 | Configuration schema and parsing | [`afd_plugin/config.py`](../../../afd_plugin/config.py), [`afd_plugin/config_utils.py`](../../../afd_plugin/config_utils.py) | [`test_config.py`](../../../tests/unit/config/test_config.py) |
 | Recovery HTTP routes | [`api_router.py`](../../../afd_plugin/entrypoints/serve/fault_tolerance/api_router.py) | [`test_api_router.py`](../../../tests/unit/entrypoints/serve/fault_tolerance/test_api_router.py) |
 | Topology and local EngineCore commands | [`manager.py`](../../../afd_plugin/v1/fault_tolerance/manager.py), [`topology.py`](../../../afd_plugin/v1/fault_tolerance/topology.py) | [`test_manager.py`](../../../tests/unit/v1/fault_tolerance/test_manager.py) |
+| Engine recovery control | [EngineCore sentinel](../../../afd_plugin/v1/fault_tolerance/engine_core_sentinel.py) | [EngineCore tests](../../../tests/unit/v1/fault_tolerance/test_engine_core_sentinel.py) |
+| Worker cancellation and Attention output ordering | [Worker control channel](../../../afd_plugin/v1/fault_tolerance/worker_control_channel.py), [Attention output queue](../../../afd_plugin/v1/fault_tolerance/attention_output_queue.py) | [Channel tests](../../../tests/unit/v1/fault_tolerance/test_worker_control_channel.py), [output tests](../../../tests/unit/v1/fault_tolerance/test_attention_output_queue.py) |
 | Runtime wiring validation | [`afd_plugin/validation.py`](../../../afd_plugin/validation.py) | [`test_validation.py`](../../../tests/unit/config/test_validation.py), [`test_runtime_classpaths.py`](../../../tests/unit/v1/worker/test_runtime_classpaths.py) |
 | Environment switches | [`afd_plugin/envs.py`](../../../afd_plugin/envs.py) | [`test_envs.py`](../../../tests/unit/test_envs.py) |
 | Lazy runtime exports | [`afd_plugin/v1/worker/__init__.py`](../../../afd_plugin/v1/worker/__init__.py), [`afd_plugin/v1/worker/npu/__init__.py`](../../../afd_plugin/v1/worker/npu/__init__.py) | [`test_runtime_classpaths.py`](../../../tests/unit/v1/worker/test_runtime_classpaths.py) |
@@ -126,6 +128,60 @@ A replacement only verifies its startup. All phases share a monotonic deadline.
 Expiration publishes failure even if an RPC cannot immediately be cancelled.
 An incomplete result or failure leaves admission closed. Motor handles
 cluster routing separately and waits for all services in the same round.
+
+### Engine recovery control
+
+With `afd_recovery` enabled, both spawned engine entry points load the
+general plugins before constructing EngineCore. A constructor patch loaded
+inside the native constructor would miss that first instance.
+
+The [EngineCore adapter](compatibility_and_patches.md#monkey-patch-inventory)
+binds the local uni or mp executor after model initialization and before
+the socket threads start. An opted-in NPU worker binds its
+[recovery state](execution_platforms.md#npu-worker-recovery) during the setup
+RPC and rejects connectors lacking cancellation support. A failed Worker
+binding stops startup.
+
+In `init_state`, `AFDTopologyEndpoints` calls `AFDTopologyManager.connect` with
+the AFD configuration, local rank count and `engine_client.engine_core`.
+The manager probes all local engines with an ordinary utility within
+`control_timeout_s` before sending the reserved fault tolerance method.
+Missing or mismatched replies stop startup. Only a replacement starts a
+verification round at this point. Native vLLM fault tolerance stays off.
+
+The frontend broadcasts a `recover_afd` instruction with the change ID,
+local generation and original deadline. On Attention, `AFDAttentionInputQueue`
+tracks new requests and client cancellations in `AFDAttentionOutputQueue`.
+The input thread closes the output queue to new inference results under
+the same lock that orders inference batches. It appends native ABORT outputs
+for unfinished requests after any queued results. Control messages continue
+to flow. The FFN daemon retains its ordinary queues.
+
+Each `EngineCoreProc` stores its `AFDEngineCoreSentinel` in `ft_sentinel`.
+The sentinel owns one duplex pipe per local Worker. One setup RPC transfers
+the endpoint directly for uni, or broadcasts a tuple of serialized one-use
+descriptors for mp. Each Worker opens only its executor rank's descriptor.
+The sentinel checks the ordered PID list against the executor at startup
+and closes all pipes before executor shutdown.
+
+For multi-TP or graph Attention the sentinel stops new steps at the native step entry,
+never between forward and sampling. The channel sends the same command to
+all Workers before waiting on any of them. It matches the entire command
+and PID on each pipe, reports ACCEPTED after all old CAM submissions are
+fenced, and completes the utility after every Worker reports CANCEL_ISSUED.
+Eager TP1 and FFN workers complete preparation on their control threads and
+report PREPARED.
+Neither path waits on the blocked inference RPC to deliver cancellation.
+
+The ordinary `afd_pause` utility runs after the admitted step and pauses
+the scheduler. The existing manager barrier then runs the first of two
+ordered executor broadcasts, `finish_afd_execution`. FIFO ordering places
+it after all admitted execute/sample RPCs, even on non-output ranks.
+All ranks must finish device synchronization before the barrier succeeds.
+Only then may `rebuild_afd_group` consume preparation. Each broadcast
+requires the local DP rank for TP1 or the ordered TP ranks and returns one EngineCore rank to
+the manager. Replacements only verify their new session. A failed or
+expired round leaves admission closed and cannot retry partial retirement.
 
 ## Registration lifecycle
 
