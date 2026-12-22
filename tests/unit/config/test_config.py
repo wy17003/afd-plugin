@@ -318,7 +318,8 @@ def test_async_connectors_enable_independent_dp(connector):
         (1, "PIECEWISE", False, False),
     ],
 )
-def test_fixed_slot_graph_recovery_admission(width, mode, pull, allowed):
+@pytest.mark.parametrize("eager_peer", [False, True])
+def test_fixed_slot_graph_recovery_admission(width, mode, pull, allowed, eager_peer):
     config = npu_async_cam_target_graph_config(
         tensor_parallel_size=width,
         _api_process_count=1,
@@ -328,12 +329,16 @@ def test_fixed_slot_graph_recovery_admission(width, mode, pull, allowed):
     config.lora_config = None
     config.cache_config = SimpleNamespace(enable_prefix_caching=False)
     config.scheduler_config.async_scheduling = False
+    config.model_config.enforce_eager = eager_peer
     config.compilation_config.cudagraph_mode.name = mode
+    if eager_peer and mode == "PIECEWISE":
+        # Local graph settings are irrelevant on the eager peer.
+        allowed = True
     fields = config.additional_config["afd"]
     fields["connector_extra_config"]["ffn_mega_moe"] = pull
     afd = afd_config_from_mapping(fields)
     if allowed:
-        validate_recovery_runtime(config, afd)
+        validate_recovery_runtime(config, afd, graph_peer=eager_peer)
     else:
         with pytest.raises(ValueError, match="recovery"):
-            validate_recovery_runtime(config, afd)
+            validate_recovery_runtime(config, afd, graph_peer=eager_peer)

@@ -586,9 +586,9 @@ def test_ffn_warmup_capture_order_and_failure_propagation(
             attn_size=2,
             tp_size=1,
             graph_startup_chunks=lambda: 2,
+            wait_graph_device=lambda event, deadline: calls.append("device-done"),
         ),
         _ffn_forward_connector_driven=lambda **kw: calls.append("transaction"),
-        _wait_graph_device=lambda event: calls.append("device-done"),
         _initialize_graph=lambda stream: calls.append("graph-resources"),
         _capture_graph=capture,
     )
@@ -630,7 +630,7 @@ def test_attention_finishes_communication_before_opening(modules, mode):
         ),
         send_attn_output=lambda *a, **k: calls.append("send"),
         recv_ffn_output=lambda *a, **k: calls.append("receive"),
-        wait_graph_device=lambda event: calls.append("device-done"),
+        wait_graph_device=lambda event, deadline: calls.append("device-done"),
     )
     connector._run_attention_startup()
     assert calls == ["send", "receive", "device-done"] + (

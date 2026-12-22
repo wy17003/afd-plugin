@@ -51,7 +51,8 @@ checks. DSpark, Attention TP2 and FULL are not covered.
 The experimental [fixed-slot recovery protocol](configuration.md#fixed-slot-recovery)
 preserves healthy workers, native groups and weights. On A3 DeepSeek-V4-Flash
 ModelSlim W4A8, AsyncPush targets Attention TP1/TP2 eager or decode graphs;
-MegaPull targets eager TP1. FFN remains TP1 with EP. Resizing and expert
+FFN independently targets eager or FULL at TP1 with EP. MegaPull recovery
+is eager TP1 on both roles. Resizing and expert
 redistribution are unsupported.
 
 Historical A3 evidence covers TP1 eager Push (`8fb1914`, `bfdcf55`), Pull
@@ -59,7 +60,10 @@ Historical A3 evidence covers TP1 eager Push (`8fb1914`, `bfdcf55`), Pull
 `1d5f32b`). Graph tests at `c5ec4be` included two unexplained TP2 A0
 replacement failures (507011 and 507899). Isolation checks at `489900b`
 and subsequent successful replacements on that build with `746fa9b` scripts
-do not establish a fix. These results do not qualify newer builds. The
+do not establish a fix. The reorganized build `484ede8` passed six positive
+changes and one missing-FFN isolation check with matching role modes.
+That evidence does not qualify mixed execution or the revised replacement
+timeout. The
 [service tests](../tests/e2e/README.md#async-cam-service-recovery-local-a3)
 compare model outputs; they do not establish remote-write completion on peer loss.
 

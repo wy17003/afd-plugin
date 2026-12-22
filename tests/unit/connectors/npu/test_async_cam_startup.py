@@ -50,7 +50,12 @@ def test_startup_import_needs_no_torch_or_vllm_in_clean_process():
 
 def full_plan(**changes):
     return replace(
-        FFNGraphPlan(requested="full", signature="weights/capacity", layer_ids=(2, 5)),
+        FFNGraphPlan(
+            requested="full",
+            signature="weights/capacity",
+            layer_ids=(2, 5),
+            quantization="W4A8",
+        ),
         **changes,
     )
 
@@ -143,7 +148,7 @@ def test_first_shared_error_survives_independent_rank_failures():
 def test_graph_receiver_cannot_vote_before_attention_or_lose_local_failure(monkeypatch):
     store = MemoryStore()
     _, receiver = startup_world(1, 1, store)
-    receiver.graph_recovery = True
+    receiver.uses_graph = True
     deadline = startup_module.time.monotonic() + 5
     receiver.service_ready()
     original = store.check
@@ -167,7 +172,7 @@ def test_graph_probe_uses_existing_votes_without_blocking_attention():
     deadline = startup_module.time.monotonic() + 5
     with ThreadPoolExecutor(max_workers=len(owners)) as pool:
         for owner in owners:
-            owner.graph_recovery = True
+            owner.uses_graph = True
         tasks = [pool.submit(owner.phase, "probe", deadline) for owner in owners]
         for task in tasks:
             task.result(timeout=6)
@@ -219,6 +224,8 @@ def test_executor_error_reaches_all_attention_and_ffn_ranks(mode):
     [
         (True, True, "full"),
         (False, True, "full"),
+        (False, False, "eager"),
+        (True, False, "eager"),
         (True, True, "eager"),
         (False, False, "full"),
     ],
@@ -231,11 +238,41 @@ def test_recovery_negotiates_graph_capability_and_ffn_plan(
         owner.recovery = True
         owner.graph_recovery = graph
     errors = negotiate(owners, [None, full_plan(requested=mode)], ["wire"] * 2)
-    if attention_graph and ffn_graph and mode == "full":
+    if ffn_graph == (mode == "full"):
         assert errors == [None, None]
-        assert all(owner.mode == "full" for owner in owners)
+        assert all(owner.mode == mode for owner in owners)
+        assert all(
+            owner.uses_graph == (attention_graph or ffn_graph) for owner in owners
+        )
     else:
         assert all("graph modes differ" in str(exc) for exc in errors)
+
+
+@pytest.mark.parametrize("mixed_rank", [0, 3])
+def test_recovery_rejects_different_modes_within_one_role(mixed_rank):
+    owners = startup_world()
+    for rank, owner in enumerate(owners):
+        owner.recovery = True
+        owner.graph_recovery = rank != mixed_rank
+    failures = negotiate(owners, [None, None, full_plan(), full_plan()], ["wire"] * 4)
+    assert all("graph modes differ" in str(exc) for exc in failures)
+
+
+@pytest.mark.parametrize(
+    ("wire", "quantization", "reason"),
+    [
+        ("pull_v1:test", "W4A8", "AsyncPush"),
+        ("push", "W8A8", "W4A8"),
+    ],
+)
+def test_eager_ffn_cannot_bypass_graph_contract(wire, quantization, reason):
+    owners = startup_world(1, 1)
+    for owner in owners:
+        owner.recovery = True
+    owners[0].graph_recovery = True
+    plan = full_plan(requested="eager", quantization=quantization)
+    errors = negotiate(owners, [None, plan], [wire] * 2)
+    assert all(reason in str(exc) for exc in errors)
 
 
 def test_whole_world_agrees_before_service_readiness():
@@ -349,8 +386,9 @@ def test_probe_phase_waits_only_until_recovery_deadline(monkeypatch):
     clock = SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep)
     monkeypatch.setattr(startup_module, "time", clock)
     deadline = startup_module.POLL_SECONDS / 2
+    owner.deadline = deadline
     with pytest.raises(TimeoutError, match="deadline expired"):
-        owner.phase("probe", deadline)
+        owner.phase("probe", deadline + 10)
     assert elapsed == deadline
 
 

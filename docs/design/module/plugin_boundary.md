@@ -125,6 +125,11 @@ The worker control channel filters stale PIDs and generations. Preparation compl
 after every local rank reports `PREPARED` and the engine loop is available.
 Rebuilding completes after old resource retirement and new group verification.
 A replacement only verifies its startup. All phases share a monotonic deadline.
+Each replacement Worker writes an exclusive [local record](../../../afd_plugin/v1/fault_tolerance/replacement.py)
+before CAM rendezvous, keyed by change UUID, role, slot and rank. The existing
+plan exchange precedes reading the minimum across local DP and TP Workers.
+After engine startup the frontend consumes the same records before probing.
+Missing, duplicate or invalid records reject startup. No remote clock is read.
 Expiration publishes failure even if an RPC cannot immediately be cancelled.
 An incomplete result or failure leaves admission closed. Motor handles
 cluster routing separately and waits for all services in the same round.
@@ -144,8 +149,8 @@ binding stops startup.
 
 In `init_state`, `AFDTopologyEndpoints` calls `AFDTopologyManager.connect` with
 the AFD configuration, local rank count and `engine_client.engine_core`.
-The manager probes all local engines with an ordinary utility within
-`control_timeout_s` before sending the reserved fault tolerance method.
+The manager probes all local engines with an ordinary utility before sending
+the reserved fault tolerance method. Only cold startup gets a fresh probe budget.
 Missing or mismatched replies stop startup. Only a replacement starts a
 verification round at this point. Native vLLM fault tolerance stays off.
 

@@ -238,7 +238,7 @@ for deployment constraints.
 
 | ID | DIEs | Checks |
 | --- | ---: | --- |
-| `cold-start` | 6 | Compare both Attention endpoints against native global DP numbering with the independent EP weight filter on and off. |
+| `cold-start` | 6 | With recovery disabled, check that control routes are absent and compare both independent Attention endpoints with global DP numbering, EP weight filter on and off. |
 | `push-eager` | 8 | TP1 streaming F1 loss, then a fresh TP2 deployment replacing A1 and F1 together. |
 | `pull-eager` | 6 | TP1 MegaPull A1 replacement. |
 | `push-graph` | 8 | TP1 FULL F1 replacement, then TP2 FULL_DECODE_ONLY A0 and streaming F1 replacements in succession. |

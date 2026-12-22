@@ -146,7 +146,12 @@ class Services:
             settings.update(self.marker, AFD_E2E_PROCESS_ROLE=generation)
             save(
                 path / f"{name}.launch.json",
-                {"command": command, "devices": slot.devices},
+                {
+                    "command": command,
+                    "devices": slot.devices,
+                    "plugins": settings["VLLM_PLUGINS"],
+                    "task_queue": settings["TASK_QUEUE_ENABLE"],
+                },
             )
             self.generations[name] = generation
             with (path / f"{name}.log").open("w") as log:
@@ -226,9 +231,6 @@ class Services:
                         health = await client.get(self.url(name, "/health"))
                         if health.status_code != 200:
                             continue
-                        if self.profile.global_dp:
-                            pending.remove(name)
-                            continue
                     reply = await client.get(self.url(name, query))
                 except httpx.TransportError:
                     continue
@@ -244,7 +246,11 @@ class Services:
                         continue
                     require(reply, 200, {"change_id": change, "status": "ready"})
                 else:
-                    require(reply, 404, "Unknown AFD change")
+                    require(
+                        reply,
+                        404,
+                        "Unknown AFD change" if self.profile.recovery else "Not Found",
+                    )
                 pending.remove(name)
             if pending:
                 await asyncio.sleep(POLL_INTERVAL)
@@ -261,7 +267,11 @@ class Services:
             if not slot.attention:
                 continue
             outputs = []
-            for size in GRAPH_BUCKETS if self.profile.graph else (1,):
+            for size in (
+                GRAPH_BUCKETS
+                if self.profile.attention_graph or self.profile.ffn_graph
+                else (1,)
+            ):
                 body = REQUEST if size == 1 else {**REQUEST, "prompt": [PROMPT] * size}
                 response = await client.post(
                     self.url(name, "/v1/completions"),

@@ -20,7 +20,9 @@ if TYPE_CHECKING:
     import torch
     from vllm.v1.outputs import AsyncModelRunnerOutput
 
-    from afd_plugin.connectors.npu.async_cam import CAMAsyncAFDConnector
+    from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
+        AsyncCAMGraphStartup,
+    )
     from afd_plugin.v1.worker.npu.async_ffn_model_runner import AsyncNPUFFNModelRunner
     from afd_plugin.v1.worker.npu.attention_model_runner_v2 import (
         AFDNPUAttentionModelRunnerV2,
@@ -41,6 +43,9 @@ class RecoverySession(Protocol):
 
 @runtime_checkable
 class RecoveryConnector(Protocol):
+    graph_startup: AsyncCAMGraphStartup
+
+    def commit_graph_startup(self) -> None: ...
     def ffn_session(self) -> RecoverySession: ...
 
     def rebuild_session(
@@ -329,7 +334,7 @@ def rebuild_afd_group(
             raise RuntimeError("matching PREPARED required for AFD rebuild")
         # Consume before dropping the lock. Never repeat a partial retirement.
         state.prepared = False
-    try:
+    with _isolate_failure(state):
         state.stage = "rebuild session"
         if state.connector.ffn_session() is not state.session:
             raise RuntimeError("prepared AFD session has changed")
@@ -370,11 +375,17 @@ def rebuild_afd_group(
             ).recover_afd_graph()
         _verify(worker, state, command)
         return state.reply_rank
+
+
+@contextmanager
+def _isolate_failure(state: AFDRecoveryState) -> Iterator[None]:
+    try:
+        yield
     except Exception as exc:
         installed = not state.stopped
         state.failed(exc)
-        if state.graph and installed:
-            cast("CAMAsyncAFDConnector", state.connector).graph_startup.fail(exc)
+        if installed:
+            state.connector.graph_startup.fail(exc)
         raise
 
 
@@ -384,13 +395,12 @@ def _verify(
     state.stage = "verify new session"
     session = state.session
     command.remaining()
-    if state.graph:
-        if state.error is not None:
-            raise state.error
-        worker.check_afd_execution()
-        if worker.afd_expected_role == "attention":
-            cast("AFDNPUAttentionModelRunnerV2", worker.model_runner).verify_afd_graph()
-        command.remaining()
+    if state.error is not None:
+        raise state.error
+    worker.check_afd_execution()
+    if state.graph and worker.afd_expected_role == "attention":
+        cast("AFDNPUAttentionModelRunnerV2", worker.model_runner).verify_afd_graph()
+    command.remaining()
     if state.connector.verify_session(command.change_id, command.deadline) is not True:
         raise RuntimeError("new AFD session verification failed")
     with state.condition:
@@ -405,8 +415,8 @@ def _verify(
             raise RuntimeError("AFD session changed during verification")
         worker.check_afd_execution()
         command.remaining()
-        if state.graph:
-            cast("CAMAsyncAFDConnector", state.connector).commit_graph_startup()
+        if state.connector.graph_startup.uses_graph:
+            state.connector.commit_graph_startup()
         if state.replacement is None:
             state.generation += 1
         else:
@@ -420,9 +430,11 @@ def verify_afd_replacement(
 ) -> int:
     """The replacement already started on the new group and owns no old one."""
     state = state_for(worker)
-    command = RecoverCommand(change_id, generation, state.rank, deadline)
+    original = state.connector.graph_startup.deadline
+    if original is None:
+        raise RuntimeError("missing AFD replacement deadline")
+    command = RecoverCommand(change_id, generation, state.rank, min(deadline, original))
     with state.condition:
-        command.remaining()
         if (
             state.replacement != change_id
             or state.generation != generation
@@ -430,12 +442,6 @@ def verify_afd_replacement(
         ):
             raise RuntimeError("unexpected AFD replacement")
         state.command = command
-    try:
+    with _isolate_failure(state):
         _verify(worker, state, command)
         return state.reply_rank
-    except Exception as exc:
-        installed = not state.stopped
-        state.failed(exc)
-        if state.graph and installed:
-            cast("CAMAsyncAFDConnector", state.connector).graph_startup.fail(exc)
-        raise

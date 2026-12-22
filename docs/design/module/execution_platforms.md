@@ -110,7 +110,8 @@ prefix of its batch and joins the receiver before reporting preparation.
 A graph-capable Attention step follows the ordered path even on native eager
 fallback. The worker supplies a local graph release callback inside rebuild;
 the connector invokes it after window validation and before candidate publication.
-A new-session watcher can cancel blocked CAM waits on shared failure or timeout;
+When either role uses graphs, a new-session watcher on both roles can
+cancel blocked CAM waits on shared failure or timeout;
 it never releases resources. It exits before successful admission.
 Replacement Attention reports profile, KV allocation and compilation failures
 to the joined session even before the Sentinel binds. At final graph admission

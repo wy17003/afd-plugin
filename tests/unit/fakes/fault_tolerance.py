@@ -4,11 +4,15 @@
 
 import asyncio
 import sys
+import tempfile
+import time
 from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
 
+from afd_plugin.config import parse_afd_config
+from afd_plugin.v1.fault_tolerance.replacement import ReplacementBudget
 from afd_plugin.v1.fault_tolerance.topology import TargetTopology
 from tests.unit.fakes.vllm_config import npu_vllm_config
 
@@ -39,6 +43,22 @@ def service_config(*, replacement=False):
         del afd["dp_rank_offset"]
         afd.update(port=12502, ep_rank_offset=1, change_id=str(CHANGE))
     return config
+
+
+@pytest.fixture(name="replacement_service")
+def make_replacement_service(monkeypatch, tmp_path):
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+    def make(*deadlines):
+        config = service_config(replacement=True)
+        budget = ReplacementBudget(parse_afd_config(config), 2)
+        for rank, deadline in enumerate(
+            deadlines or [time.monotonic() + 30] * 2, start=1
+        ):
+            budget.publish(rank, deadline)
+        return config
+
+    return make
 
 
 def target(*, change_id=CHANGE, **fields):

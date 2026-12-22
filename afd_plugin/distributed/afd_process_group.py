@@ -69,7 +69,7 @@ def init_afd_process_group(
     group_name: str,
     timeout: timedelta,
     pg_options: Any | None = None,
-    store_callback: Callable[[Store], None] | None = None,
+    store_callback: Callable[[Store], float | None] | None = None,
     deadline: float | None = None,
 ) -> ProcessGroup:
     """Create a plugin-owned process group without patching vLLM source.
@@ -97,8 +97,11 @@ def init_afd_process_group(
     store.set_timeout(remaining_timeout())
     prefixed_store = PrefixStore(group_name, store)
     if store_callback is not None:
-        store_callback(prefixed_store)
+        negotiated = store_callback(prefixed_store)
         if deadline is not None:
+            # CAM plan exchange can tighten the local replacement budget.
+            if negotiated is not None:
+                deadline = min(deadline, negotiated)
             store.set_timeout(remaining_timeout())
     backend_value = Backend(backend) if backend else Backend("undefined")
     pg_options_param_name = (

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -110,22 +109,9 @@ class AFDNPUFFNWorker(NPUWorker):
     def afd_generation(self) -> int:
         return recovery.state_for(self).generation
 
-    def prepare_afd_recovery(
-        self, command: RecoverCommand, accepted: Callable[[], None]
-    ) -> None:
-        recovery.prepare_afd_recovery(self, command, accepted)
-
-    def rebuild_afd_group(
-        self, change_id: str, generation: int, host: str, port: int, deadline: float
-    ) -> int:
-        return recovery.rebuild_afd_group(
-            self, change_id, generation, host, port, deadline
-        )
-
-    def verify_afd_replacement(
-        self, change_id: str, generation: int, deadline: float
-    ) -> int:
-        return recovery.verify_afd_replacement(self, change_id, generation, deadline)
+    prepare_afd_recovery = recovery.prepare_afd_recovery
+    rebuild_afd_group = recovery.rebuild_afd_group
+    verify_afd_replacement = recovery.verify_afd_replacement
 
     def get_afd_recovery_streams(self) -> tuple[torch.npu.Stream, ...]:
         return recovery.state_for(self).streams
@@ -228,7 +214,6 @@ class AFDNPUFFNWorker(NPUWorker):
         startup = (
             cast(CAMAsyncAFDConnector, connector).graph_startup
             if state is not None
-            and state.graph
             and (state.command is not None or state.replacement is not None)
             else None
         )
@@ -246,7 +231,7 @@ class AFDNPUFFNWorker(NPUWorker):
                     and self._ffn_shutdown_event is not None
                     and not self._ffn_shutdown_event.is_set()
                 ):
-                    raise RuntimeError("CAM graph receiver exited unexpectedly")
+                    raise RuntimeError("CAM receiver exited unexpectedly")
             except Exception as exc:
                 shutdown_event = self._ffn_shutdown_event
                 if (
@@ -377,9 +362,9 @@ class AFDNPUFFNWorker(NPUWorker):
         # EngineCore polling must not kill an already isolated engine. The
         # recovery RPC, restart and shutdown still see the sticky failure.
         state = self.afd_recovery
-        if state is not None and state.graph:
+        if state is not None and self._receiver_failed_during_startup:
             with state.condition:
-                if state.stopped and self._receiver_failed_during_startup:
+                if state.stopped:
                     return
         self._raise_receiver_error()
 

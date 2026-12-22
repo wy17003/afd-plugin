@@ -70,7 +70,9 @@ class Connector:
         self.session = Session(self.events)
         self.world_rank = RANK
         self.graph_startup = SimpleNamespace(
-            fail=lambda exc: self.events.append(str(exc))
+            fail=lambda exc: self.events.append(str(exc)),
+            deadline=time.monotonic() + WAIT * 2,
+            uses_graph=False,
         )
         self.retired = True
         self.verified = True
@@ -124,6 +126,7 @@ def workers(monkeypatch):
 
     def make(*, receiver=False, replacement=None, bind=True, tp_rank=None, graph=False):
         connector = Connector()
+        connector.graph_startup.uses_graph = graph
         if receiver:
             worker = ffn.AFDNPUFFNWorker.__new__(ffn.AFDNPUFFNWorker)
             worker._ffn_thread = worker._ffn_loop_error = None
@@ -533,6 +536,19 @@ def test_expiry_after_device_sync_prevents_rebuild(monkeypatch, workers, command
         )
 
 
+def test_worker_rejects_expired_replacement_even_with_a_fresh_rpc_budget(
+    workers, command
+):
+    worker = workers.make(replacement=command.change_id)
+    connector = worker.model_runner.connector
+    connector.graph_startup.deadline = 0
+    with pytest.raises(TimeoutError):
+        worker.verify_afd_replacement(command.change_id, 0, command.deadline)
+    assert "verify" not in [event[0] for event in connector.events]
+    with pytest.raises(RuntimeError, match="unexpected AFD replacement"):
+        worker.verify_afd_replacement(command.change_id, 0, command.deadline)
+
+
 def test_replacement_verifies_only_the_configured_change(workers, command):
     worker = workers.make(replacement=command.change_id)
     with pytest.raises(RuntimeError, match="unexpected"):
@@ -552,11 +568,13 @@ def test_replacement_verifies_only_the_configured_change(workers, command):
         ("compile_or_warm_up_model", ()),
     ],
 )
+@pytest.mark.parametrize("graph", [True, False])
 def test_replacement_attention_failure_before_binding_reaches_peer(
-    workers, command, monkeypatch, method, args
+    workers, command, monkeypatch, method, args, graph
 ):
-    worker = workers.make(graph=True, replacement=command.change_id, bind=False)
+    worker = workers.make(graph=graph, replacement=command.change_id, bind=False)
     startup, peer = startup_world(1, 1)
+    startup.recovery = True
     worker.model_runner.connector.graph_startup = startup
 
     def fail(*args):
@@ -570,16 +588,19 @@ def test_replacement_attention_failure_before_binding_reaches_peer(
 
 
 @pytest.mark.parametrize("replacement", [True, False])
+@pytest.mark.parametrize("graph", [True, False])
 def test_receiver_failure_interrupts_probe_and_keeps_failed_worker_isolated(
-    workers, command, replacement
+    workers, command, replacement, graph
 ):
     worker = workers.make(
         receiver=True,
-        graph=True,
+        graph=graph,
         replacement=command.change_id if replacement else None,
     )
     connector = worker.model_runner.connector
     peer, startup = startup_world(1, 1)
+    startup.deadline = command.deadline
+    startup.uses_graph = True
     connector.graph_startup = startup
     verifying = Event()
 
@@ -617,6 +638,8 @@ def test_receiver_failure_interrupts_probe_and_keeps_failed_worker_isolated(
 def test_replacement_receiver_failure_before_verify_reaches_peer(workers, command):
     worker = workers.make(receiver=True, graph=True, replacement=command.change_id)
     peer, startup = startup_world(1, 1)
+    startup.deadline = command.deadline
+    startup.uses_graph = True
     worker.model_runner.connector.graph_startup = startup
 
     def fail_receiver(shutdown):

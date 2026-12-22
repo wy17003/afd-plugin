@@ -27,6 +27,7 @@ class FFNGraphPlan:
     executor_error: str = ""
     signature: str = ""
     layer_ids: tuple[int, ...] = ()
+    quantization: str | None = None
 
 
 def resolve_ffn_mode(plans: list[FFNGraphPlan]) -> str:
@@ -75,7 +76,10 @@ class AsyncCAMGraphStartup:
         deadline: float | None = None,
     ) -> None:
         self.recovery = recovery
+        # Local ownership and group-wide coordination are distinct. The latter
+        # is resolved from the existing plan exchange, before any CAM traffic.
         self.graph_recovery = graph_recovery
+        self.uses_graph = graph_recovery
         self.deadline = deadline
         self.world_rank = world_rank
         self.attn_size = attn_size
@@ -120,6 +124,10 @@ class AsyncCAMGraphStartup:
             self._failed.set()
             return True
 
+    def check_deadline(self) -> None:
+        if self.deadline is not None:
+            remaining_seconds(self.deadline)
+
     def raise_if_failed(self) -> None:
         """Local only: also safe during the Worker's final admission check."""
         if self._failure is not None:
@@ -160,10 +168,14 @@ class AsyncCAMGraphStartup:
                 "Could not publish CAM failure for rank %d", self.world_rank
             )
 
+    def _bounded_deadline(self, deadline: float | None) -> float | None:
+        if self.deadline is None:
+            return deadline
+        return self.deadline if deadline is None else min(deadline, self.deadline)
+
     def _wait(self, keys: list[str], deadline: float | None = None) -> None:
         assert self._store is not None
-        if deadline is None:
-            deadline = self.deadline
+        deadline = self._bounded_deadline(deadline)
         recovery = deadline is not None
         if deadline is None:
             deadline = time.monotonic() + GRAPH_STARTUP_TIMEOUT_SECONDS
@@ -180,6 +192,8 @@ class AsyncCAMGraphStartup:
                 raise
             self.raise_if_failed()
             if ready:
+                if recovery:
+                    remaining_seconds(deadline)
                 return
             if time.monotonic() >= deadline:
                 raise TimeoutError(
@@ -190,21 +204,16 @@ class AsyncCAMGraphStartup:
                 if recovery
                 else POLL_SECONDS
             )
-            if self.graph_recovery:
+            if self.uses_graph:
                 self._failed.wait(delay)
             else:
                 time.sleep(delay)
 
     def phase(self, stage: str, deadline: float | None = None) -> None:
-        if deadline is None:
-            deadline = self.deadline
+        deadline = self._bounded_deadline(deadline)
         if deadline is not None:
             remaining_seconds(deadline)
-        if (
-            stage == "probe"
-            and self.graph_recovery
-            and self.world_rank >= self.attn_size
-        ):
+        if stage == "probe" and self.uses_graph and self.world_rank >= self.attn_size:
             # F already serves traffic. Keep its vote outstanding until every
             # A has completed its round trip, using only the existing keys.
             self._wait(self._keys(stage, range(self.attn_size)), deadline)
@@ -234,6 +243,10 @@ class AsyncCAMGraphStartup:
     def _negotiate(self, plan: FFNGraphPlan | None, transport_signature: str) -> None:
         assert self._store is not None
         try:
+            local_plan = asdict(plan) if plan else None
+            if local_plan and not self.recovery:
+                # Preserve the original cold-start plan for non-recovery peers.
+                del local_plan["quantization"]
             self._publish(
                 "plan",
                 json.dumps(
@@ -242,7 +255,7 @@ class AsyncCAMGraphStartup:
                         "shared_errors": True,
                         "recovery": self.recovery,
                         "graph_recovery": self.graph_recovery,
-                        "ffn": asdict(plan) if plan else None,
+                        "ffn": local_plan,
                     }
                 ),
             )
@@ -262,14 +275,22 @@ class AsyncCAMGraphStartup:
             ffn_plan = plans[0]
             if any(entry.get("recovery", False) != self.recovery for entry in entries):
                 raise ValueError("Async CAM recovery settings differ across ranks")
-            if self.recovery and (
-                any(
-                    entry.get("graph_recovery", False) != self.graph_recovery
-                    for entry in entries
-                )
-                or (self.mode == "full") != self.graph_recovery
-            ):
-                raise ValueError("Async CAM recovery graph modes differ across ranks")
+            if self.recovery:
+                modes = [entry["graph_recovery"] for entry in entries]
+                if any(mode is not modes[0] for mode in modes[: self.attn_size]) or any(
+                    mode is not (self.mode == "full")
+                    for mode in modes[self.attn_size :]
+                ):
+                    raise ValueError(
+                        "Async CAM recovery graph modes differ within role"
+                    )
+                self.uses_graph = any(modes)
+                if self.uses_graph and transport_signature.startswith("pull_v1:"):
+                    raise ValueError("Async CAM graph recovery requires AsyncPush")
+                if self.uses_graph and any(
+                    plan.quantization != "W4A8" for plan in plans
+                ):
+                    raise ValueError("AsyncPush graph recovery requires W4A8")
             validate_transport = (
                 self.recovery
                 or self.mode == "full"
@@ -286,6 +307,7 @@ class AsyncCAMGraphStartup:
             raise
 
     def service_ready(self) -> None:
+        self.check_deadline()
         self.check_failure()
         self._publish("service")
 

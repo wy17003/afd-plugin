@@ -406,7 +406,9 @@ def validate_afd_config(
         validate_recovery_config(config)
 
 
-def validate_recovery_runtime(config: VllmConfig, afd: AFDConfig) -> None:
+def validate_recovery_runtime(
+    config: VllmConfig, afd: AFDConfig, *, graph_peer: bool = False
+) -> None:
     """Shared startup restrictions for the frontend and EngineCore."""
     parallel = config.parallel_config
     extra = afd.connector_extra_config
@@ -425,18 +427,28 @@ def validate_recovery_runtime(config: VllmConfig, afd: AFDConfig) -> None:
             "without DBO or ubatching, matching Attention TP and FFN TP1"
         )
     graph = not config.model_config.enforce_eager
-    if graph:
-        compilation = config.compilation_config
+    graph_world = graph or graph_peer
+    if width == 1 and not graph_world:
+        return
+    incompatible = (
+        config.scheduler_config.async_scheduling
+        or config.speculative_config is not None
+        or config.kv_transfer_config is not None
+    )
+    if graph_world:
         modes = {"FULL", "FULL_DECODE_ONLY"} if afd.is_attention_server else {"FULL"}
         if (
             width not in (1, 2)
-            or compilation.cudagraph_mode.name not in modes
-            or compilation.mode != 0
+            or (
+                graph
+                and (
+                    config.compilation_config.cudagraph_mode.name not in modes
+                    or config.compilation_config.mode != 0
+                )
+            )
             or config.model_config.hf_text_config.model_type != "deepseek_v4"
             or config.lora_config is not None
-            or config.speculative_config is not None
-            or config.kv_transfer_config is not None
-            or config.scheduler_config.async_scheduling
+            or incompatible
             or parallel.enable_eplb
             or (afd.is_attention_server and config.cache_config.enable_prefix_caching)
             or _coerce_positive_int(
@@ -449,8 +461,6 @@ def validate_recovery_runtime(config: VllmConfig, afd: AFDConfig) -> None:
                 "TP1/TP2, dynamicQuant=1, mode 0 FULL (A also FULL_DECODE_ONLY), "
                 "no prefix caching, LoRA, speculation, EPLB or KV transfer"
             )
-    if width == 1 and not graph:
-        return
     if afd.num_attention_ranks % width or _coerce_bool(
         extra.get("ffn_mega_moe", False), field_name="ffn_mega_moe"
     ):
@@ -464,9 +474,7 @@ def validate_recovery_runtime(config: VllmConfig, afd: AFDConfig) -> None:
         or parallel.prefill_context_parallel_size != 1
         or parallel.decode_context_parallel_size != 1
         or parallel.use_sequence_parallel_moe
-        or config.scheduler_config.async_scheduling
-        or config.speculative_config is not None
-        or config.kv_transfer_config is not None
+        or incompatible
     ):
         raise ValueError(
             "multi-TP recovery requires local mp, synchronous scheduling and "

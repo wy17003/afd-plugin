@@ -32,9 +32,11 @@ SCENARIOS = (
     (
         "cold-start",
         (
-            Stage(Profile("global", global_dp=True, weight_filter=True)),
-            Stage(Profile("filter-on", weight_filter=True)),
-            Stage(Profile("filter-off", weight_filter=False)),
+            Stage(
+                Profile("global", global_dp=True, recovery=False, weight_filter=True)
+            ),
+            Stage(Profile("filter-on", recovery=False, weight_filter=True)),
+            Stage(Profile("filter-off", recovery=False, weight_filter=False)),
         ),
     ),
     (
@@ -48,9 +50,13 @@ SCENARIOS = (
     (
         "push-graph",
         (
-            Stage(Profile("tp1", graph="FULL"), (("F1",),)),
+            Stage(Profile("tp1", attention_graph="FULL", ffn_graph=True), (("F1",),)),
             Stage(
-                Profile("tp2", tp=2, graph="FULL_DECODE_ONLY"), (("A0",), ("F1",)), True
+                Profile(
+                    "tp2", tp=2, attention_graph="FULL_DECODE_ONLY", ffn_graph=True
+                ),
+                (("A0",), ("F1",)),
+                True,
             ),
         ),
     ),
@@ -69,6 +75,12 @@ def describe(stages: tuple[Stage, ...], env: CaseEnvironment) -> list[dict]:
     records = []
     for stage in stages:
         profile = stage.profile
+        if (profile.global_dp and profile.recovery) or (
+            stage.replacements and not profile.recovery
+        ):
+            raise ValueError(
+                "Recovery requires opted-in, independently numbered services"
+            )
         slots = profile.layout(env)
         ports = [port for s in slots for port in (s.port, s.port + DP_PORT_OFFSET)]
         ports.extend(range(env.afd_port, env.afd_port + 1 + len(stage.replacements)))
@@ -115,9 +127,9 @@ async def execute(stage: Stage, services: Services, record: dict) -> dict:
         return baseline
 
 
-def main() -> None:
-    scenario, env, preview = parse_case_environment(IDS)
-    stages = dict(SCENARIOS)[scenario]
+def run(
+    scenario: str, stages: tuple[Stage, ...], env: CaseEnvironment, preview: bool
+) -> None:
     config = describe(stages, env)
     if preview:
         print(json.dumps(config, indent=2))
@@ -155,4 +167,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    scenario, env, preview = parse_case_environment(IDS)
+    run(scenario, dict(SCENARIOS)[scenario], env, preview)

@@ -605,7 +605,7 @@ lacks its connector metadata/work item.
 The daemon catches failures, stores the original exception, logs it, and makes
 the error visible through `raise_ffn_loop_error_if_any()`. Re-entering startup
 or completing shutdown therefore surfaces an earlier background failure.
-During graph recovery a receiver reports fatal errors to its own startup
+During recovery an eager or graph receiver reports fatal errors to its own startup
 session, including before replacement verification starts. The EngineCore
 poll does not rethrow a failure already isolated by that startup: the
 verification RPC reports it and the paused service can answer status queries.

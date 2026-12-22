@@ -45,7 +45,9 @@ class Slot:
 class Profile:
     name: str
     tp: int = 1
-    graph: str | None = None
+    attention_graph: str | None = None
+    ffn_graph: bool = False
+    recovery: bool = True
     pull: bool = False
     global_dp: bool = False
     weight_filter: bool | None = None
@@ -111,7 +113,7 @@ class Profile:
             --data-parallel-rpc-port {slot.port + DP_PORT_OFFSET}
             --served-model-name {MODEL_NAME} --api-server-count 1
             --shutdown-timeout {NPU_ASYNC_VLLM_SHUTDOWN_TIMEOUT_S}
-            --distributed-executor-backend {executor} --no-async-scheduling
+            --distributed-executor-backend {executor}
             --tensor-parallel-size {slot.tp}
             --data-parallel-size {slot.dp} --data-parallel-size-local {slot.dp}
             --enable-expert-parallel --all2all-backend {backend} --seed 1024
@@ -121,20 +123,27 @@ class Profile:
             --trust-remote-code --no-enable-prefix-caching --enable-chunked-prefill
             --no-disable-hybrid-kv-cache-manager
         """)
+        if self.recovery:
+            cmd.append("--no-async-scheduling")
         if self.weight_filter is not None:
             cmd.append(
                 "--enable-ep-weight-filter"
                 if self.weight_filter
                 else "--no-enable-ep-weight-filter"
             )
-        if self.graph:
+        graph = (
+            self.attention_graph
+            if slot.attention
+            else ("FULL" if self.ffn_graph else None)
+        )
+        if graph:
             cmd.extend(
                 [
                     "--compilation-config",
                     json.dumps(
                         {
                             "mode": 0,
-                            "cudagraph_mode": self.graph if slot.attention else "FULL",
+                            "cudagraph_mode": graph,
                             "cudagraph_capture_sizes": GRAPH_BUCKETS,
                         }
                     ),
@@ -154,8 +163,8 @@ class Profile:
             VLLM_HOST_IP=env.afd_host,
             ASCEND_RT_VISIBLE_DEVICES=",".join(slot.devices),
             VLLM_USE_V2_MODEL_RUNNER="1",
-            TASK_QUEUE_ENABLE="0",
-            VLLM_PLUGINS="ascend,afd" if self.global_dp else "ascend,afd,afd_recovery",
+            TASK_QUEUE_ENABLE="0" if self.recovery else "1",
+            VLLM_PLUGINS="ascend,afd,afd_recovery" if self.recovery else "ascend,afd",
             VLLM_LOGGING_LEVEL="INFO",
             VLLM_ASCEND_ENABLE_FLASHCOMM1="0",
             BATCH_SIZE_FACTOR="0.00390625",

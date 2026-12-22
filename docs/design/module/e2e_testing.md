@@ -223,7 +223,9 @@ is separate from single-deployment Cases and CI selections. Its pytest
 entries reuse the child runner, environment and acceptance contract.
 `recovery/cases.py` sequences independent deployments; `recovery/config.py`
 owns the Async CAM model profile and maps each slot to local DP/TP ranks,
-role offsets, ports and devices. `recovery/recovery.py` owns processes by
+role offsets, per-role execution modes, ports and devices. Cold comparisons
+omit the recovery plugin for both global and independent numbering and check
+that the control route is absent. `recovery/recovery.py` owns processes by
 slot and generation, including signal cleanup and HTTP verification.
 
 A declared fault is distinct from teardown escalation. Immediately before

@@ -88,12 +88,21 @@ The launcher owns membership, validates full rank coverage and serializes rounds
 
 For experimental A3 DeepSeek-V4-Flash ModelSlim W4A8 graph recovery,
 use AsyncPush with `dynamicQuant=1`, A TP1 or TP2 and F TP1 with EP.
-Set compilation mode 0 and graph mode FULL on both roles. Attention also
-accepts FULL_DECODE_ONLY (the native DSV4 resolution of FULL). Use the same
+Choose execution independently per role. Use `--enforce-eager` or compilation
+mode 0 with `FULL` on FFN and `FULL_DECODE_ONLY` on Attention (DSV4 also
+resolves a request for `FULL` to this mode). All services of a role use the
+same mode, including replacements. If either role uses graphs, apply the same
 synchronous scheduling and parallelism restrictions as multi-TP, including
 on TP1. Disable prefix caching, LoRA, EPLB and FlashComm/SP. Reserve time
-for replacement startup and all graph buckets within the control timeout.
-Use identical rebuilt extension and vendor packages on all participants.
+for all graph buckets. Use identical rebuilt extension and vendor packages on
+all participants.
+
+For a replacement, `control_timeout_s` starts when its first local Worker
+enters CAM rendezvous. Connection, warmup, capture, the frontend startup
+probe and verification share the remaining time. Earlier model loading and
+ordinary cold starts keep their existing startup timeouts. The single frontend
+and its Workers need the same local temporary directory and user. A deadline
+closes admission; it cannot preempt a blocked driver call.
 
 Restrict access to `/afd/topology` and `/afd/changes/` to Motor at the
 network or proxy boundary. The plugin does not authenticate these routes

@@ -351,9 +351,11 @@ After device synchronization, the executor resets each old FULL graph and
 releases the graph table and captured outputs. It retains the MRV2 manager,
 capture plan, static input and KV storage. With the new FFN receivers live it
 runs native capture again without repeating model loading or memory profiling.
-A survivor or replacement verifies the complete descriptor set and dispatches
+Only graph Attention verifies the complete descriptor set and dispatches
 a uniform dummy decode through the normal metadata and replay hooks. Eager
-fallback or non-finite hidden states fail verification.
+fallback or non-finite hidden states fail verification. Replay descriptors
+are recorded only during this check. Eager Attention still participates in
+FULL FFN warmup and the final CAM probe.
 
 Initialization fails early for a missing or role-mismatched AFD config, an
 unsupported connector/feature combination, an implicit or incorrect worker

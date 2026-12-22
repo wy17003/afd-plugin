@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal, Protocol, cast
 
@@ -29,8 +28,6 @@ from afd_plugin.connectors.npu.async_cam_runtime.async_cam_mega import (
     AsyncCAMMegaExecutor,
 )
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
-    GRAPH_STARTUP_TIMEOUT_SECONDS,
-    POLL_SECONDS,
     FFNGraphPlan,
 )
 from afd_plugin.model_executor.ffn.npu.expert_weights import (
@@ -239,6 +236,9 @@ class AsyncNPUFFNModelRunner:
             executor_error=executor_error,
             signature=signature,
             layer_ids=self.layer_ids,
+            quantization=self._layered_executor.quantization
+            if self.afd_recovery is not None and self._layered_executor is not None
+            else None,
         )
         try:
             self.connector.init_afd_connector()
@@ -264,23 +264,13 @@ class AsyncNPUFFNModelRunner:
             self._ffn_forward_connector_driven(single=True)
         done = torch.npu.Event()
         done.record()
-        self._wait_graph_device(done)
+        self.connector.wait_graph_device(done, self.connector.graph_startup.deadline)
         self.connector.graph_startup.phase("warmup")
         stream = torch.npu.Stream(device=self.device)
         stream.wait_stream(torch.npu.current_stream(self.device))
         self._initialize_graph(stream)
         self._capture_graph()
         self.connector.graph_startup.phase("captured")
-
-    def _wait_graph_device(self, event: torch.npu.Event) -> None:
-        deadline = self.connector.graph_startup.deadline or (
-            time.monotonic() + GRAPH_STARTUP_TIMEOUT_SECONDS
-        )
-        while not event.query():
-            self.connector.graph_startup.check_failure()
-            if time.monotonic() >= deadline:
-                raise TimeoutError("Async graph warmup timed out; retain resources")
-            time.sleep(POLL_SECONDS)
 
     def _initialize_graph(self, stream: torch.npu.Stream) -> None:
         self._graph_stream = stream
@@ -403,12 +393,6 @@ class AsyncNPUFFNModelRunner:
                 capacity=capacity,
             )
             return "native_mc2:" + expert_weight_signature(layers, capacity)
-        if (
-            self.afd_recovery is not None
-            and self.afd_recovery.graph
-            and any(layer.quantization != "W4A8" for layer in layers)
-        ):
-            raise ValueError("AsyncPush graph recovery requires W4A8")
         self._layered_executor = AsyncCAMLayeredExecutor(layers)
         logger.info(
             "Async CAM layered GMM quant=%s layers=%d mode=%s layer_mapping=%s "

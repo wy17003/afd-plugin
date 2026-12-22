@@ -121,7 +121,8 @@ def _use_afd_fullgraph_replay_hook(
                     None,
                 )
             result = original_run_fullgraph(desc)
-            runner._afd_last_replay = desc
+            if runner._afd_verify_replays is not None:
+                runner._afd_verify_replays.append(desc)
         finally:
             runner._afd_is_graph_replaying = previous_is_graph_replaying
         # ### PATCH END: publish one AFD pre-replay payload.
@@ -217,7 +218,7 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
 
     afd_expected_role = "attention"
     ubatch_runner: NPUUBatchRunner | None
-    _afd_last_replay: v2_cudagraph_utils.BatchExecutionDescriptor | None = None
+    _afd_verify_replays: list[v2_cudagraph_utils.BatchExecutionDescriptor] | None = None
 
     def __init__(
         self,
@@ -544,7 +545,6 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
         ):
             raise RuntimeError("Expected live, native FULL Attention graphs")
         self.execute_model_state = None
-        self._afd_last_replay = None
         self._afd_pending_metadata = None
         for graph in manager.graphs.values():
             graph.reset()
@@ -576,14 +576,18 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
         if not expected or manager.graphs.keys() != expected:
             raise RuntimeError("Incomplete AFD Attention graph capture")
         tokens = min(desc.num_tokens for desc in expected)
-        self._afd_last_replay = None
         with (
             torch.inference_mode(),
             set_current_vllm_config(self.vllm_config),
             torch.npu.stream(self.main_stream),
         ):
-            hidden, _ = self._dummy_run(tokens, uniform_decode=True)
-            if self._afd_last_replay not in expected:
+            replays: list[v2_cudagraph_utils.BatchExecutionDescriptor] = []
+            self._afd_verify_replays = replays
+            try:
+                hidden, _ = self._dummy_run(tokens, uniform_decode=True)
+            finally:
+                self._afd_verify_replays = None
+            if not replays or replays[-1] not in expected:
                 raise RuntimeError("AFD recovery decode did not replay a FULL graph")
             if hidden is None or not torch.isfinite(hidden[:tokens]).all().item():
                 raise RuntimeError("Non-finite AFD recovery decode")

@@ -307,7 +307,9 @@ class RecordingCAMTorch(_FakeTorch):
 class RecoveryTestWorld:
     """Real startup negotiation over a fresh in-memory Store per group."""
 
-    def __init__(self, monkeypatch, module, *, mega=False):
+    def __init__(self, monkeypatch, module, *, mega=False, graph_role=None):
+        self.graph_role = graph_role
+        self.retired_graphs = []
         self.mega = mega
         self.module = module
         self.torch = RecordingCAMTorch()
@@ -326,8 +328,18 @@ class RecoveryTestWorld:
         monkeypatch.setattr(module, "init_afd_process_group", self.join)
         monkeypatch.setattr(module, "query_hccl_window", self.window)
         self.members = [self.connector(rank) for rank in range(4)]
-        self.run(lambda member: member.init_afd_connector())
+        self.run(self.start)
         self.torch.ops.afd_ascend.calls.clear()
+
+    def start(self, member):
+        member.init_afd_connector()
+        self.serve(member)
+
+    def serve(self, member):
+        if self.graph_role == "ffn" and member.world_rank >= 2:
+            member.graph_startup.phase("warmup")
+            member.graph_startup.phase("captured")
+            member.graph_startup.service_ready()
 
     def connector(self, rank, change_id=None):
         config = cam_vllm_config(
@@ -339,13 +351,36 @@ class RecoveryTestWorld:
             enable_dbo=False,
             use_ubatching=False,
         )
-        config.model_config.enforce_eager = True
+        role = "attention" if rank < 2 else "ffn"
+        config.model_config.enforce_eager = self.graph_role != role
+        if self.graph_role:
+            config.model_config.hf_text_config = SimpleNamespace(
+                model_type="deepseek_v4"
+            )
+            config.compilation_config = SimpleNamespace(
+                mode=0, cudagraph_mode=SimpleNamespace(name="FULL")
+            )
+            config.lora_config = config.speculative_config = (
+                config.kv_transfer_config
+            ) = None
+            config.cache_config = SimpleNamespace(enable_prefix_caching=False)
+            config.scheduler_config.async_scheduling = False
+            config.parallel_config.__dict__.update(
+                nnodes_within_dp=1,
+                pipeline_parallel_size=1,
+                decode_context_parallel_size=1,
+                use_sequence_parallel_moe=False,
+                enable_eplb=False,
+            )
         afd = AFDConfig(
             connector="CAMAsyncAFDConnector",
             async_dp=True,
             num_attention_ranks=2,
             num_ffn_ranks=2,
-            role="attention" if rank < 2 else "ffn",
+            role=role,
+            connector_extra_config=config.additional_config["afd"][
+                "connector_extra_config"
+            ],
             dp_rank_offset=rank if rank < 2 else None,
             ep_rank_offset=rank - 2 if rank >= 2 else None,
             change_id=change_id,
@@ -354,7 +389,12 @@ class RecoveryTestWorld:
         )
         member = self.module.CAMAsyncAFDConnector(0, 0, config, afd, rank % 2)
         if rank >= 2:
-            member.graph_startup.plan = FFNGraphPlan(signature="loaded", layer_ids=(3,))
+            member.graph_startup.plan = FFNGraphPlan(
+                requested="full" if role == self.graph_role else "eager",
+                signature="loaded",
+                layer_ids=(3,),
+                quantization="W4A8",
+            )
         return member
 
     def join(self, *, group_name, init_method, rank, store_callback, **kwargs):
@@ -384,11 +424,19 @@ class RecoveryTestWorld:
 
         def switch(member):
             if member.world_rank in replacements:
-                member.init_afd_connector()
+                self.start(member)
                 return member.is_initialized
             session = member.ffn_session()
             session.stop_submitting()
             session.issue_cancel_copy()
-            return member.rebuild_session(change_id, "fresh", 1234, deadline)
+            result = member.rebuild_session(
+                change_id,
+                "fresh",
+                1234,
+                deadline,
+                release_graph=lambda: self.retired_graphs.append(member.world_rank),
+            )
+            self.serve(member)
+            return result
 
         return self.run(switch)

@@ -118,18 +118,19 @@ class AFDNPUAttentionWorker(NPUWorker):
         # CAM joins at load_model. Native initialization precedes Sentinel
         # binding, so the replacement verification RPC cannot catch these.
         runner = self.model_runner
-        if (
-            self.afd_recovery is not None
-            or self.model_config.enforce_eager
-            or runner.afd_config.change_id is None
-        ):
+        if self.afd_recovery is not None or runner.afd_config.change_id is None:
             yield
             return
         startup = cast("CAMAsyncAFDConnector", runner.connector).graph_startup
+        if not startup.recovery:
+            yield
+            return
         try:
             startup.raise_if_failed()
+            startup.check_deadline()
             yield
             startup.raise_if_failed()
+            startup.check_deadline()
         except Exception as exc:
             startup.fail(exc)
             raise
@@ -154,10 +155,9 @@ class AFDNPUAttentionWorker(NPUWorker):
     def afd_generation(self) -> int:
         return recovery.state_for(self).generation
 
-    def prepare_afd_recovery(
-        self, command: RecoverCommand, accepted: Callable[[], None]
-    ) -> None:
-        recovery.prepare_afd_recovery(self, command, accepted)
+    prepare_afd_recovery = recovery.prepare_afd_recovery
+    rebuild_afd_group = recovery.rebuild_afd_group
+    verify_afd_replacement = recovery.verify_afd_replacement
 
     def finish_afd_execution(
         self, change_id: str, generation: int, deadline: float
@@ -166,18 +166,6 @@ class AFDNPUAttentionWorker(NPUWorker):
             change_id, generation, self.parallel_config.data_parallel_rank, deadline
         )
         return recovery.finish_afd_execution(self, command)
-
-    def rebuild_afd_group(
-        self, change_id: str, generation: int, host: str, port: int, deadline: float
-    ) -> int:
-        return recovery.rebuild_afd_group(
-            self, change_id, generation, host, port, deadline
-        )
-
-    def verify_afd_replacement(
-        self, change_id: str, generation: int, deadline: float
-    ) -> int:
-        return recovery.verify_afd_replacement(self, change_id, generation, deadline)
 
     def get_afd_recovery_streams(self) -> tuple[torch.npu.Stream, ...]:
         return recovery.state_for(self).streams

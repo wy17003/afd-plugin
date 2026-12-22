@@ -16,6 +16,7 @@ from tests.unit.fakes.fault_tolerance import (
     PausedClient,
     UtilityClient,
     ft_wire,  # noqa: F401
+    make_replacement_service,  # noqa: F401
     service_config,
     target,
 )
@@ -166,9 +167,11 @@ async def test_control_schema_distinguishes_invalid_requests_from_conflicts():
 
 
 @pytest.mark.parametrize("failure", [None, "afd_verify_replacement"])
-async def test_replacement_needs_worker_verification_before_inference(failure):
+async def test_replacement_needs_worker_verification_before_inference(
+    failure, replacement_service
+):
     core = PausedClient(fail_at=failure)
-    async with await client_for(service_config(replacement=True), core=core) as client:
+    async with await client_for(replacement_service(), core=core) as client:
         await asyncio.wait_for(core.started.wait(), 5)
         assert (await client.post("/v1/completions")).status_code == 503
         core.release.set()
@@ -186,10 +189,12 @@ async def test_replacement_needs_worker_verification_before_inference(failure):
 
 
 @pytest.mark.parametrize("replacement", [True, False])
-async def test_failed_control_probe_rejects_startup(replacement):
+async def test_failed_control_probe_rejects_startup(replacement, replacement_service):
     core = UtilityClient(fail_at="afd_recovery_rank")
     with pytest.raises(RuntimeError, match="mismatched"):
-        await client_for(service_config(replacement=replacement), core=core)
+        await client_for(
+            replacement_service() if replacement else service_config(), core=core
+        )
     assert core.messages == [("afd_recovery_rank",)]
 
 

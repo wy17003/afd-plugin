@@ -176,7 +176,8 @@ service to DP1/TP2 (local DP1, offsets 0 and 1), use
 `--distributed-executor-backend mp --no-async-scheduling` on Attention and
 set `attn_ranks_per_dp=2` on all services. Keep both role totals at four
 and both FFN services at DP2/TP1 with EP and offsets 0 and 2.
-Use eager mode or the documented AsyncPush decode graph profile. Disable
+Choose eager or the documented AsyncPush graph mode independently per role.
+Keep that choice across replacements. Disable
 speculative decoding, DBO and KV transfer.
 After all failed process trees exit, send the
 [local target](../../../../docs/configuration.md#fixed-slot-recovery) to
