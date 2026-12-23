@@ -7,6 +7,7 @@ device, a multi-rank launch, or only a host Python environment.
 
 | File | Needs | Purpose |
 | --- | --- | --- |
+| [Cold-start timing](recovery_a3/README.md) | A3, 6 or 8 DIEs | AsyncPush 2A2F host timeline and stage durations |
 | `afd_async_precision.py` | torchrun, 4 ranks | Independent dispatch and weighted-combine reference |
 | `afd_async_performance.py` | torchrun, 4 ranks | Per-operator and complete-round measurements |
 | `afd_async_common.py` | - | Protocol planning, HCCL setup, and four-stage execution |
