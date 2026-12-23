@@ -256,7 +256,9 @@ python -m pytest -q -s tests/e2e/recovery
 python -m pytest -q -s 'tests/e2e/recovery/test_async_cam_recovery_npu.py::test_async_cam_recovery[push-graph]'
 ```
 
-TP1 uses the first six devices. TP2 uses eight. Assign devices in A0, A1,
+The listed scenarios use six devices for TP1 and eight for TP2. Additional
+single-replica profiles size the allocation as Attention TP plus all FFN
+ranks. Assign devices in A0, A1 (when present),
 F0, F1 order, ascending within each service. Each Attention owns one DP
 replica except in `push-sp`; each FFN owns two EP ranks. Reserve four consecutive API ports,
 the same ports plus 10000 for DP RPC and three consecutive AFD Store ports.

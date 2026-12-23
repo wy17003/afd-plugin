@@ -480,7 +480,8 @@ def validate_recovery_runtime(
     if graph_world or advanced:
         modes = {"FULL", "FULL_DECODE_ONLY"} if attention else {"FULL"}
         if (
-            width not in (1, 2)
+            width not in (1, 2, 4)
+            or (width == 4 and advanced)
             or (
                 graph
                 and (
@@ -507,7 +508,8 @@ def validate_recovery_runtime(
         ):
             raise ValueError(
                 "advanced, graph or multi-TP recovery requires DeepSeek-V4 AsyncPush "
-                "TP1/TP2, dynamicQuant=1, mode 0 FULL (A also FULL_DECODE_ONLY), "
+                "TP1/TP2 or plain TP4, dynamicQuant=1, mode 0 FULL "
+                "(A also FULL_DECODE_ONLY), "
                 "no prefix caching, LoRA, non-DSpark speculation, EPLB or KV transfer"
             )
     if attention and (

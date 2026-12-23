@@ -228,7 +228,10 @@ omit the recovery plugin for both global and independent numbering and check
 that the control route is absent. `recovery/recovery.py` owns processes by
 slot and generation, including signal cleanup and HTTP verification.
 DBO and async scheduling exercise concurrent streams. SP uses a local DP2
-Attention service. Response equality alone does not prove feature activation.
+Attention service. Size the allocation from the actual Attention replica
+count, TP width and global FFN rank count. A single replica still has two
+independently restartable FFN shards. Response equality alone does not prove
+feature activation.
 
 A declared fault is distinct from teardown escalation. Immediately before
 fault injection the runner checks launcher, EngineCore and Worker identities

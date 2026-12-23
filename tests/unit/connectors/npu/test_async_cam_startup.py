@@ -295,7 +295,7 @@ def test_recovery_rejects_different_modes_within_one_role(mixed_rank):
     ("wire", "quantization", "reason"),
     [
         ("pull_v1:test", "W4A8", "AsyncPush"),
-        ("push", "W8A8", "W4A8"),
+        ("push", None, "homogeneous"),
     ],
 )
 def test_eager_ffn_cannot_bypass_graph_contract(wire, quantization, reason):
@@ -306,6 +306,29 @@ def test_eager_ffn_cannot_bypass_graph_contract(wire, quantization, reason):
     plan = full_plan(requested="eager", quantization=quantization)
     errors = negotiate(owners, [None, plan], [wire] * 2)
     assert all(reason in str(exc) for exc in errors)
+
+
+@pytest.mark.parametrize(
+    ("tp", "quants", "error"),
+    [
+        (2, ("W8A8", "W8A8"), None),
+        (2, ("W8A8", "W4A8"), "homogeneous"),
+        (2, ("unknown", "unknown"), "homogeneous"),
+        (4, ("W4A8", "W4A8"), None),
+        (4, ("W8A8", "W8A8"), "requires W4A8"),
+    ],
+)
+def test_graph_recovery_checks_loaded_ffn_precision_on_every_rank(tp, quants, error):
+    owners = startup_world(attn=tp, ffn=2)
+    for owner in owners:
+        owner.recovery = owner.graph_recovery = True
+        owner.attention_tp = tp
+    plans = [None] * tp + [full_plan(quantization=q) for q in quants]
+    errors = negotiate(owners, plans, ["push"] * len(owners))
+    if error:
+        assert all(error in str(exc) for exc in errors)
+    else:
+        assert not any(errors)
 
 
 def test_whole_world_agrees_before_service_readiness():

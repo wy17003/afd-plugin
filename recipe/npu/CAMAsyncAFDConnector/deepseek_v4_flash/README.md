@@ -182,6 +182,10 @@ DBO and KV transfer. For the experimental Attention features see
 [fixed-slot configuration](../../../../docs/configuration.md#fixed-slot-recovery).
 For SP combine both Attention replicas into one local DP2/TP2 service
 with offset zero before cold start; do not change layout during recovery.
+For plain graph recovery with one Attention replica, use offset zero and
+set the global Attention rank count to its TP width. For TP4 W4A8 use two
+EP2 shards (offsets 0 and 2); for TP2 W8A8 use two EP4 shards (offsets 0
+and 4) to accommodate the larger expert weights. Keep these profiles separate.
 After all failed process trees exit, send the
 [local target](../../../../docs/configuration.md#fixed-slot-recovery) to
 each survivor. Launch each replacement with its original model and rank

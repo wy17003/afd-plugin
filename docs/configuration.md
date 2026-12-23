@@ -88,6 +88,10 @@ The launcher owns membership, validates full rank coverage and serializes rounds
 
 For experimental A3 DeepSeek-V4-Flash ModelSlim W4A8 advanced or graph recovery,
 use AsyncPush with `dynamicQuant=1`, A TP1 or TP2 and F TP1 with EP.
+Two additional experimental graph profiles use synchronous Attention without
+DBO, SP or draft decoding: TP4 with W4A8, or TP1/TP2 with W8A8. All loaded
+FFN ranks must agree on the expert precision. Keep the checkpoint unchanged
+on replacement.
 Choose execution independently per role. Use `--enforce-eager` or compilation
 mode 0 with `FULL` on FFN and `FULL_DECODE_ONLY` on Attention (DSV4 also
 resolves a request for `FULL` to this mode). All services of a role use the
