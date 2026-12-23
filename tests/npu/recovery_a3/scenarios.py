@@ -7,6 +7,29 @@ from tests.e2e.recovery.cases import DECODE, SCENARIOS, Stage, run, streaming
 from tests.e2e.recovery.config import Profile
 
 ADVANCED = {
+    "tp4-graph": (
+        streaming(
+            Profile(
+                "tp4",
+                tp=4,
+                attention_replicas=1,
+                attention_graph=DECODE,
+                ffn_graph=True,
+            )
+        ),
+    ),
+    "w8a8-graph": (
+        streaming(
+            Profile(
+                "w8a8",
+                tp=2,
+                attention_replicas=1,
+                ffn_ranks=8,
+                attention_graph=DECODE,
+                ffn_graph=True,
+            )
+        ),
+    ),
     **{
         name: steps
         for name, steps in SCENARIOS

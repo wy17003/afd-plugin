@@ -64,6 +64,7 @@ EDITS = {
             "        self._graph_pending = False",
             """        if self._graph_replay_count:
             evidence.emit(self.connector, "ffn_replay")
+            evidence.emit(self.connector, self._layered_executor.quantization)
         self._graph_pending = False""",
         ),
     ],

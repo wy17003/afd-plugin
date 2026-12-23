@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 root = Path(sys.argv[1])
+profiles = {"tp4-graph": (4, 4, "W4A8"), "w8a8-graph": (2, 8, "W8A8")}
 advanced = (
     "push-dbo",
     "dbo-tp2",
@@ -24,9 +25,10 @@ advanced = (
     "dbo-async",
 )
 cases: dict[str, list[list[list[str]]] | None] = {"preflight": None}
-for scenario in advanced:
-    cases[scenario] = [[["A1" if scenario == "dbo-async" else "F1"]]]
+for scenario in profiles:
+    cases[scenario] = [[["F1"]]]
 optional: dict[str, list[list[list[str]]] | None] = {
+    **{s: [[["A1" if s == "dbo-async" else "F1"]]] for s in advanced},
     "cold-start": [[], [], []],
     "global-compat": [[], []],
     "roles-tp1": [[["F1"]], [["A1"]], [["F1"]]],
@@ -51,18 +53,58 @@ def answer(path: Path):
     return choice["token_ids"], choice["text"], choice["finish_reason"]
 
 
+def check_xml(path: Path, count: int | None = None):
+    tests = ET.parse(path).findall(".//testcase")
+    assert tests and (count is None or len(tests) == count), (path, len(tests))
+    assert not any(
+        t.find(tag) is not None
+        for t in tests
+        for tag in ("skipped", "error", "failure")
+    ), path
+
+
+def check_graph_proof(proof: dict, scenario: str):
+    tp, ep, precision = profiles[scenario]
+    for name, start, size, features in (
+        ("A0", 0, tp, ("model", "target_replay")),
+        ("F0", tp, ep // 2, ("ffn_replay", precision)),
+        ("F1", tp + ep // 2, ep // 2, ("ffn_replay", precision)),
+    ):
+        for feature in features:
+            hits = {
+                int(rank)
+                for epoch, rank, key in proof["records"][name]
+                if int(epoch) == proof["epoch"] and key == feature
+            }
+            assert hits == set(range(start, start + size)), (name, feature, hits)
+
+
 def check_probes(path: Path, stage: dict, scenario: str):
     profile = stage["profile"]
     tp = profile["tp"]
+    attention_ranks = sum(
+        len(s["devices"]) for s in stage["slots"] if s["name"].startswith("A")
+    )
+    if scenario in profiles:
+        width, ep, _ = profiles[scenario]
+        assert tp == attention_ranks == width and profile["ffn_ranks"] == ep
+        assert stage["stream_last"] and not profile["pull"]
+        assert profile["attention_graph"] == "FULL_DECODE_ONLY" and profile["ffn_graph"]
+        assert [
+            (s["name"], s["offset"], len(s["devices"])) for s in stage["slots"]
+        ] == [("A0", 0, width), ("F0", 0, ep // 2), ("F1", ep // 2, ep // 2)]
     logs = {slot["name"]: path / "cold" for slot in stage["slots"]}
     for index, victims in enumerate(stage["completed"], 1):
         folder = path / f"{index}-{'-'.join(victims)}"
         change = read(folder / "targets.json")["A0"]["change_id"]
-        if scenario in advanced:
+        if scenario in advanced or scenario in profiles:
             old = read(path / "cold" / "proof.json")
             new = read(folder / "proof.json")
             assert old["epoch"] and new["epoch"] and old["epoch"] != new["epoch"]
             assert old["records"].keys() == new["records"].keys() == logs.keys()
+            if scenario in profiles:
+                check_graph_proof(old, scenario)
+                check_graph_proof(new, scenario)
             elapsed = read(folder / "elapsed.json")["seconds"]
             assert 0 < elapsed <= profile["timeout"]
             print(
@@ -77,7 +119,9 @@ def check_probes(path: Path, stage: dict, scenario: str):
         for slot in stage["slots"]:
             name = slot["name"]
             attention = name.startswith("A")
-            start = slot["offset"] * tp if attention else 2 * tp + slot["offset"]
+            start = (
+                slot["offset"] * tp if attention else attention_ranks + slot["offset"]
+            )
             ranks = set(range(start, start + len(slot["devices"])))
             graph = profile["attention_graph" if attention else "ffn_graph"]
             mode = "graph" if graph else "eager"
@@ -131,13 +175,10 @@ for name, rounds in cases.items():
         assert (folder / "exit-code").read_text(encoding="utf-8").strip() == "0", (
             "命令失败"
         )
+        if name == "w8a8-graph":
+            check_xml(folder / "w8a8.xml", count=8)
         if name == "preflight":
-            tests = ET.parse(folder / "meta.xml").findall(".//testcase")
-            assert tests and not any(
-                t.find(tag) is not None
-                for t in tests
-                for tag in ("skipped", "error", "failure")
-            )
+            check_xml(folder / "meta.xml")
         elif name.startswith("cancel-"):
             op = json.loads((folder / "operator.json").read_text(encoding="utf-8"))
             assert op["status"] == "passed" and op["cleanup_complete"] and op["rounds"]

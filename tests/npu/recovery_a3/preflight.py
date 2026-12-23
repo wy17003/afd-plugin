@@ -89,6 +89,9 @@ for op in (
     print(getattr(torch.ops.afd_ascend, op))
 weights = json.loads(Path("/model/quant_model_description.json").read_bytes())
 types = {v for k, v in weights.items() if ".experts." in k and k.endswith(".weight")}
-if types != {"W4A8_DYNAMIC"} or str(weights.get("group_size", 0)) != "0":
+precision = sys.argv[1] if len(sys.argv) > 1 else "W4A8"
+if precision not in ("W4A8", "W8A8") or types != {precision + "_DYNAMIC"}:
+    raise RuntimeError(f"需要 {precision}_DYNAMIC 路由专家，实际为 {types}")
+if precision == "W4A8" and str(weights.get("group_size", 0)) != "0":
     raise RuntimeError("需要 per-channel W4A8_DYNAMIC")
-print("Push、Pull、图恢复和权重预检通过")
+print("Push、Pull、图恢复和权重预检通过", precision)

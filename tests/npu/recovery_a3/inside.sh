@@ -19,6 +19,17 @@ export GLOO_SOCKET_IFNAME="$HCCL_SOCKET_IFNAME" TP_SOCKET_IFNAME="$HCCL_SOCKET_I
 export VLLM_HOST_IP="$HCCL_IF_IP" TASK_QUEUE_ENABLE=0
 export AFD_E2E_API_PORT_BASE=7100 AFD_E2E_AFD_PORT=12499
 export ASCEND_RT_VISIBLE_DEVICES="$AFD_E2E_DEVICES"
+if [[ "$1" == w8a8-graph ]]; then
+    python tests/npu/recovery_a3/preflight.py W8A8
+    AFD_RUN_ASCEND_OP_RUNTIME=1 python -m pytest -q tests/npu/test_afd_async_layered_w8a8.py \
+        --junitxml=/results/w8a8.xml --basetemp=/results/gmm
+    python - <<'PY'
+from xml.etree import ElementTree
+cases = ElementTree.parse("/results/w8a8.xml").findall(".//testcase")
+if len(cases) != 8 or any(case.find("skipped") is not None for case in cases):
+    raise SystemExit("W8A8 算子检查缺项或跳过，停止注入")
+PY
+fi
 case "$1" in
   preflight)
     npu-smi info
@@ -36,7 +47,7 @@ case "$1" in
       --dtype bf16 --dynamic-quant 1 --lengths 4 --capacity 16 "$mode" \
       --output /results/operator.json
     ;;
-  push-dbo|dbo-tp2|sp-eager|push-sp|push-async|async-graph|dspark-eager|dspark-target|push-dspark|dbo-async)
+  tp4-graph|w8a8-graph|push-dbo|dbo-tp2|sp-eager|push-sp|push-async|async-graph|dspark-eager|dspark-target|push-dspark|dbo-async)
     python tests/npu/recovery_a3/instrument.py --container
     exec python -m tests.npu.recovery_a3.observe --scenario "$1" --model /model \
       --device-backend npu --devices "$AFD_E2E_DEVICES" --afd-host "$HCCL_IF_IP" \

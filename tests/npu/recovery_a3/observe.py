@@ -84,10 +84,12 @@ class Observed(Services):
                 if slot.attention
                 else ({"ffn_replay"} if profile.ffn_graph else set())
             )
+            if not slot.attention and profile.ffn_graph:
+                required.add("W8A8" if profile.name == "w8a8" else "W4A8")
             start = (
                 slot.offset * profile.tp
                 if slot.attention
-                else 2 * profile.tp + slot.offset
+                else profile.attention_ranks + slot.offset
             )
             for feature in required:
                 hits = [
