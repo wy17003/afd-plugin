@@ -314,7 +314,8 @@ def test_async_connectors_enable_independent_dp(connector):
         (1, "FULL", False, True),
         (2, "FULL_DECODE_ONLY", False, True),
         (1, "FULL", True, False),
-        (4, "FULL", False, False),
+        (4, "FULL", False, True),
+        (8, "FULL", False, False),
         (1, "PIECEWISE", False, False),
     ],
 )
@@ -355,6 +356,7 @@ def test_fixed_slot_graph_recovery_admission(width, mode, pull, allowed, eager_p
         ("sp", 2, True, True),
         ("async", 1, False, True),
         ("async", 2, True, True),
+        ("async", 4, True, False),
         ("dspark", 1, False, True),
         ("dspark", 1, True, True),
         ("draft-graph", 1, False, False),

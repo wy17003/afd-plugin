@@ -52,7 +52,9 @@ The experimental [fixed-slot recovery protocol](configuration.md#fixed-slot-reco
 preserves healthy workers, native groups and weights. On A3 DeepSeek-V4-Flash
 ModelSlim W4A8, AsyncPush targets Attention TP1/TP2 eager or decode graphs;
 FFN independently targets eager or FULL at TP1 with EP. MegaPull recovery
-is eager TP1 on both roles. Resizing and expert
+is eager TP1 on both roles. Separate experimental AsyncPush graph profiles
+admit TP4 W4A8 and TP1/TP2 W8A8 without advanced Attention features.
+These additions are pending device qualification. Resizing and expert
 redistribution are unsupported.
 
 Historical A3 evidence covers TP1 eager Push (`8fb1914`, `bfdcf55`), Pull

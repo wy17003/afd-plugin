@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""DeepSeek-V4-Flash W4A8 deployment for the local Async CAM recovery suite."""
+"""DeepSeek-V4-Flash deployment for the local Async CAM recovery suite."""
 
 from __future__ import annotations
 
@@ -56,6 +56,12 @@ class Profile:
     sp: bool = False
     async_scheduling: bool = False
     draft: str | None = None
+    attention_replicas: int = 2
+    ffn_ranks: int = FFN_RANKS
+
+    @property
+    def attention_ranks(self) -> int:
+        return self.attention_replicas * self.tp
 
     def layout(self, env: CaseEnvironment) -> tuple[Slot, ...]:
         devices = env.devices
@@ -66,26 +72,30 @@ class Profile:
                 Slot("F", port + 1, devices[2:6], None),
             )
         width = self.tp
+        start = self.attention_ranks
+        half = self.ffn_ranks // 2
+        if self.attention_replicas not in (1, 2) or not half or self.ffn_ranks % 2:
+            raise ValueError("Expected one or two A replicas and two equal F shards")
         attention = (
-            (Slot("A0", port, devices[: 2 * width], 0, width),)
-            if self.sp
+            (Slot("A0", port, devices[:start], 0, width),)
+            if self.sp or self.attention_replicas == 1
             else (
                 Slot("A0", port, devices[:width], 0, width),
-                Slot("A1", port + 2, devices[width : 2 * width], 1, width),
+                Slot("A1", port + 2, devices[width:start], 1, width),
             )
         )
         return (
             *attention,
-            Slot("F0", port + 1, devices[2 * width : 2 * width + 2], 0),
-            Slot("F1", port + 3, devices[2 * width + 2 : 2 * width + 4], 2),
+            Slot("F0", port + 1, devices[start : start + half], 0),
+            Slot("F1", port + 3, devices[start + half : start + self.ffn_ranks], half),
         )
 
     def target(self, slot: Slot, host: str, port: int) -> dict:
         target = {
             "host": host,
             "port": port,
-            "num_attention_ranks": 2 * self.tp,
-            "num_ffn_ranks": FFN_RANKS,
+            "num_attention_ranks": self.attention_ranks,
+            "num_ffn_ranks": self.ffn_ranks,
         }
         if slot.offset is not None:
             target["dp_rank_offset" if slot.attention else "ep_rank_offset"] = (

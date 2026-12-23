@@ -418,11 +418,12 @@ its stage FIFO and consumes the matching combine with a zero result of the
 expected shape. The worker discards this output.
 
 Push recovery negotiates a common transport revision and one execution mode
-per role. The same plan checks Attention feature agreement and W4A8 for
-advanced execution. DSpark peers agree on the draft token count and layer
+per role. The existing plan checks Attention feature agreement and homogeneous
+loaded FFN precision before CAM traffic. Advanced execution and TP4 require
+W4A8; plain TP1/TP2 graphs also admit W8A8. DSpark peers agree on the draft token count and layer
 range and check it against the loaded FFN table before CAM traffic.
 If either role uses graphs, both validate the vendor capability and
-W4A8 deployment and watch the new session for failure. Only graph survivors
+loaded executor plan and watch the new session for failure. Only graph survivors
 release graphs while the old communicator and cancellation tensor are live,
 before publishing the existing candidate acknowledgement.
 

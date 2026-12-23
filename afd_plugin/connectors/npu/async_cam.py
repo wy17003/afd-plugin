@@ -514,6 +514,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         signature = self._session.signature_prefix + signature
         if startup.recovery and not self.extra_info.ffn_mega_moe:
             signature += ":push_roles_v2"
+            startup.attention_tp = self.tp_size
             if self.afd_config.is_attention_server:
                 startup.attention_features = recovery_attention_features(
                     self.vllm_config

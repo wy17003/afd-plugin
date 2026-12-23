@@ -90,9 +90,12 @@ IDS = tuple(name for name, _ in SCENARIOS)
 
 
 def describe(stages: tuple[Stage, ...], env: CaseEnvironment) -> list[dict]:
-    required = max(4 + 2 * s.profile.tp for s in stages)
-    if env.device_backend != "npu" or len(env.devices) not in (required, 8):
-        raise ValueError(f"Expected {required} NPUs or an eight-device allocation")
+    required = max(s.profile.ffn_ranks + s.profile.attention_ranks for s in stages)
+    if env.device_backend != "npu" or len(env.devices) not in (
+        required,
+        max(8, required),
+    ):
+        raise ValueError(f"Expected {required} NPUs or {max(8, required)} allocated")
     if not math.isfinite(env.startup_timeout) or env.startup_timeout <= 0:
         raise ValueError("Invalid startup timeout")
     if not all(d.isascii() and d.isdecimal() and str(int(d)) == d for d in env.devices):

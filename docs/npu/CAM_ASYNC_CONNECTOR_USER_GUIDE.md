@@ -324,6 +324,8 @@ actual vendor library path. Missing source operators fail startup.
   AsyncPush allows either role to stay eager while the other recaptures.
   For eager DBO, Attention SP, async scheduling or DSpark follow the
   recovery configuration above, including the draft capture restrictions.
+  For TP4 or W8A8 recovery, use the separate plain AsyncPush graph
+  profiles in [configuration](../configuration.md#fixed-slot-recovery).
   MegaPull recovery is eager TP1 only.
   Keep failed rounds isolated. See [qualified scope](../support.md#tested-runtime-matrix).
 

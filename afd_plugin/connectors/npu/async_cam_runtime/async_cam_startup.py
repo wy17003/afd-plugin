@@ -80,6 +80,7 @@ class AsyncCAMGraphStartup:
         # is resolved from the existing plan exchange, before any CAM traffic.
         self.graph_recovery = graph_recovery
         self.uses_graph = graph_recovery
+        self.attention_tp = 1
         self.attention_features: tuple[str, ...] = ()
         self.draft_layers: tuple[int, ...] = ()
         self.deadline = deadline
@@ -300,12 +301,17 @@ class AsyncCAMGraphStartup:
                 ]
                 if any(peer != features[0] for peer in features):
                     raise ValueError("Async CAM recovery Attention features differ")
-                if (self.uses_graph or features[0]) and any(
-                    plan.quantization != "W4A8" for plan in plans
-                ):
-                    raise ValueError(
-                        "AsyncPush graph or advanced recovery requires W4A8"
-                    )
+                if self.uses_graph or features[0]:
+                    # Use the loaded executor, not a model path or CLI label.
+                    # Keep TP4 and advanced execution on the W4A8 path.
+                    quantizations = {plan.quantization for plan in plans}
+                    if features[0] or self.attention_tp == 4:
+                        if quantizations != {"W4A8"}:
+                            raise ValueError("TP4 or advanced recovery requires W4A8")
+                    elif quantizations not in ({"W4A8"}, {"W8A8"}):
+                        raise ValueError(
+                            "Graph recovery requires homogeneous W4A8 or W8A8"
+                        )
             validate_transport = (
                 self.recovery
                 or self.mode == "full"
