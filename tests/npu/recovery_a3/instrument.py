@@ -86,15 +86,60 @@ EDITS = {
 }
 
 
+SHUTDOWN_EDITS = {
+    "connectors/npu/async_cam_runtime/async_cam_session.py": [
+        (
+            "            torch.npu.current_stream().synchronize()",
+            """            self._a3_waiting_dr = True
+            try:
+                torch.npu.current_stream().synchronize()
+            finally:
+                self._a3_waiting_dr = False""",
+        ),
+        (
+            "            self._stopped = True\n\n    def issue_cancel_copy",
+            """            self._stopped = True
+            if self._active and vars(self).get("_a3_waiting_dr"):
+                evidence.shutdown("active_dr")
+
+    def issue_cancel_copy""",
+        ),
+    ],
+    WORKER + "ffn_worker.py": [
+        (
+            "        session.confirm_shutdown()",
+            """        session.confirm_shutdown()
+        evidence.shutdown("drained")""",
+        ),
+        (
+            "        super().shutdown()",
+            """        super().shutdown()
+        evidence.shutdown("ffn_returned")""",
+        ),
+    ],
+    "connectors/npu/async_cam.py": [
+        (
+            "        self._session.release()",
+            """        self._session.release()
+        evidence.shutdown("released")""",
+        ),
+    ],
+}
+
+
 def main():
-    if sys.argv[1:] not in (["--check"], ["--container"]):
-        sys.exit("需要 --check 或 --container")
+    if sys.argv[1:2] not in (["--check"], ["--container"]) or sys.argv[2:] not in (
+        [],
+        ["--shutdown"],
+    ):
+        sys.exit("需要 --check 或 --container，可选 --shutdown")
     install = sys.argv[1] == "--container"
     if install and (
         Path.cwd() != Path("/opt/afd-plugin") or not Path("/.dockerenv").exists()
     ):
         sys.exit("仅容器内可注入")
-    for file, edits in EDITS.items():
+    edits_by_file = SHUTDOWN_EDITS if "--shutdown" in sys.argv else EDITS
+    for file, edits in edits_by_file.items():
         path = Path("afd_plugin") / file
         source = path.read_text(encoding="utf-8")
         for anchor, replacement in edits:

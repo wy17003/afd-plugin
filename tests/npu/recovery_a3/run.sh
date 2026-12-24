@@ -46,7 +46,7 @@ run_case() {
             checkpoint=$W8A8_MODEL
             [[ "$dies" =~ ^[0-9]+(,[0-9]+){9}$ ]] || { echo "W8A8 需要十张 DIE"; return 2; }
             ;;
-        cold-start|global-compat|roles-tp1|pull-eager|push-dbo|push-async) dies=$TP1_DIES ;;
+        cold-start|global-compat|roles-tp1|pull-eager|push-dbo|push-async|shutdown-pull|shutdown-push) dies=$TP1_DIES ;;
         cancel-*) dies="${all[0]},${all[1]}" ;;
         *) dies=$TP2_DIES ;;
     esac
@@ -96,10 +96,11 @@ run_case() {
     return "$status"
 }
 if [[ $# == 0 ]]; then
-    set -- preflight-dspark dspark-eager dspark-target push-dspark
+    set -- shutdown-pull shutdown-push
 fi
 for case_id in "$@"; do
     case "$case_id" in
+        shutdown-pull|shutdown-push) ;;
         preflight-dspark|preflight-w8a8|preflight|cold-start|global-compat|roles-tp1|roles-tp2|pull-eager|push-eager|push-graph|cancel-eager|cancel-graph|missing-ffn) ;;
         tp4-graph|w8a8-graph|push-dbo|dbo-tp2|sp-eager|push-sp|push-async|async-graph|dspark-eager|dspark-target|push-dspark|dbo-async) ;;
         *) echo "未知用例 $case_id"; exit 2 ;;

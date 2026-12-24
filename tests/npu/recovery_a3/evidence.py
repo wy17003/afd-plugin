@@ -3,7 +3,13 @@
 """One line per actual execution path and CAM epoch, outside graph capture."""
 
 import os
+import time
 from contextlib import contextmanager
+
+
+def shutdown(stage):
+    line = f"AFD_EXIT pid={os.getpid()} stage={stage} at={time.monotonic():.9f}"
+    os.write(1, (line + "\n").encode())
 
 
 def report(owner, epoch, rank, feature, detail=""):

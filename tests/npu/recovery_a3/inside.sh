@@ -39,6 +39,13 @@ if len(cases) != 8 or any(case.find("skipped") is not None for case in cases):
 PY
 fi
 case "$1" in
+  shutdown-pull|shutdown-push)
+    python tests/npu/recovery_a3/instrument.py --container --shutdown
+    export PYTHONPATH="$PWD/tests/npu/recovery_a3/exit_probe:$PYTHONPATH"
+    exec python -m tests.npu.recovery_a3.shutdown --scenario "$1" --model /model \
+      --device-backend npu --devices "$AFD_E2E_DEVICES" --afd-host "$HCCL_IF_IP" \
+      --startup-timeout 1800 --output-path /results/check
+    ;;
   preflight|preflight-dspark|preflight-w8a8)
     npu-smi info
     python tests/npu/recovery_a3/instrument.py --check

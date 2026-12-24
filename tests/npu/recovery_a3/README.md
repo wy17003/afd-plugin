@@ -1,4 +1,26 @@
-# 服务实例级故障恢复：A3 DSpark 与 W8A8 分批补测
+# 服务实例级故障恢复：A3 关停回归
+
+本轮只跑以下两项，复用六张 DIE、W4A8 MTP 权重和完整 Push/Pull 构建。
+生产代码已变化，不能复用旧镜像。由操作者同步候选提交后，在原服务器干净工作树执行：
+
+```bash
+cd /home/cyz/afd-plugin-a3-step21/
+git fetch origin backup/service-level-fault-recovery && git switch --detach FETCH_HEAD
+git log -2 --oneline
+export BASE=afd-a3:recovery-pinned IMAGE="afd-a3:recovery-$(git rev-parse --short=12 HEAD)"
+export MODEL=/home/cyz/DeepSeek-V4-Flash-w4a8-mtp TP1_DIES=8,9,10,11,12,13 IFACE=eth0
+export OUT="$PWD/afd-results/$(git rev-parse --short HEAD)-shutdown-$(date +%Y%m%d-%H%M%S)"
+A3=tests/npu/recovery_a3
+npu-smi info
+bash "$A3/build.sh" && bash "$A3/run.sh" shutdown-pull shutdown-push
+tar -czf "$OUT.tar.gz" -C "$OUT" .
+```
+
+- `shutdown-pull`：TP1 MegaPull Eager 替换 A1 一次。检查输出与进程身份，读取六个 rank 本轮 probe 期限，等到同一容器最晚期限后才关停。恢复预算 240 秒，仅测试端等到该边界。替代 A1 和存活端均须完成正常关停。
+- `shutdown-push`：TP1 AsyncPush 双 Eager，冷启动推理后直接关停，不注入故障。四个 F Worker 均须命中活跃 DR，并依次记录 `active_dr → drained → released → ffn_returned`。未命中不能算通过。
+- 每项均要求 `exit-code` 为 0、`check/run.json` 中 `acceptance_passed` 为 true，无强制清理。仅在这两项的容器中观测插件关停及父进程 waitpid；逐 PID 核对六个 UniProc Worker（即 EngineCore）的会话释放与实际退出码 0。缺少观测、进程管理器强杀或仅剩进程组已清空均不合格。检查 `console.log`、各服务日志中的 `AFD_EXIT`、`AFD_REAP` 及 Pull 的 `deadlines.json`。无需运行历史汇总脚本。
+
+## 历史 DSpark 与 W8A8 分批补测（本轮不执行）
 
 两批独立使用[原有服务恢复 E2E](../../e2e/README.md#async-cam-service-recovery-local-a3)，先验权重，再启动服务。**当前只跑 DSpark**，不需要 W8A8 文件或设备。W8A8 传输完成后换用新的结果目录。两批均不重跑已通过的 TP4，不自动清理权重或历史结果。
 
