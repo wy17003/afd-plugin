@@ -6,7 +6,7 @@ run in the PR and merge unit-test jobs. Each entry states whether it needs a
 device, a multi-rank launch, or only a host Python environment.
 
 Temporary [A3 service recovery validation](recovery_a3/README.md) includes the
-full Push/Pull build, TP4 and W8A8 graph recovery evidence, and deadline checks outside the PR gate.
+full Push/Pull build, separate DSpark and W8A8 checkpoint checks and recovery runs, and deadline checks outside the PR gate.
 
 | File | Needs | Purpose |
 | --- | --- | --- |

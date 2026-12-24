@@ -12,17 +12,21 @@ import sys
 from importlib import metadata
 from importlib.util import find_spec
 from pathlib import Path
+from types import SimpleNamespace
 
 import acl
 import setproctitle  # noqa: F401
 import torch
 import torch_npu  # noqa: F401
+from vllm.tokenizers.deepseek_v4 import DeepseekV4Tokenizer
+from vllm.v1.worker.gpu.spec_decode.utils import get_parallel_drafting_token_id
 
 from afd_plugin.compat.npu.ops import (
     ensure_afd_async_ops_available,
     ensure_push_graph_recovery_available,
 )
 from afd_plugin.v1.worker.npu.recovery_streams import ensure_host_queue_drained
+from tests.npu.recovery_a3.weights import check_quantization
 
 if not __debug__:
     raise RuntimeError("预检不支持 python -O")
@@ -87,11 +91,26 @@ for op in (
     "afd_mega_moe_pull_native",
 ):
     print(getattr(torch.ops.afd_ascend, op))
-weights = json.loads(Path("/model/quant_model_description.json").read_bytes())
-types = {v for k, v in weights.items() if ".experts." in k and k.endswith(".weight")}
-precision = sys.argv[1] if len(sys.argv) > 1 else "W4A8"
-if precision not in ("W4A8", "W8A8") or types != {precision + "_DYNAMIC"}:
-    raise RuntimeError(f"需要 {precision}_DYNAMIC 路由专家，实际为 {types}")
-if precision == "W4A8" and str(weights.get("group_size", 0)) != "0":
-    raise RuntimeError("需要 per-channel W4A8_DYNAMIC")
+family = sys.argv[1] if len(sys.argv) > 1 else ""
+precision = "W8A8" if family == "w8a8" else "W4A8"
+if not family:
+    check_quantization(Path("/model"), precision)
+else:
+    config = json.loads(Path("/model/config.json").read_bytes())
+    if family == "dspark":
+        try:
+            noise = get_parallel_drafting_token_id(SimpleNamespace(**config))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "DSpark 缺少有效的并行草拟 token ID，请核对原始 config.json"
+            ) from exc
+        if not 0 <= noise < config["vocab_size"]:
+            raise ValueError(f"DSpark 噪声 token 越界: {noise}")
+        print("DSpark 并行草拟 token ID", noise)
+    tokenizer = DeepseekV4Tokenizer.from_pretrained("/model", local_files_only=True)
+    prompt = "17 + 25 ="
+    ids = tokenizer.encode(prompt, add_special_tokens=False)
+    if not ids or tokenizer.decode(ids) != prompt or max(ids) >= config["vocab_size"]:
+        raise ValueError(f"分词器预检失败: {ids}")
+    print("DeepSeek-V4 分词器预检通过", ids)
 print("Push、Pull、图恢复和权重预检通过", precision)

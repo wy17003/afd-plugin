@@ -1,66 +1,81 @@
-# 服务实例级故障恢复：A3 TP4 与 W8A8 验证
+# 服务实例级故障恢复：A3 DSpark 与 W8A8 分批补测
 
-这是一条临时 `test(npu)` 提交。构建、预检、[正式 E2E](../../e2e/README.md#async-cam-service-recovery-local-a3)与本轮针对性验证使用同一个 Git 提交。验收后整条移除。无需另取源码包或挂载测试脚本。
+两批独立使用[原有服务恢复 E2E](../../e2e/README.md#async-cam-service-recovery-local-a3)，先验权重，再启动服务。**当前只跑 DSpark**，不需要 W8A8 文件或设备。W8A8 传输完成后换用新的结果目录。两批均不重跑已通过的 TP4，不自动清理权重或历史结果。
 
-## 准备与完整构建
+## 第一批：DSpark
 
-原服务器的代码目录为 `/home/cyz/afd-plugin-a3-step21/`，结果写入 `/home/cyz/afd-plugin-a3-step21/afd-results/` 下按提交号和时间命名的子目录。以下命令假定已由操作者将候选分支推送到 `origin`，使用干净的工作树和独占的设备。TP4 使用 8 张 DIE，W8A8 使用 10 张；后者默认额外使用 6、7，请先核对空闲情况，按需修改设备列表。需要原有 Docker 权限、驱动、基础镜像和可用的 pip 源。
+在原服务器有 Docker 权限的 Bash 中执行。先由操作者推送本轮提交。下列命令使用 debug16 的完整 Push/Pull 镜像；脚本核验镜像版本和代码差异，仅将当前验证目录只读挂载到一次性容器。若当前工作树已检出本轮提交，可省略 fetch、switch。
 
 ```bash
-set -euo pipefail
 cd /home/cyz/afd-plugin-a3-step21/
-git fetch origin backup/service-level-fault-recovery
-git switch --detach FETCH_HEAD
+git fetch origin backup/service-level-fault-recovery && git switch --detach FETCH_HEAD
 git log -2 --oneline
-git merge-base --is-ancestor 650fec3 HEAD
-export BASE=afd-a3:recovery-pinned
-export MODEL=/home/cyz/DeepSeek-V4-Flash-w4a8-mtp
-export W8A8_MODEL=/home/cyz/DeepSeek-V4-Flash-w8a8-mtp
-export W8A8_DIES=6,7,8,9,10,11,12,13,14,15
+export IMAGE=afd-a3:recovery-aa93d3b7b98e
+export DSPARK_MODEL=/new_data/weight/DeepSeek-V4-Flash-DSpark-w4a8
 export TP1_DIES=8,9,10,11,12,13
-export TP2_DIES=8,9,10,11,12,13,14,15
 export IFACE=eth0
-export OUT="$PWD/afd-results/$(git rev-parse --short HEAD)-$(date +%Y%m%d-%H%M%S)"
+export OUT="$PWD/afd-results/$(git rev-parse --short HEAD)-dspark-$(date +%Y%m%d-%H%M%S)"
 A3=tests/npu/recovery_a3
 echo "$OUT"
-test -r "$MODEL/quant_model_description.json"
-test -r "$W8A8_MODEL/quant_model_description.json"
-docker image inspect "$BASE" --format '{{.Id}}'
+docker image inspect "$IMAGE" --format '{{.Id}} {{.Config.Labels}}'
 npu-smi info
+```
+
+若本机没有该镜像，改用下列命令从当前提交完整构建一次。第二批沿用同一镜像，无须重新构建。
+
+```bash
+export BASE=afd-a3:recovery-pinned
+export IMAGE="afd-a3:recovery-$(git rev-parse --short=12 HEAD)"
 bash "$A3/build.sh"
 ```
 
-`build.sh` 将 `git archive HEAD` 直接传给 Docker，完整编译 910C ACLNN 和 PyTorch 扩展，安装插件，并校验两个动态库和 CANN 9.3.0.P257 对应的 MegaPull 激活头摘要。
-镜像标签随提交变化，构建日志、基础镜像和目标镜像记录写入 `$OUT`。若原服务器已检出本次提交，可跳过 fetch 和 switch。
-
-## 执行与验收
-
-同一 Bash 会话中按顺序执行，或用一次 `bash "$A3/run.sh"` 代替三条 run 命令。使用容器 bridge 网络，网卡名指容器内接口。失败即停，场景目录不覆盖。只跑 TP4 可省略 W8A8 权重检查和对应场景；单项运行不算完整验收。
+确认六张 DIE 空闲后先执行预检。仅退出码为 0 才继续。脚本不在交互 Shell 设置 `set -e`。
 
 ```bash
-bash "$A3/run.sh" preflight
-bash "$A3/run.sh" tp4-graph
-bash "$A3/run.sh" w8a8-graph
-python3 "$A3/summarize.py" "$OUT"
+bash "$A3/run.sh" preflight-dspark
+```
+
+同一会话和 OUT 中依次执行，每项独立冷启动，失败即停止后续注入。若尚未预检，也可用无参数的 `bash "$A3/run.sh"` 一次执行 DSpark 预检和三项补测。
+
+```bash
+bash "$A3/run.sh" dspark-eager dspark-target push-dspark
+python3 "$A3/summarize.py" "$OUT" dspark
 tar -czf "$OUT.tar.gz" -C "$OUT" .
 ```
 
-预检检查 CANN、可见设备、网卡、插件、直接下发、Push/Pull、图恢复入口、观测点、W4A8_DYNAMIC 权重和 910C Meta 测试。核对 vLLM `62d4bc3c`、Ascend `7dcdb690`，缺少源码提交号时另查基础镜像来源。W8A8 场景在自己的容器内另查 W8A8_DYNAMIC 权重及设备，运行 8 项 [W8A8 算子对照](../test_afd_async_layered_w8a8.py)，覆盖空分组、非空计算和 Eager/Replay 一致性。
+| 场景 | A Target / Draft | F | 恢复后比对 |
+| --- | --- | --- | ---: |
+| `dspark-eager` | Eager / Eager | Eager | 2 条 |
+| `dspark-target` | FULL_DECODE_ONLY / Eager | FULL | 14 条 |
+| `push-dspark` | FULL_DECODE_ONLY / 图 | FULL | 14 条 |
 
-每项从独立冷启动开始，流式请求期间替换 F1 一次。AsyncPush、`TASK_QUEUE_ENABLE=0`、A0 DP1 FULL_DECODE_ONLY、F TP1 FULL，关闭 DBO、SP、异步调度和投机解码。只验证以下两个独立配置，不重复此前已通过的矩阵，也不要求 DSpark 权重。
+A0、A1 各 TP1，使用前两张 DIE；F0、F1 各两张，TP1、总 EP4，偏移 0、2。两端使用同一套 W4A8 权重。验收要求三轮均成功，恢复后共 30 条输出与各自基线一致。保存整批结果后再安排空间清理。
 
-| 场景 | 权重 | A0 | F0 / F1 | 默认设备分配 |
-| --- | --- | --- | --- | --- |
-| `tp4-graph` | W4A8 | TP4 | 总 EP4，偏移 0 / 2 | 沿用 TP2_DIES：8–11 / 12–13 / 14–15 |
-| `w8a8-graph` | W8A8 | TP2 | 总 EP8，偏移 0 / 4 | W8A8_DIES：6–7 / 8–11 / 12–15 |
+## 第二批：W8A8 权重传输完成后
 
-## 观察与判定
+在同一源码版本、同一镜像上单独运行。以下示例复用 debug16 镜像；若第一批使用新构建镜像，将 IMAGE 改为该标签。只检查给定根目录，不进入同名子目录，不读取 DSpark 权重。先确认十张 DIE 可用。
 
-终端实时显示配置、服务启动、特性命中、冷启动基线、注入、暂停、旧组释放、建连、probe、恢复耗时、推理比对和清理。原始服务日志在每项的 `check/<配置>/cold/*.log` 和 `check/<配置>/1-F1/*.log`，容器内的 `/results` 对应 `$OUT/<场景>`。临时观测只在一次性容器内插入，不修改宿主源码、镜像或上游。
+```bash
+cd /home/cyz/afd-plugin-a3-step21/
+A3=tests/npu/recovery_a3
+export IMAGE=afd-a3:recovery-aa93d3b7b98e
+export W8A8_MODEL=/new_data/weight/DeepSeek-V4-Flash-w8a8-mtp
+export W8A8_DIES=6,7,8,9,10,11,12,13,14,15
+export IFACE=eth0
+export OUT="$PWD/afd-results/$(git rev-parse --short HEAD)-w8a8-$(date +%Y%m%d-%H%M%S)"
+echo "$OUT"
+npu-smi info
+bash "$A3/run.sh" preflight-w8a8 && bash "$A3/run.sh" w8a8-graph
+python3 "$A3/summarize.py" "$OUT" w8a8
+tar -czf "$OUT.tar.gz" -C "$OUT" .
+```
 
-- 两代 `proof.json` 的 CAM epoch 必须不同。每个 A rank 都要在真实业务请求上执行模型并返回 Target Replay；每个 F rank 都要完成 Replay 和设备同步，且已加载的执行器精度与场景一致。F 证据不区分业务和预热事务。
-- 流式请求收到首个 token 后复查进程身份再注入，旧请求收到 abort 和 DONE。健康端进程身份不变，替代实例身份全新，全部服务 ready，清理无错误。
-- 按变更 UUID 检查所有 rank 的图模式 probe 和恢复耗时。替代实例以各 Worker 的 store_connected 截止时间最小值为准，协商、前端和最终 probe 一致。
-- 每项按 1、2、4 条请求收集 7 条冷启动基线和 7 条恢复后输出。算术答案以 42 开头，文本、token ID、结束原因与本场景基线一致。不跨精度比较，不推断权重字节、原生组对象身份或故障恰好命中某一算子。
+W8A8 不开启投机解码。A0 TP2 解码图使用前两张 DIE；F0、F1 各四张，TP1、总 EP8，偏移 0、4，使用 FULL。先运行 8 项 [W8A8 算子对照](../test_afd_async_layered_w8a8.py)，缺项、跳过或失败即停止。服务恢复一轮，恢复后比对 7 条输出。
 
-`summary.json` 要求预检和上述两项均通过，W8A8 算子报告不得跳过或缺项。其他历史入口仅按需执行，执行后也会核对。失败时单独运行汇总和归档命令，保留 `console.log`、`exit-code`、`run.json`、原始日志、流式记录及身份快照。重试使用新 OUT。
+## 验收与取证
+
+- 预检只读检查量化描述、各层专家、索引和实际 safetensors 分片的文件范围及张量键，使用固定版本的 DeepSeek-V4 分词器做本地编解码。DSpark 另查三层 `mtp`、五 token 块、目标层、投影及预测头和并行草拟 token ID。W8A8 不把 `tokenizer_config_bak.json` 当成生效配置。打印分片数并保存 `weights.json`。各用例启动前重新检查，与同批预检的配置、索引、分词器、分片大小和修改时间比对。此检查不替代源端逐文件校验和或模型实测。
+- 两批分别检查 CANN 9.3.0.P257、设备、网卡、Push/Pull、图恢复入口和 41 项 910C Meta 测试。固定 vLLM `62d4bc3c`、Ascend `7dcdb690`。实际运行 AsyncPush、`TASK_QUEUE_ENABLE=0`，关闭 DBO、SP 和异步调度。
+- 每项在冷启动基线和特性证据通过后，流式请求收到首个 token，再检查进程身份并替换 F1。旧流收到 abort 和 DONE，健康端进程身份不变，替代实例身份全新。各 rank 的 probe 与执行模式、UUID、替代实例 deadline 匹配，所有服务 ready，清理无错误。算术输出以 42 开头，文本、token ID、结束原因与各自冷启动一致。
+- 两代 `proof.json` 必须属于不同 CAM epoch。每个 A rank 均需真实模型执行；DSpark 需返回 proposal，Target 与 Draft 按场景分别提供业务 Replay。每个 F rank 核对实际执行器精度，FULL 另需已完成同步的 Replay。F 记录不区分预热与业务；不推断所有桶均命中、权重字节一致或原生组对象身份。
+- 终端打印阶段、耗时、失败原因与路径；`inputs.txt` 记录测试提交、镜像 ID、镜像提交及输入。服务日志在 `$OUT/<场景>/check/<配置>/{cold,1-F1}/`。失败后仍执行汇总与归档，保留 `console.log`、`exit-code`、`run.json`、流式记录和进程身份。重测使用新 OUT。仅本批全部通过才算该批验收通过。

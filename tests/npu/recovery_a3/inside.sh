@@ -19,8 +19,16 @@ export GLOO_SOCKET_IFNAME="$HCCL_SOCKET_IFNAME" TP_SOCKET_IFNAME="$HCCL_SOCKET_I
 export VLLM_HOST_IP="$HCCL_IF_IP" TASK_QUEUE_ENABLE=0
 export AFD_E2E_API_PORT_BASE=7100 AFD_E2E_AFD_PORT=12499
 export ASCEND_RT_VISIBLE_DEVICES="$AFD_E2E_DEVICES"
+case "$1" in
+    preflight-dspark|dspark-eager|dspark-target|push-dspark) family=dspark ;;
+    preflight-w8a8|w8a8-graph) family=w8a8 ;;
+    *) family="" ;;
+esac
+if [[ -n "$family" ]]; then
+    echo "检查 $family 权重、专家覆盖与分片完整性"
+    python tests/npu/recovery_a3/weights.py "$family"
+fi
 if [[ "$1" == w8a8-graph ]]; then
-    python tests/npu/recovery_a3/preflight.py W8A8
     AFD_RUN_ASCEND_OP_RUNTIME=1 python -m pytest -q tests/npu/test_afd_async_layered_w8a8.py \
         --junitxml=/results/w8a8.xml --basetemp=/results/gmm
     python - <<'PY'
@@ -31,11 +39,11 @@ if len(cases) != 8 or any(case.find("skipped") is not None for case in cases):
 PY
 fi
 case "$1" in
-  preflight)
+  preflight|preflight-dspark|preflight-w8a8)
     npu-smi info
     python tests/npu/recovery_a3/instrument.py --check
     python -m pip freeze > /results/pip-freeze.txt
-    python tests/npu/recovery_a3/preflight.py
+    python tests/npu/recovery_a3/preflight.py "$family"
     python -m pytest --collect-only -q tests/e2e/recovery
     python -m pytest -q tests/npu/test_afd_async_ops.py -k 'not test_950' --junitxml=/results/meta.xml
     ;;

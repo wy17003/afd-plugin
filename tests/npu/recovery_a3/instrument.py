@@ -61,6 +61,12 @@ EDITS = {
     ],
     WORKER + "async_ffn_model_runner.py": [
         (
+            "            self._ffn_forward_connector_driven()",
+            """            self._ffn_forward_connector_driven()
+            if self.draft_model is not None:
+                evidence.emit(self.connector, self._layered_executor.quantization)""",
+        ),
+        (
             "        self._graph_pending = False",
             """        if self._graph_replay_count:
             evidence.emit(self.connector, "ffn_replay")

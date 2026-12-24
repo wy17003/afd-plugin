@@ -10,7 +10,19 @@ import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+if len(sys.argv) not in (2, 3):
+    sys.exit("用法: summarize.py OUT [dspark|w8a8|tp4]")
 root = Path(sys.argv[1])
+batch = sys.argv[2] if len(sys.argv) == 3 else "dspark"
+dspark = ("dspark-eager", "dspark-target", "push-dspark")
+batches = {
+    "dspark": ("preflight-dspark", *dspark),
+    "w8a8": ("preflight-w8a8", "w8a8-graph"),
+    "tp4": ("preflight", "tp4-graph"),
+}
+if batch not in batches:
+    sys.exit(f"未知批次: {batch}")
+gate, *required = batches[batch]
 profiles = {"tp4-graph": (4, 4, "W4A8"), "w8a8-graph": (2, 8, "W8A8")}
 advanced = (
     "push-dbo",
@@ -19,16 +31,16 @@ advanced = (
     "push-sp",
     "push-async",
     "async-graph",
-    "dspark-eager",
-    "dspark-target",
-    "push-dspark",
+    *dspark,
     "dbo-async",
 )
-cases: dict[str, list[list[list[str]]] | None] = {"preflight": None}
-for scenario in profiles:
+cases: dict[str, list[list[list[str]]] | None] = {gate: None}
+for scenario in required:
     cases[scenario] = [[["F1"]]]
 optional: dict[str, list[list[list[str]]] | None] = {
-    **{s: [[["A1" if s == "dbo-async" else "F1"]]] for s in advanced},
+    **{
+        s: [[["A1" if s == "dbo-async" else "F1"]]] for s in advanced if s not in dspark
+    },
     "cold-start": [[], [], []],
     "global-compat": [[], []],
     "roles-tp1": [[["F1"]], [["A1"]], [["F1"]]],
@@ -63,13 +75,29 @@ def check_xml(path: Path, count: int | None = None):
     ), path
 
 
-def check_graph_proof(proof: dict, scenario: str):
-    tp, ep, precision = profiles[scenario]
-    for name, start, size, features in (
-        ("A0", 0, tp, ("model", "target_replay")),
-        ("F0", tp, ep // 2, ("ffn_replay", precision)),
-        ("F1", tp + ep // 2, ep // 2, ("ffn_replay", precision)),
-    ):
+def check_execution(proof: dict, scenario: str):
+    if scenario in dspark:
+        attention = ["model", "proposal"]
+        ffn = ["W4A8"]
+        if scenario != "dspark-eager":
+            attention.append("target_replay")
+            ffn.append("ffn_replay")
+        if scenario == "push-dspark":
+            attention.append("draft_replay")
+        slots = [
+            ("A0", 0, 1, attention),
+            ("A1", 1, 1, attention),
+            ("F0", 2, 2, ffn),
+            ("F1", 4, 2, ffn),
+        ]
+    else:
+        tp, ep, precision = profiles[scenario]
+        slots = [
+            ("A0", 0, tp, ["model", "target_replay"]),
+            ("F0", tp, ep // 2, ["ffn_replay", precision]),
+            ("F1", tp + ep // 2, ep // 2, ["ffn_replay", precision]),
+        ]
+    for name, start, size, features in slots:
         for feature in features:
             hits = {
                 int(rank)
@@ -85,6 +113,13 @@ def check_probes(path: Path, stage: dict, scenario: str):
     attention_ranks = sum(
         len(s["devices"]) for s in stage["slots"] if s["name"].startswith("A")
     )
+    if scenario in dspark:
+        assert tp == 1 and attention_ranks == 2 and profile["ffn_ranks"] == 4
+        assert stage["stream_last"] and not profile["pull"]
+        graph = scenario != "dspark-eager"
+        assert profile["attention_graph"] == ("FULL_DECODE_ONLY" if graph else None)
+        assert profile["ffn_graph"] is graph
+        assert profile["draft"] == ("graph" if scenario == "push-dspark" else "eager")
     if scenario in profiles:
         width, ep, _ = profiles[scenario]
         assert tp == attention_ranks == width and profile["ffn_ranks"] == ep
@@ -102,9 +137,9 @@ def check_probes(path: Path, stage: dict, scenario: str):
             new = read(folder / "proof.json")
             assert old["epoch"] and new["epoch"] and old["epoch"] != new["epoch"]
             assert old["records"].keys() == new["records"].keys() == logs.keys()
-            if scenario in profiles:
-                check_graph_proof(old, scenario)
-                check_graph_proof(new, scenario)
+            if scenario in profiles or scenario in dspark:
+                check_execution(old, scenario)
+                check_execution(new, scenario)
             elapsed = read(folder / "elapsed.json")["seconds"]
             assert 0 < elapsed <= profile["timeout"]
             print(
@@ -177,8 +212,12 @@ for name, rounds in cases.items():
         )
         if name == "w8a8-graph":
             check_xml(folder / "w8a8.xml", count=8)
-        if name == "preflight":
-            check_xml(folder / "meta.xml")
+        if batch != "tp4" and (name == gate or name in required):
+            weights = read(folder / "weights.json")
+            assert weights["family"] == batch and weights["shards"] > 0
+            assert weights == read(root / gate / "weights.json"), "与预检权重不一致"
+        if name == gate:
+            check_xml(folder / "meta.xml", count=41)
         elif name.startswith("cancel-"):
             op = json.loads((folder / "operator.json").read_text(encoding="utf-8"))
             assert op["status"] == "passed" and op["cleanup_complete"] and op["rounds"]

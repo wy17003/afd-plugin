@@ -8,32 +8,45 @@ cd "$root"
 source tests/npu/recovery_a3/candidate.env
 mkdir -p "$OUT"
 image_id=$(docker image inspect "$IMAGE" --format '{{.Id}}')
-if [[ "$(docker image inspect "$image_id" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" != "$REV" ]]; then
-    echo "镜像与当前提交不匹配，请先运行 build.sh。" >&2
-    exit 2
+image_rev=$(docker image inspect "$image_id" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')
+overlay=()
+if [[ "$image_rev" != "$REV" ]]; then
+    if [[ "$image_rev" != aa93d3b7b98e6260627cb3dda9f4f97996cc4642 ]] ||
+        ! git diff --quiet "$image_rev" "$REV" -- . ':!tests/npu/recovery_a3' ':!tests/npu/README.md'; then
+        echo "镜像与当前提交不匹配，请先运行 build.sh。" >&2
+        exit 2
+    fi
+    echo "复用 debug16 镜像 $image_id，仅读挂载本轮验证脚本 $REV"
+    overlay=(-v "$root/tests/npu/recovery_a3:/opt/afd-plugin/tests/npu/recovery_a3:ro")
 fi
 [[ "$TP1_DIES" =~ ^[0-9]+(,[0-9]+){5}$ && "$TP2_DIES" =~ ^[0-9]+(,[0-9]+){7}$ ]]
-[[ "$TP2_DIES" == "$TP1_DIES,"* ]] || { echo "TP2 前六张卡须与 TP1 一致"; exit 2; }
 IFS=, read -ra all <<< "$TP2_DIES"
 smi=$(command -v npu-smi)
 out=$(realpath "$OUT")
 echo "结果目录：$out"
-inputs=$(printf '%s\n' "$REV" "$image_id" "$TP1_DIES" "$TP2_DIES" "$MODEL" "$W8A8_MODEL" "$W8A8_DIES" "$IFACE" "$CANN")
+echo "验证提交 $REV，镜像提交 $image_rev，镜像 ID $image_id"
+inputs=$(printf '%s\n' "$REV" "$image_id" "$image_rev" "$TP1_DIES" "$TP2_DIES" "$MODEL" "$DSPARK_MODEL" "$W8A8_MODEL" "$W8A8_DIES" "$IFACE" "$CANN")
 if [[ -e "$out/inputs.txt" ]]; then
     [[ $(< "$out/inputs.txt") == "$inputs" ]] || { echo "验证输入已变更，请设置新 OUT"; exit 2; }
 else
     printf '%s\n' "$inputs" > "$out/inputs.txt"
 fi
 run_case() {
-    local name=$1 dies id status checkpoint=$MODEL folder="$out/$1"
+    local name=$1 dies id status gate="" checkpoint=$MODEL folder="$out/$1"
     local -a args=() ids=()
     case "$name" in
-        w8a8-graph)
+        preflight-dspark|dspark-eager|dspark-target|push-dspark)
+            dies=$TP1_DIES
+            checkpoint=$DSPARK_MODEL
+            gate=preflight-dspark
+            ;;
+        preflight-w8a8|w8a8-graph)
+            gate=preflight-w8a8
             dies=$W8A8_DIES
             checkpoint=$W8A8_MODEL
             [[ "$dies" =~ ^[0-9]+(,[0-9]+){9}$ ]] || { echo "W8A8 需要十张 DIE"; return 2; }
             ;;
-        cold-start|global-compat|roles-tp1|pull-eager|push-dbo|push-async|dspark-*) dies=$TP1_DIES ;;
+        cold-start|global-compat|roles-tp1|pull-eager|push-dbo|push-async) dies=$TP1_DIES ;;
         cancel-*) dies="${all[0]},${all[1]}" ;;
         *) dies=$TP2_DIES ;;
     esac
@@ -41,6 +54,17 @@ run_case() {
         echo "缺少模型配置或量化描述：$checkpoint" >&2
         return 2
     }
+    if [[ -n "$gate" && "$name" != "$gate" ]]; then
+        if [[ ! -s "$out/$gate/weights.json" || ! -f "$out/$gate/exit-code" || $(< "$out/$gate/exit-code") != 0 ]]; then
+            echo "未通过权重预检，请先运行 bash tests/npu/recovery_a3/run.sh $gate" >&2
+            return 2
+        fi
+        args+=(-v "$out/$gate/weights.json:/expected.json:ro")
+    fi
+    if [[ -e "$folder" ]]; then
+        echo "场景目录已存在：$folder，请使用新 OUT 或继续下一个场景" >&2
+        return 2
+    fi
     mkdir "$folder"
     IFS=, read -ra ids <<< "$dies"
     [[ $(printf '%s\n' "${ids[@]}" | sort -nu | wc -l) -eq ${#ids[@]} ]] || {
@@ -48,12 +72,15 @@ run_case() {
         return 2
     }
     for id in "${ids[@]}"; do
-        [[ "$id" =~ ^[0-9]+$ && -c /dev/davinci$id ]] || return 2
+        [[ "$id" =~ ^[0-9]+$ && -c /dev/davinci$id ]] || {
+            echo "设备不可用：/dev/davinci$id" >&2
+            return 2
+        }
         args+=(--device "/dev/davinci$id")
     done
-    echo "开始 $name，设备 $dies，模型 $checkpoint"
+    echo "开始 $name，设备 $dies，模型 $checkpoint，日志 $folder/console.log"
     if docker run --rm --init --privileged --network bridge --shm-size=16g \
-        "${args[@]}" --device /dev/davinci_manager --device /dev/devmm_svm --device /dev/hisi_hdc \
+        "${overlay[@]}" "${args[@]}" --device /dev/davinci_manager --device /dev/devmm_svm --device /dev/hisi_hdc \
         -v /usr/local/dcmi:/usr/local/dcmi:ro \
         -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
         -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
@@ -69,11 +96,11 @@ run_case() {
     return "$status"
 }
 if [[ $# == 0 ]]; then
-    set -- preflight tp4-graph w8a8-graph
+    set -- preflight-dspark dspark-eager dspark-target push-dspark
 fi
 for case_id in "$@"; do
     case "$case_id" in
-        preflight|cold-start|global-compat|roles-tp1|roles-tp2|pull-eager|push-eager|push-graph|cancel-eager|cancel-graph|missing-ffn) ;;
+        preflight-dspark|preflight-w8a8|preflight|cold-start|global-compat|roles-tp1|roles-tp2|pull-eager|push-eager|push-graph|cancel-eager|cancel-graph|missing-ffn) ;;
         tp4-graph|w8a8-graph|push-dbo|dbo-tp2|sp-eager|push-sp|push-async|async-graph|dspark-eager|dspark-target|push-dspark|dbo-async) ;;
         *) echo "未知用例 $case_id"; exit 2 ;;
     esac
