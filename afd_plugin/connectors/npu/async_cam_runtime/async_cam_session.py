@@ -134,6 +134,7 @@ class PushCAMSession(_RecoverableCAMSession):
         self.dtype = dtype
         super().__init__(recovery=recovery)
         self.placeholder: Tensor | None = None
+        self._shutdown_drained = False
         self.pending: dict[int, list[tuple[AFDTransferContext, Tensor, Tensor]]] = {}
 
     @property
@@ -203,10 +204,17 @@ class PushCAMSession(_RecoverableCAMSession):
     def attention_step(self) -> AbstractContextManager[None]:
         return nullcontext()
 
+    def confirm_shutdown(self) -> None:
+        """Only the Eager FFN owner calls this after join and device sync."""
+        with self._condition:
+            if not self._copy_issued or self._active:
+                raise RuntimeError("Push shutdown has not drained")
+            self._shutdown_drained = True
+
     def prepare_close(self, initialized: bool) -> None:
         if self.recovery:
             with self._condition:
-                if self._stopped or self._active:
+                if self._active or (self._stopped and not self._shutdown_drained):
                     raise RuntimeError("Retain fenced or active Push session")
                 self._stopped = True
 

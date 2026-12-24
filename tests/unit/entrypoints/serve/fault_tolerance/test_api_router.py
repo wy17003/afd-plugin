@@ -34,7 +34,6 @@ def tp_service():
     config.parallel_config.tensor_parallel_size = 2
     config.parallel_config.nnodes_within_dp = 1
     config.parallel_config.distributed_executor_backend = "mp"
-    config.scheduler_config.async_scheduling = False
     return config
 
 

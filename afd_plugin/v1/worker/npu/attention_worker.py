@@ -135,17 +135,29 @@ class AFDNPUAttentionWorker(NPUWorker):
             startup.fail(exc)
             raise
 
+    # Ascend 7dcdb690 NPUWorker, unchanged signature. Keep native profiling
+    # and propagate replacement failures until upstream owns CAM startup.
     def determine_available_memory(self) -> int:
+        # ### PATCH START: guard replacement profiling.
         with self._replacement_startup():
             return super().determine_available_memory()
+        # ### PATCH END: guard replacement profiling.
 
+    # Ascend 7dcdb690 NPUWorker, unchanged signature. Delegate KV allocation
+    # under the same CAM budget until upstream exposes a startup failure hook.
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
+        # ### PATCH START: guard replacement KV initialization.
         with self._replacement_startup():
             super().initialize_from_config(kv_cache_config)
+        # ### PATCH END: guard replacement KV initialization.
 
+    # Ascend 7dcdb690 NPUWorker, unchanged signature. Delegate native warmup
+    # and capture until upstream can notify CAM peers of compilation failures.
     def compile_or_warm_up_model(self) -> CompilationTimes:
+        # ### PATCH START: guard replacement warmup.
         with self._replacement_startup():
             return super().compile_or_warm_up_model()
+        # ### PATCH END: guard replacement warmup.
 
     def bind_afd_recovery(self, rank: int) -> None:
         self.afd_recovery = recovery.bind_afd_recovery(self, rank)
@@ -231,9 +243,12 @@ class AFDNPUAttentionWorker(NPUWorker):
         except recovery.StepCancelledError:
             return _cancelled_output(state, session, self._afd_req_ids, output)
 
+    # Ascend 7dcdb690 NPUWorker, unchanged signature. Delegate native forward
+    # under the CAM fence until the executor can retire a session's outputs.
     def execute_model(
         self, scheduler_output: SchedulerOutput
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
+        # ### PATCH START: preserve request identity across the execution fence.
         state = self.afd_recovery
         if state is None:
             return super().execute_model(scheduler_output)
@@ -243,10 +258,14 @@ class AFDNPUAttentionWorker(NPUWorker):
         return self._run_afd_step(
             state, partial(super().execute_model, scheduler_output)
         )
+        # ### PATCH END: preserve request identity across the execution fence.
 
+    # Ascend 7dcdb690 NPUWorker, unchanged signature. Keep native sampling
+    # paired with forward until the executor fences both as a single step.
     def sample_tokens(
-        self, grammar_output: GrammarOutput | None
+        self, grammar_output: GrammarOutput
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
+        # ### PATCH START: fence the paired sample and its output copy.
         state = self.afd_recovery
         if state is None:
             return super().sample_tokens(grammar_output)
@@ -255,8 +274,12 @@ class AFDNPUAttentionWorker(NPUWorker):
         )
         # vLLM also uses None to relay an earlier failed execute_model RPC.
         return output
+        # ### PATCH END: fence the paired sample and its output copy.
 
+    # vLLM 62d4bc3c GPUWorker (inherited), unchanged signature. Delegate the
+    # draft copy until native output fencing also covers deferred token reads.
     def take_draft_token_ids(self) -> DraftTokenIds | None:
+        # ### PATCH START: reject reads from the retired draft stream.
         state = self.afd_recovery
         if state is None:
             return super().take_draft_token_ids()
@@ -268,6 +291,7 @@ class AFDNPUAttentionWorker(NPUWorker):
                 return super().take_draft_token_ids()
         except recovery.StepCancelledError:
             return None
+        # ### PATCH END: reject reads from the retired draft stream.
 
     def init_device(self) -> None:
         afd_config = assert_compatible_afd_stack(

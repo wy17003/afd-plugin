@@ -588,7 +588,12 @@ After successful local group retirement the worker refreshes the runner's
 session and starts one new receiver before verifying traffic. For MegaPull
 the runner keeps the loaded expert weights and binds the existing Mega
 executor to the new communication tensor and group name. It checks for a
-stop before each fused launch. For DSpark, both target and draft expert
+stop before each fused launch. A successful Pull probe retires the recovery
+deadline; normal quiet/stopped waits use their own shutdown budget.
+For recovery-enabled eager Push, normal shutdown cancels pending receives,
+drains submissions, joins the receiver and synchronizes the device before
+closing the session. A failed fence retains the communicator.
+For DSpark, both target and draft expert
 weights use the same fixed EP interval. The existing layered executor retains
 the combined, non-overlapping layer table across session changes.
 

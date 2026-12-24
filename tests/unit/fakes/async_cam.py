@@ -363,9 +363,7 @@ class RecoveryTestWorld:
             config.compilation_config = SimpleNamespace(
                 mode=0, cudagraph_mode=SimpleNamespace(name="FULL")
             )
-            config.lora_config = config.speculative_config = (
-                config.kv_transfer_config
-            ) = None
+            config.lora_config = config.kv_transfer_config = None
             config.cache_config = SimpleNamespace(enable_prefix_caching=False)
             config.parallel_config.__dict__.update(
                 nnodes_within_dp=1,

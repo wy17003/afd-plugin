@@ -13,6 +13,7 @@ from uuid import uuid4
 
 import pytest
 
+from afd_plugin.connectors.npu.async_cam_runtime import async_cam_startup
 from tests.unit.fakes.async_cam import (
     RecoveryTestWorld,
     _FakeTensor,
@@ -512,6 +513,32 @@ def test_replacements_rebind_pull_windows_and_probe_all_ranks(
     assert {args[3] for name, args in ops.calls if name == "mega_combine_recv"} == {
         member.comm_args for member in world.members[:2]
     }
+
+
+def test_pull_shutdown_after_recovery_deadline_uses_fresh_budget(monkeypatch, cam):
+    world = RecoveryTestWorld(monkeypatch, cam.connector_module, mega=True)
+    change = str(uuid4())
+    assert all(world.rebuild(change, 1))
+    deadline = monotonic() + 5
+    assert all(world.run(lambda member: member.verify_session(change, deadline)))
+
+    # Advance only the startup clock beyond both survivor and replacement
+    # budgets. Real quiet/stopped messages still have to cross the Store.
+    monkeypatch.setattr(
+        async_cam_startup,
+        "time",
+        SimpleNamespace(monotonic=lambda: monotonic() + 100, sleep=sleep),
+    )
+
+    def shutdown(member):
+        if member.world_rank >= member.attn_size:
+            session = member.ffn_session()
+            session.drain(lambda: pytest.fail("idle Pull has no active source"))
+            session.finish_receiver()
+        member.close()
+
+    world.run(shutdown)
+    assert all(not member.is_initialized for member in world.members)
 
 
 def test_pull_stop_is_cancellation_only_for_fenced_session(monkeypatch, cam):

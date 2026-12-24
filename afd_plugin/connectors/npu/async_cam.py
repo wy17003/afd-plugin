@@ -274,9 +274,7 @@ def _cam_recovery(config: AFDConfig, vllm_config: VllmConfig) -> _CAMRecovery | 
         from afd_plugin.compat.npu.ops import ensure_push_graph_recovery_available
 
         ensure_push_graph_recovery_available()
-    return _CAMRecovery(
-        str(UUID(config.change_id)) if config.change_id else None, graph
-    )
+    return _CAMRecovery(config.change_id, graph)
 
 
 class CAMAsyncAFDConnector(AFDConnectorBase):
@@ -843,9 +841,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         if recovery is None:
             raise RuntimeError("CAM recovery is disabled")
         with recovery.lock:
-            if recovery.stage != "awaiting probe" or recovery.change_id != str(
-                UUID(change_id)
-            ):
+            if recovery.stage != "awaiting probe" or recovery.change_id != change_id:
                 raise RuntimeError("unexpected CAM verification")
             recovery.stage = "verifying"
         try:
@@ -873,6 +869,11 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 # Worker health and session identity are checked before close
                 # or a subsequent rebuild can be admitted.
             else:
+                if isinstance(self._session, PullCAMSession):
+                    # pull_quiet/pull_stopped belong to a later normal shutdown,
+                    # not to the recovery transaction that just completed.
+                    remaining_seconds(deadline)
+                    self.graph_startup.deadline = None
                 recovery.stage = "serving"
             logger.info(
                 "AFD probe change=%s rank=%d execution=%s deadline=%.6f",
