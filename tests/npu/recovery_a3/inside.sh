@@ -39,6 +39,13 @@ if len(cases) != 8 or any(case.find("skipped") is not None for case in cases):
 PY
 fi
 case "$1" in
+  p[01]-*)
+    export HCCL_BUFFSIZE=256 BATCH_SIZE_FACTOR=0.00006103515625 OMP_NUM_THREADS=4
+    export VLLM_PLUGINS=ascend,afd,afd_recovery VLLM_USE_V2_MODEL_RUNNER=1
+    export TORCHELASTIC_USE_AGENT_STORE=False
+    python tests/npu/recovery_a3/preflight.py online
+    exec timeout --kill-after=30s 480s python -m tests.npu.recovery_a3.online "$1"
+    ;;
   shutdown-pull|shutdown-push)
     python tests/npu/recovery_a3/instrument.py --container --shutdown
     export PYTHONPATH="$PWD/tests/npu/recovery_a3/exit_probe:$PYTHONPATH"

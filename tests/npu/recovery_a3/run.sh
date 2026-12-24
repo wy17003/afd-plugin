@@ -11,12 +11,13 @@ image_id=$(docker image inspect "$IMAGE" --format '{{.Id}}')
 image_rev=$(docker image inspect "$image_id" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')
 overlay=()
 if [[ "$image_rev" != "$REV" ]]; then
-    if [[ "$image_rev" != aa93d3b7b98e6260627cb3dda9f4f97996cc4642 ]] ||
+    if [[ "$image_rev" != aa93d3b7b98e6260627cb3dda9f4f97996cc4642 &&
+          "$image_rev" != 8ae89e69d72786b7c74d3d45cf57517e835ba91a ]] ||
         ! git diff --quiet "$image_rev" "$REV" -- . ':!tests/npu/recovery_a3' ':!tests/npu/README.md'; then
         echo "镜像与当前提交不匹配，请先运行 build.sh。" >&2
         exit 2
     fi
-    echo "复用 debug16 镜像 $image_id，仅读挂载本轮验证脚本 $REV"
+    echo "复用镜像 $image_id，仅读挂载本轮验证脚本 $REV"
     overlay=(-v "$root/tests/npu/recovery_a3:/opt/afd-plugin/tests/npu/recovery_a3:ro")
 fi
 [[ "$TP1_DIES" =~ ^[0-9]+(,[0-9]+){5}$ && "$TP2_DIES" =~ ^[0-9]+(,[0-9]+){7}$ ]]
@@ -26,6 +27,11 @@ out=$(realpath "$OUT")
 echo "结果目录：$out"
 echo "验证提交 $REV，镜像提交 $image_rev，镜像 ID $image_id"
 inputs=$(printf '%s\n' "$REV" "$image_id" "$image_rev" "$TP1_DIES" "$TP2_DIES" "$MODEL" "$DSPARK_MODEL" "$W8A8_MODEL" "$W8A8_DIES" "$IFACE" "$CANN")
+if [[ "${1:-}" == p[01]-* ]]; then
+    ONLINE_DIES=${ONLINE_DIES:-8,9,10,11}
+    [[ "$ONLINE_DIES" =~ ^[0-9]+(,[0-9]+){3}$ ]] || { echo "P0/P1 需要四张 DIE"; exit 2; }
+    inputs+=$'\n'"ONLINE_DIES=$ONLINE_DIES"
+fi
 if [[ -e "$out/inputs.txt" ]]; then
     [[ $(< "$out/inputs.txt") == "$inputs" ]] || { echo "验证输入已变更，请设置新 OUT"; exit 2; }
 else
@@ -35,6 +41,10 @@ run_case() {
     local name=$1 dies id status gate="" checkpoint=$MODEL folder="$out/$1"
     local -a args=() ids=()
     case "$name" in
+        p[01]-*)
+            dies=${ONLINE_DIES:?请单独运行 P0/P1}
+            checkpoint=""
+            ;;
         preflight-dspark|dspark-eager|dspark-target|push-dspark)
             dies=$TP1_DIES
             checkpoint=$DSPARK_MODEL
@@ -50,10 +60,13 @@ run_case() {
         cancel-*) dies="${all[0]},${all[1]}" ;;
         *) dies=$TP2_DIES ;;
     esac
-    [[ -f "$checkpoint/config.json" && -f "$checkpoint/quant_model_description.json" ]] || {
-        echo "缺少模型配置或量化描述：$checkpoint" >&2
-        return 2
-    }
+    if [[ -n "$checkpoint" ]]; then
+        [[ -f "$checkpoint/config.json" && -f "$checkpoint/quant_model_description.json" ]] || {
+            echo "缺少模型配置或量化描述：$checkpoint" >&2
+            return 2
+        }
+        args+=(-v "$checkpoint:/model:ro")
+    fi
     if [[ -n "$gate" && "$name" != "$gate" ]]; then
         if [[ ! -s "$out/$gate/weights.json" || ! -f "$out/$gate/exit-code" || $(< "$out/$gate/exit-code") != 0 ]]; then
             echo "未通过权重预检，请先运行 bash tests/npu/recovery_a3/run.sh $gate" >&2
@@ -84,7 +97,7 @@ run_case() {
         -v /usr/local/dcmi:/usr/local/dcmi:ro \
         -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
         -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
-        -v "$smi:/usr/local/bin/npu-smi:ro" -v "$checkpoint:/model:ro" -v "$folder:/results" \
+        -v "$smi:/usr/local/bin/npu-smi:ro" -v "$folder:/results" \
         -e "CANN=$CANN" -e "HCCL_SOCKET_IFNAME=$IFACE" -e "AFD_E2E_DEVICES=$dies" \
         "$image_id" "$name" 2>&1 | tee "$folder/console.log"; then
         status=0
@@ -100,6 +113,7 @@ if [[ $# == 0 ]]; then
 fi
 for case_id in "$@"; do
     case "$case_id" in
+        p0-control|p0-a1|p0-a0|p0-published|p0-before-cs|p1-busy|p1-idle|p1-fail) ;;
         shutdown-pull|shutdown-push) ;;
         preflight-dspark|preflight-w8a8|preflight|cold-start|global-compat|roles-tp1|roles-tp2|pull-eager|push-eager|push-graph|cancel-eager|cancel-graph|missing-ffn) ;;
         tp4-graph|w8a8-graph|push-dbo|dbo-tp2|sp-eager|push-sp|push-async|async-graph|dspark-eager|dspark-target|push-dspark|dbo-async) ;;

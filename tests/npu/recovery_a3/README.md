@@ -1,4 +1,77 @@
-# 服务实例级故障恢复：A3 关停回归
+# A3 AsyncPush：P0 旧组存活与 P1 在线建组
+
+本轮只做算子实验。按 `A0,A1,F0,F1` 顺序分配四张空闲 A3 DIE，每个进程只有一个本地设备。
+TP1 Eager，F 分两片，真实 Push 四段算子、动态量化和 Layered GMM，复用
+[合成 W4A8 专家](../async_cam_runtime.py)，无需模型目录。不启动 Motor 或 vLLM 服务，不做连接切换。
+
+操作者将本地测试分支同步到原服务器后，在干净工作树中执行。可复用 debug18 镜像；
+启动器检查完整 revision 及文件差异，只读挂载验证目录。若没有旧镜像，改用下方构建命令。
+
+```bash
+cd /home/cyz/afd-plugin-a3-step21/
+git fetch origin codex/test-async-cam-switch && git switch --detach FETCH_HEAD
+git log -2 --oneline
+export IMAGE=afd-a3:recovery-8ae89e69d727 ONLINE_DIES=8,9,10,11 IFACE=eth0
+export OUT="$PWD/afd-results/$(git rev-parse --short HEAD)-online-$(date +%Y%m%d-%H%M%S)"
+A3=tests/npu/recovery_a3
+npu-smi info
+docker image inspect "$IMAGE" --format '{{.Id}} {{.Config.Labels}}'
+```
+
+仅缺少匹配镜像时：
+
+```bash
+export BASE=afd-a3:recovery-pinned IMAGE="afd-a3:recovery-$(git rev-parse --short=12 HEAD)"
+bash "$A3/build.sh"
+```
+
+每行独立执行，每个场景起一个容器，行内失败即停。先跑对照；对照失败先查环境和基线。
+P0 空闲退出和 P1 互相独立。两项空闲退出均成功后再执行最后一行在途注入。
+不要省略场景名（无参数仍运行历史关停回归）。重跑同名场景需新 OUT。
+
+```bash
+bash "$A3/run.sh" p0-control
+bash "$A3/run.sh" p0-a1 p0-a0
+bash "$A3/run.sh" p1-busy p1-idle p1-fail
+bash "$A3/run.sh" p0-published p0-before-cs
+```
+
+| 场景 | 触发条件及观测 |
+| --- | --- |
+| p0-control | A1 空闲但保持存活，A0 单独持续发送 |
+| p0-a1 / p0-a0 | 健康 A 持续发送，SIGKILL 空闲 A1 / 旧 Store 所有者 A0 |
+| p0-published | 两个 F 均在下次 DR 前停住；A1 的 DS 流同步后杀 A1，再放开 F |
+| p0-before-cs | 两个 F 均验证 A1 来源、层号且 GMM 已完成，在 CS 前杀 A1，再放开 F |
+| p1-busy | 两个 A 连续收发时，使用独立流创建候选组，逐段记录准备成本 |
+| p1-idle | 两个 F 的 DR 后置 Event 在建组前后都未完成，再让两个 A 验证旧组 |
+| p1-fail | F1 向候选协商注入指定的执行计划错误；四个 rank 必须收到该错误，旧组继续工作 |
+
+P0 两个在途用例有意隔离一笔故障事务，确认旧 A1 退出、F 选中该事务后再启动 A0 压力；
+它们只验证故障后能否继续推进，不测跨注入连续延迟。所有 P0 用例观测 120 秒。
+各 rank 单独使用本地单成员 Gloo，跨进程只通过真实 CAM 和父进程管道协调，不使用 torchrun 联动退出。
+P1 复用 Connector 建组路径，候选只做准备，使用独立协议标识，不发送旧组 quiescent，
+不向候选提交业务。候选建组与旧组数据线程并发，未验证两个数据面同时计算。
+
+**判读与归档。** 每个场景检查 `exit-code=0` 且 `summary.json` 的 `passed=true`。
+按每个 A 的两组故障前输出做逐元素精确对照（两层、含 F1 空路由），核对 F 事务总数、
+旧 epoch 和窗口、退出码及候选窗口隔离。基线非有限、全零、输出不一致、超时、无建连重叠证据、
+连续完成间隔超过 5 秒或清理失败均不通过。5 秒为实验停滞判据，不是服务 SLO。
+
+- `events.jsonl` 记录阶段和确认时刻，`rank-*.log` 记录建组卡点及故障上下文。时间戳为单机 monotonic ns。
+- `times-*.json` 为健康 A 完成 CPU 比对的时间序列。摘要中 `rounds_s` 是每秒事务数，
+  `p99_gap_ms`、`max_gap_ms` 是事务完成间隔，不是模型 token 时延。
+  p1-busy 还要求两个 A 在最早完成 plan 至最晚完成 session 的 `construct` 区间均有完成记录，
+  避免仅在 Store 等待期间有进展也算通过。`local_phases` 以阶段结束点命名，单段过短可能没有样本。
+- `candidate` 的 `phases` 对应 rendezvous → store → plan → pg → comm → window → session → confirmed。
+  `before/after` 是设备可用内存及分配器快照（字节），peak 是进程内分配器峰值，不能代表设备总峰值。
+  对比建组前、期间和结束后的吞吐及尾延迟；短窗口只作诊断，不作性能达标结论。
+- 失败时保留整个目录，包括不完整的记录。退出或超时不证明旧映射安全，也不能据此推断实际模型精度。
+
+```bash
+tar -czf "$OUT.tar.gz" -C "$OUT" .
+```
+
+## 历史 Step 2.1 关停回归（本轮不执行）
 
 本轮只跑以下两项，复用六张 DIE、W4A8 MTP 权重和完整 Push/Pull 构建。
 生产代码已变化，不能复用旧镜像。由操作者同步候选提交后，在原服务器干净工作树执行：
