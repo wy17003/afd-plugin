@@ -54,8 +54,7 @@ ModelSlim W4A8, AsyncPush targets Attention TP1/TP2 eager or decode graphs;
 FFN independently targets eager or FULL at TP1 with EP. MegaPull recovery
 is eager TP1 on both roles. Separate experimental AsyncPush graph profiles
 admit TP4 W4A8 and TP1/TP2 W8A8 without advanced Attention features.
-These additions are pending device qualification. Resizing and expert
-redistribution are unsupported.
+Resizing and expert redistribution are unsupported.
 
 Historical A3 evidence covers TP1 eager Push (`8fb1914`, `bfdcf55`), Pull
 (`7514a33`), experimental pairs (`0afed8b`), and TP2 eager Push (`a3e1a69`,
@@ -65,9 +64,19 @@ and subsequent successful replacements on that build with `746fa9b` scripts
 do not establish a fix. The reorganized build `484ede8` passed six positive
 changes and one missing-FFN isolation check with matching role modes.
 Build `cc7e730` passed seven replacements with independent execution modes
-and shared replacement deadlines (74 matching completions). This does not
-qualify the experimental AsyncPush recovery paths for eager DBO,
-Attention-local FlashComm1, async scheduling or DSpark. The
+and shared replacement deadlines (74 matching completions).
+
+Build `e09756b` passed 14 A3 replacements (158 matching completions),
+including eager DBO, Attention-local FlashComm1/SP, async scheduling and
+DBO with async scheduling. The async runs showed multiple requests in
+one outstanding batch, not multiple concurrent batches. DSpark recovery
+remains unverified: the single-layer MTP checkpoint lacked the required
+draft weights and configuration, so no fault was injected.
+
+Separate AsyncPush graph runs passed streaming F1 replacement with
+W4A8 TP4/EP4 (`aa93d3b`) and W8A8 TP2/EP8 (`b2898ca`), each with seven
+matching completions. These runs did not cover W8A8 TP1 or TP4 with W8A8.
+The
 [service tests](../tests/e2e/README.md#async-cam-service-recovery-local-a3)
 compare model outputs; they do not establish remote-write completion on peer loss.
 

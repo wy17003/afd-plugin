@@ -244,14 +244,17 @@ for deployment constraints.
 | `push-dbo` | 6 | TP1 eager double microbatch, FULL FFN, concurrent streaming F1 loss. |
 | `push-sp` | 8 | One DP2/TP2 Attention service with FlashComm1 and decode graphs, FULL FFN, streaming F1 loss. |
 | `push-async` | 6 | TP1 eager async scheduling, concurrent streaming F1 loss. |
-| `push-dspark` | 6 | TP1 target and draft graphs, FULL FFN, streaming F1 loss. |
+| `push-dspark` | 6 | TP1 target and draft graphs, FULL FFN, streaming F1 loss. Requires a DSpark checkpoint with draft weights and configuration. |
 | `push-graph` | 8 | TP1 FULL F1 replacement, then TP2 FULL_DECODE_ONLY A0 and streaming F1 replacements in succession. |
 
 ```bash
 export AFD_E2E_BACKEND=npu AFD_E2E_DEVICES=0,1,2,3,4,5,6,7
 export AFD_NPU_E2E_MODEL=/path/to/DeepSeek-V4-Flash-W4A8
 export HCCL_SOCKET_IFNAME=eth0 HCCL_IF_IP='<local-communication-ip>'
-python -m pytest -q -s tests/e2e/recovery
+# For the single-layer MTP checkpoint, exclude DSpark:
+python -m pytest -q -s tests/e2e/recovery -k 'not dspark'
+# With a matching DSpark checkpoint, select the draft case separately:
+AFD_NPU_E2E_MODEL=/path/to/DeepSeek-V4-Flash-DSpark-W4A8 python -m pytest -q -s tests/e2e/recovery -k dspark
 # Or select one case:
 python -m pytest -q -s 'tests/e2e/recovery/test_async_cam_recovery_npu.py::test_async_cam_recovery[push-graph]'
 ```
