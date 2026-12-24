@@ -110,10 +110,12 @@ class AFDRecoveryState:
     def _cancelled(self, exc: Exception, stream: torch.npu.Stream) -> bool:
         with self.condition:
             command = self.command
-            if command is None or not self.stopped:
+            if not self.stopped:
                 return False
             if isinstance(exc, CAMReceiverStoppedError):
                 return exc.session is self.session
+            if command is None:
+                return False
         # The synchronizing thread can wake before stream_abort returns.
         # It still owns its submission, so the old session cannot be replaced.
         try:
@@ -231,6 +233,7 @@ def prepare_afd_recovery(
         if (
             command.generation != state.generation
             or command.rank != state.rank
+            or state.stopped
             or state.command is not None
             or state.replacement is not None
         ):

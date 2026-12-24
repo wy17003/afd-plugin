@@ -14,6 +14,7 @@ import pytest
 from afd_plugin.v1.fault_tolerance import worker_control_channel
 from afd_plugin.v1.fault_tolerance.worker_control_channel import RecoverCommand
 from afd_plugin.v1.worker.npu.recovery import CAMReceiverStoppedError
+from tests.unit.fakes.async_cam import RecoveryTestWorld
 from tests.unit.fakes.async_cam_startup import startup_world
 from tests.unit.fakes.async_ffn import (
     HostAsyncOutput,
@@ -54,6 +55,9 @@ class Session:
     def wait_submissions_stopped(self, deadline):
         self.events.append("idle")
         return self.drained
+
+    def confirm_shutdown(self):
+        assert self.drained and self.cancelled.is_set()
 
     def before_first_step(self):
         self.events.append("start")
@@ -536,6 +540,67 @@ def test_receiver_exits_without_close_then_restarts_once_on_new_session(
         assert "close" not in connector.events
     finally:
         worker.stop_ffn_server_loop()
+
+
+@pytest.fixture
+def idle_push(workers, monkeypatch):
+    worker = workers.make(receiver=True, bind=False)
+    module = sys.modules["afd_plugin.connectors.npu.async_cam"]
+    world = RecoveryTestWorld(monkeypatch, module)
+    world.torch.npu.set_device = lambda device: None
+    connector = world.members[-1]
+    worker.model_runner.connector = connector
+    worker.model_runner.session = connector.ffn_session()
+    worker.bind_afd_recovery(RANK)
+    entered, cancelled = Event(), Event()
+
+    class Copies(list):
+        def append(self, item):
+            super().append(item)
+            cancelled.set()
+
+    def wait_for_cancel():
+        entered.set()
+        assert cancelled.wait(WAIT)
+
+    world.torch.copies = Copies()
+    world.torch.npu.synchronize = wait_for_cancel
+    worker.start_ffn_server_loop()
+    try:
+        assert entered.wait(WAIT)
+        yield worker, world
+    finally:
+        cancelled.set()
+
+
+@pytest.mark.parametrize("fail_sync", [False, True])
+def test_idle_push_shutdown_fences_receiver_before_releasing_group(
+    idle_push, fail_sync
+):
+    worker, world = idle_push
+    connector = worker.model_runner.connector
+    group = connector.cam_pg
+    with pytest.raises(RuntimeError, match="active Push"):
+        connector.close()
+
+    def synchronize():
+        assert world.torch.copies and not world.torch.destroyed
+        with pytest.raises(RuntimeError, match="not running"):
+            worker.check_afd_execution()
+        if fail_sync:
+            raise OSError("device fence failed")
+
+    worker.synchronize_device = synchronize
+    if fail_sync:
+        with pytest.raises(OSError, match="device fence failed"):
+            worker.stop_ffn_server_loop()
+        with pytest.raises(RuntimeError, match="fenced"):
+            connector.close()
+        assert not world.torch.destroyed
+    else:
+        worker.stop_ffn_server_loop()
+        assert world.torch.destroyed == [group]
+        worker.raise_ffn_loop_error_if_any()
 
 
 def test_rearmed_mega_executor_uses_new_group_and_state(workers):

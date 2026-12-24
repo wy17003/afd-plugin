@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -56,6 +57,10 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
     from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
+
+    from afd_plugin.connectors.npu.async_cam_runtime.async_cam_session import (
+        PushCAMSession,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -235,7 +240,8 @@ class AFDNPUFFNWorker(NPUWorker):
             except Exception as exc:
                 shutdown_event = self._ffn_shutdown_event
                 if (
-                    not self._requires_async_drain()
+                    state is None
+                    and not self._requires_async_drain()
                     and shutdown_event is not None
                     and shutdown_event.is_set()
                 ):
@@ -375,6 +381,36 @@ class AFDNPUFFNWorker(NPUWorker):
                 self._ffn_loop_error = None
             raise RuntimeError("AFD NPU FFN worker loop failed") from error
 
+    def _stop_eager_push(self, state: recovery.AFDRecoveryState) -> None:
+        """Wake an idle DR without closing its live window or aborting streams."""
+        self._raise_receiver_error()
+        with state.condition:
+            if (
+                state.stopped
+                or state.command is not None
+                or state.replacement is not None
+            ):
+                raise RuntimeError("Retain Push session during recovery")
+            state.stopped = True
+        assert self._ffn_thread is not None
+        session = cast("PushCAMSession", state.session)
+        if session is not self.model_runner.connector.ffn_session():
+            raise RuntimeError("Push session changed before shutdown")
+        deadline = time.monotonic() + FFN_SHUTDOWN_TIMEOUT_SECONDS
+        torch.npu.set_device(self.device)
+        session.stop_submitting()
+        session.issue_cancel_copy()
+        if not session.wait_submissions_stopped(deadline):
+            raise TimeoutError("Push submissions still active; retain resources")
+        self._ffn_thread.join(timeout=max(0, deadline - time.monotonic()))
+        if self._ffn_thread.is_alive():
+            raise TimeoutError("Push receiver still running; retain resources")
+        self._raise_receiver_error()
+        self.synchronize_device()
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Push shutdown expired; retain resources")
+        session.confirm_shutdown()
+
     def stop_ffn_server_loop(self) -> None:
         event = self._ffn_shutdown_event
         if self._requires_async_drain():
@@ -414,12 +450,15 @@ class AFDNPUFFNWorker(NPUWorker):
             self._ffn_thread = None
             self._ffn_shutdown_event = None
             return
+        if self.afd_recovery is not None and self._ffn_thread is not None:
+            # Pull and FULL took the drain path above. The cancellation fence
+            # stops the Eager Push loop even between two submissions.
+            self._stop_eager_push(self.afd_recovery)
+            self._ffn_thread = None
         if event is not None:
             event.set()
 
-        # CAM recv blocks in the connector operator. Release the communicator
-        # first so the daemon can observe the shutdown event, then wait for it
-        # before the parent runner releases model tensors.
+        # Non-recovery receivers still need close to unblock their operator.
         self.model_runner.connector.close()
         thread = self._ffn_thread
         if thread is not None:

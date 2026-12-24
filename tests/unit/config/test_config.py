@@ -329,7 +329,6 @@ def test_fixed_slot_graph_recovery_admission(width, mode, pull, allowed, eager_p
     )
     config.lora_config = None
     config.cache_config = SimpleNamespace(enable_prefix_caching=False)
-    config.scheduler_config.async_scheduling = False
     config.model_config.enforce_eager = eager_peer
     config.compilation_config.cudagraph_mode.name = mode
     if eager_peer and mode == "PIECEWISE":
