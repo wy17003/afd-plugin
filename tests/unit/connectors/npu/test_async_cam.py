@@ -415,6 +415,52 @@ def test_cancel_copy_precedes_ffn_exit_and_discards_unusable_output(
 REPLACEMENTS = ((0,), (3,), (1, 3), (0, 3), (1, 2), (0, 2), (0, 1), (2, 3))
 
 
+def test_online_candidate_waits_for_old_writers_before_activation(push_world):
+    world = push_world
+    change = str(uuid4())
+    deadline = monotonic() + 5
+    old_groups = [member.cam_pg for member in world.members]
+    world.members[1] = world.connector(1, change)
+    epochs = world.run(
+        lambda member: member.prepare_online_session(change, "fresh", 1234, deadline)
+    )
+    assert len(set(epochs)) == 1
+    store = world.stores[f"afd_async_cam_{change}"]
+    prefix = "ffn_graph/" + store.get("ffn_graph/nonce").decode()
+    for rank, member in enumerate(world.members):
+        assert store.check([f"{prefix}/candidate/{rank}"])
+        assert not store.check([f"{prefix}/quiescent/{rank}"])
+        if rank != 1:
+            assert member.cam_pg is old_groups[rank]
+            session = member.ffn_session()
+            session.stop_submitting()
+            session.issue_cancel_copy()
+    assert not world.torch.destroyed
+    with pytest.raises(RuntimeError, match="matching CAM candidate"):
+        world.members[0].activate_online_session(str(uuid4()))
+    assert all(world.run(lambda member: member.activate_online_session(change)))
+    assert store.get(f"{prefix}/quiescent/1") == b"replacement"
+    assert sorted(map(id, world.torch.destroyed)) == sorted(
+        id(group) for rank, group in enumerate(old_groups) if rank != 1
+    )
+    assert all(world.run(lambda member: member.verify_session(change, deadline)))
+
+
+def test_online_activation_rejects_live_session_without_retirement(push_world):
+    change = str(uuid4())
+    push_world.run(
+        lambda member: member.prepare_online_session(
+            change, "fresh", 1234, monotonic() + 5
+        )
+    )
+    member = push_world.members[0]
+    old = member.cam_pg
+    with pytest.raises(RuntimeError, match="not drained"):
+        member.activate_online_session(change)
+    assert not push_world.torch.destroyed
+    assert member.cam_pg is old
+
+
 @pytest.mark.parametrize("graph_role", ["attention", "ffn"])
 @pytest.mark.parametrize("victim", [1, 3])
 def test_mixed_roles_share_probe_but_only_graph_survivors_retire_graphs(

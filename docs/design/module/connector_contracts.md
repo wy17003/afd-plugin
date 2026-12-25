@@ -447,6 +447,19 @@ handshake still applies to ordinary shutdown.
 
 ### Rebuild and verification
 
+The experimental TP1 eager Push connector also exposes
+`prepare_online_session` and `activate_online_session` for fixed-slot
+qualification. The service RPC still uses the ordered rebuild below.
+Online peers negotiate `online_push_v1` and validate their independent
+candidate windows **before** quiescence. Preparation runs on a worker control
+thread with its own stream; a pinned host zero initializes the candidate
+cancel word before the stream fence. Only the old session handles traffic.
+The caller stops submissions, joins old execution and synchronizes the device
+before activation. Activation checks the change ID and local fence, publishes
+the old epoch (or replacement), then reuses retirement and verification under
+the original deadline. An unconfirmed candidate grants no retirement rights.
+The new receiver and probe are required before reopening traffic.
+
 Survivors use the original deadline for a fresh Store, startup negotiation,
 process group and verification. The group name includes the change UUID.
 The HCCL backend supplies the communicator name for operators and for the

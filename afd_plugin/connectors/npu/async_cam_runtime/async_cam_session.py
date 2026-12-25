@@ -141,15 +141,23 @@ class PushCAMSession(_RecoverableCAMSession):
     def has_pending_attention(self) -> bool:
         return bool(self.pending)
 
-    def initialize(self, device: str, group_name: str) -> None:
+    def initialize(self, device: str, group_name: str, *, online: bool = False) -> None:
         import torch
 
         if self.recovery:
             # The native schema is fp16. Reserve one aligned int32 cancellation
             # word and finish zeroing it before any receiver can start polling.
-            self.comm_args = torch.zeros(
-                (PUSH_CANCEL_FP16_ELEMENTS,), dtype=torch.float16, device=device
-            )
+            shape = (PUSH_CANCEL_FP16_ELEMENTS,)
+            if online:
+                # A resident DR can block a device fill on another stream.
+                # Hold the pinned source through the same readiness fence.
+                zero = torch.zeros(
+                    (1,), dtype=torch.int32, device="cpu", pin_memory=True
+                )
+                self.comm_args = torch.empty(shape, dtype=torch.float16, device=device)
+                self.comm_args.view(torch.int32).copy_(zero, non_blocking=True)
+            else:
+                self.comm_args = torch.zeros(shape, dtype=torch.float16, device=device)
             self._arm_cancel(device, self.comm_args.view(torch.int32), torch.int32)
             torch.npu.current_stream(device).synchronize()
         else:

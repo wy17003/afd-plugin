@@ -279,8 +279,13 @@ class RecordingCAMTorch(_FakeTorch):
         tensor.pinned = pin_memory
         return tensor
 
-    def zeros(self, shape, *, dtype, device):
-        dest = super().zeros(shape, dtype=dtype, device=device)
+    def zeros(self, shape, *, dtype, device, pin_memory=False):
+        dest = self.empty(shape, dtype=dtype, device=device)
+        dest.pinned = pin_memory
+        return dest
+
+    def empty(self, shape, *, dtype, device):
+        dest = super().empty(shape, dtype=dtype, device=device)
 
         def view(word_dtype):
             def copy(source, *, non_blocking):
