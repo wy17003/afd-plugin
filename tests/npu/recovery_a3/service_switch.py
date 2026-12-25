@@ -134,10 +134,12 @@ def summarize(path, changes, events, before, start, ready, pause):
             for name in ("comm_begin", "candidate", "installed", "probe")
         ):
             raise AssertionError("Rejected attempt crossed plan boundary")
+    timing_errors: list[str] = []
     summary = {
         "epoch": epochs.pop(),
         "old_epoch": old.pop(),
         "round_ms": (ready - start) / MS,
+        "timing_errors": timing_errors,
     }
     retained = {r["rank"]: r for r in stage("old")}
     if len(retained) != sum(len(info["workers"]) for info in before.values()):
@@ -153,51 +155,65 @@ def summarize(path, changes, events, before, start, ready, pause):
             previous[k] != item[k] for k in ("pid", "weights", "native")
         ):
             raise AssertionError(f"Rank {item['rank']} changed resident resources")
+    # S5 reuses the first attempt's completed fence; S4 only stops on retry.
+    stop = changes[0] if pause else current
     for name in before:
-        if sum(r["service"] == name and r["stage"] == "cancel" for r in rows) != 1:
-            raise AssertionError(f"{name}: expected exactly one cancellation")
+        for action in ("closed", "cancel"):
+            attempts = [
+                r["change"]
+                for r in rows
+                if r["service"] == name and r["stage"] == action
+            ]
+            if attempts != [stop]:
+                raise AssertionError(f"{name}: expected one {action} on {stop}")
     for service, traffic in events.items():
         if service not in before:
             continue
 
-        def one(name, service=service):
+        def one(name, change=current, service=service):
             (timestamp,) = [
-                r["ns"] for r in rows if r["service"] == service and r["stage"] == name
+                r["ns"] for r in stage(name, change) if r["service"] == service
             ]
             return timestamp
 
-        close, opened = one("closed"), one("ready")
-        one("cancel")
+        close, opened = one("closed", stop), one("ready")
         tokens = traffic["tokens"]
         probes = traffic["samples"]
         old_tokens = [t for t in tokens if t < close]
-        (prepare,) = [r["ns"] for r in stage("prepare") if r["service"] == service]
+        prepare = one("prepare")
         during = [t for t in tokens if prepare < t < close]
+        successful = [(b, e) for b, e, s in probes if s == "ok" and e < close]
+        accepted = close if pause else one("accepted")
+        admitted = sum(accepted <= b < e for b, e in successful)
+        completed = sum(prepare < e for _, e in successful)
+        contained = sum(prepare <= b < e for b, e in successful)
         if not old_tokens or traffic["abort"] < close or opened <= close:
-            raise AssertionError(f"{service}: invalid cutover/early abort")
+            timing_errors.append(f"{service}: invalid cutover/early abort")
         if any(end < close and status != "ok" for _, end, status in probes):
-            raise AssertionError(f"{service}: early rejection")
+            timing_errors.append(f"{service}: early rejection or abort")
         if not any(
             s == "paused" and close <= end and begin <= opened
             for begin, end, s in probes
         ):
-            raise AssertionError(f"{service}: no HTTP pause evidence")
-        if not pause and (
-            not during
-            or not any(
-                s == "ok" and prepare <= begin < end < close for begin, end, s in probes
-            )
-        ):
-            raise AssertionError(f"{service}: no old-session progress")
+            timing_errors.append(f"{service}: no HTTP pause evidence")
+        # Admission starts at Manager acceptance. A request can already be in
+        # flight when the Worker starts preparing and finish while it prepares.
+        if not pause and not admitted:
+            timing_errors.append(f"{service}: no successful pending admission")
+        if not pause and (not during or not completed):
+            timing_errors.append(f"{service}: no old-session progress")
         begin, end = one("comm_begin"), one("comm_end")
         if not pause and one("candidate") > close:
-            raise AssertionError("Closed before candidate confirmation")
+            timing_errors.append(f"{service}: closed before candidate confirmation")
         if pause and close > begin:
-            raise AssertionError("Late immediate pause")
+            timing_errors.append(f"{service}: late immediate pause")
         gaps = sorted(b - a for a, b in pairwise(during))
         summary[service] = dict(
             admission_ms=(opened - close) / MS,
             comm_ms=(end - begin) / MS,
+            admitted_shorts=admitted,
+            preparation_completed_shorts=completed,
+            preparation_contained_shorts=contained,
             preparation_events=len(during),
             preparation_events_s=len(during) * 1e9 / (close - prepare)
             if during
@@ -205,7 +221,7 @@ def summarize(path, changes, events, before, start, ready, pause):
             p99_gap_ms=gaps[(len(gaps) * 99 - 1) // 100] / MS if gaps else None,
             max_old_gap_ms=max((b - a for a, b in pairwise(old_tokens)), default=0)
             / MS,
-            client_gap_ms=(probes[-1][1] - old_tokens[-1]) / MS,
+            client_gap_ms=(probes[-1][1] - old_tokens[-1]) / MS if old_tokens else None,
             first_new_response_ms=(probes[-1][1] - start) / MS,
         )
     print(json.dumps(summary), flush=True)
@@ -217,10 +233,17 @@ class SwitchServices(Services):
     async def answers(self, client, path):
         answers = await super().answers(client, path)
         if path.name == "cold":
+            self.baseline = answers
             self.first_token = {
                 name: values[0][1][0] for name, values in answers.items()
             }
             self.epoch = None
+        elif self.timing_errors:
+            # Finish both full completions even when the timing gate failed.
+            # Raising here prevents the outer E2E from comparing them itself.
+            if answers != self.baseline:
+                self.timing_errors.append("Output changed after cutover")
+            raise AssertionError("; ".join(self.timing_errors))
         return answers
 
     async def submit(self, client, targets, change, pause):
@@ -367,6 +390,7 @@ class SwitchServices(Services):
                 metrics = summarize(
                     path, list(attempts), events, survivors, start, ready, pause
                 )
+                self.timing_errors = metrics["timing_errors"]
                 if self.epoch is not None and self.epoch != metrics["old_epoch"]:
                     raise AssertionError("Lost previous generation")
                 self.epoch = metrics["epoch"]

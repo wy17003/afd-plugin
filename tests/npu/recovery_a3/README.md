@@ -2,30 +2,33 @@
 
 在原服务器同步测试提交后运行。P3 需要六张空闲 A3 DIE 和 DeepSeek-V4-Flash
 ModelSlim W4A8 权重。两端均为 TP1、Eager、UniProc，A0/A1 各一张、F0/F1 各两张（总 EP4）。
-使用本次提交完整构建；P2 的两文件挂载不能覆盖新的服务控制路径。
-可从本地增量 bundle 导入（服务器已有 `9aa73e3`），或使用操作者同步的同一提交。
+首轮补测只跑 S4～S6。检出最新测试提交，保留原结果，使用新 OUT。
+启动器核对首轮镜像 ID、完整 revision 和提交差异；仅验证目录有变化时才只读挂载该目录。
 
 ```bash
 cd /home/cyz/afd-plugin-a3-step21/
-git fetch /tmp/afd-p3.bundle refs/heads/codex/test-async-cam-switch
-git switch --detach FETCH_HEAD
 git log -3 --oneline
-export BASE=afd-a3:recovery-pinned IMAGE="afd-a3:recovery-$(git rev-parse --short=12 HEAD)"
+export IMAGE=afd-a3:recovery-4bd930e5325a
 export MODEL=/home/cyz/DeepSeek-V4-Flash-w4a8-mtp TP1_DIES=8,9,10,11,12,13 IFACE=eth0
 export OUT="$PWD/afd-results/$(git rev-parse --short HEAD)-p3-$(date +%Y%m%d-%H%M%S)"
 A3=tests/npu/recovery_a3
 npu-smi info
+docker image inspect "$IMAGE" --format '{{.Id}} {{.Config.Labels}}'
+```
+
+仅缺少匹配镜像或验证目录以外有变更时，改用当前提交完整构建：
+
+```bash
+export BASE=afd-a3:recovery-pinned IMAGE="afd-a3:recovery-$(git rev-parse --short=12 HEAD)"
 bash "$A3/build.sh"
 ```
 
-构建成功后逐批运行，每个场景使用独立容器，批内首个失败即停。不要省略场景名。
+每个场景使用独立容器，批内首个失败即停。不要省略场景名。
 重跑已存在的场景请改用新 OUT。归档失败结果后再继续。
 
 ```bash
-bash "$A3/run.sh" p3-s1
-bash "$A3/run.sh" p3-s2 p3-s3
-bash "$A3/run.sh" p3-s4 p3-s5
-bash "$A3/run.sh" p3-s6
+# 完整验收时先执行：bash "$A3/run.sh" p3-s1 p3-s2 p3-s3
+bash "$A3/run.sh" p3-s4 p3-s5 p3-s6
 tar -czf "$OUT.tar.gz" -C "$OUT" .
 ```
 
@@ -50,6 +53,13 @@ tar -czf "$OUT.tar.gz" -C "$OUT" .
   admission_ms 为本地关闭至重新准入，comm_ms 单列建组期通信名获取。client_gap_ms 为
   关闭前最后一次有效流事件到首次 503 后成功短请求的响应间隔，含采样开销，不是同一请求 ITL。
   preparation_events_s 统计 SSE 有效事件而非解码 token 数。S4/S5 的整轮包括拒绝及重试。
+
+延迟暂停时，每个健康 A 在成功轮次的 Manager 受理至关闭期间须有新发且成功的短请求
+（`admitted_shorts`），Worker 开始准备至关闭期间须同时有有效 SSE 事件和短请求成功完成
+（`preparation_completed_shorts`）。短请求可跨过准备起点；完全落在准备窗口内的笔数
+（`preparation_contained_shorts`）仅作诊断。关闭前不得拒绝或中止。S4 只用重试的受理与
+准备时刻；S5 从首轮关闭计时。时序不合格时仍保存 `metrics.json` 的 `timing_errors` 并核对
+恢复后的完整基线输出，场景仍判失败。
 
 若中途失败，保留容器根结果的 `stages.jsonl`、`console.log`、各服务日志及清理记录。
 设备空闲内存为快照，运行时插桩有开销。此实验不验证跨切换保留请求或专家重分片。

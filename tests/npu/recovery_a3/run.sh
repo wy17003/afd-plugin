@@ -13,20 +13,31 @@ overlay=()
 online_code=(afd_plugin/connectors/npu/async_cam.py afd_plugin/connectors/npu/async_cam_runtime/async_cam_session.py)
 if [[ "$image_rev" != "$REV" ]]; then
     exclusions=(':!tests/npu/recovery_a3' ':!tests/npu/README.md')
-    if [[ "$image_rev" == 8ae89e69d72786b7c74d3d45cf57517e835ba91a && "${1:-}" == p2-* ]]; then
+    if [[ "$image_rev" == 4bd930e5325a9b2a6429e76c411e136b8717c5af ]]; then
+        [[ "$image_id" == sha256:15453f04a1af0af7f4c4af26e09a93123376642053e4237d9ee3a46fa81eb9cb ]] || {
+            echo "不是首轮 P3 镜像，请使用当前提交重新构建。" >&2
+            exit 2
+        }
+        for case_id in "${@:-}"; do
+            [[ "$case_id" == p3-s[1-6] ]] || { echo "首轮 P3 镜像仅用于 P3 场景" >&2; exit 2; }
+        done
+        exclusions=(':!tests/npu/recovery_a3')
+    elif [[ "$image_rev" == 8ae89e69d72786b7c74d3d45cf57517e835ba91a && "${1:-}" == p2-* ]]; then
         exclusions+=(':!docs/design/module/connector_contracts.md' ':!tests/unit/fakes/async_cam.py' ':!tests/unit/connectors/npu/test_async_cam.py')
         for file in "${online_code[@]}"; do
             exclusions+=(":!$file")
             overlay+=(-v "$root/$file:/opt/afd-plugin/$file:ro")
         done
+    elif [[ "$image_rev" != aa93d3b7b98e6260627cb3dda9f4f97996cc4642 &&
+            "$image_rev" != 8ae89e69d72786b7c74d3d45cf57517e835ba91a ]]; then
+        echo "未知镜像版本，请先运行 build.sh。" >&2
+        exit 2
     fi
-    if [[ "$image_rev" != aa93d3b7b98e6260627cb3dda9f4f97996cc4642 &&
-          "$image_rev" != 8ae89e69d72786b7c74d3d45cf57517e835ba91a ]] ||
-        ! git diff --quiet "$image_rev" "$REV" -- . "${exclusions[@]}"; then
+    if ! git diff --quiet "$image_rev" "$REV" -- . "${exclusions[@]}"; then
         echo "镜像与当前提交不匹配，请先运行 build.sh。" >&2
         exit 2
     fi
-    echo "复用镜像 $image_id，只读挂载验证目录，P2 另挂载两个 Connector 文件，提交 $REV"
+    echo "复用镜像 $image_id，只读挂载验证目录，提交 $REV"
     overlay+=(-v "$root/tests/npu/recovery_a3:/opt/afd-plugin/tests/npu/recovery_a3:ro")
 fi
 [[ "$TP1_DIES" =~ ^[0-9]+(,[0-9]+){5}$ && "$TP2_DIES" =~ ^[0-9]+(,[0-9]+){7}$ ]]
