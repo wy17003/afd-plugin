@@ -114,6 +114,7 @@ fi
 for case_id in "$@"; do
     case "$case_id" in
         p0-control|p0-a1|p0-a0|p0-published|p0-before-cs|p1-busy|p1-idle|p1-fail) ;;
+        p1-idle-h2d|p1-busy-h2d) ;;
         shutdown-pull|shutdown-push) ;;
         preflight-dspark|preflight-w8a8|preflight|cold-start|global-compat|roles-tp1|roles-tp2|pull-eager|push-eager|push-graph|cancel-eager|cancel-graph|missing-ffn) ;;
         tp4-graph|w8a8-graph|push-dbo|dbo-tp2|sp-eager|push-sp|push-async|async-graph|dspark-eager|dspark-target|push-dspark|dbo-async) ;;

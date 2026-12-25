@@ -25,6 +25,34 @@ export BASE=afd-a3:recovery-pinned IMAGE="afd-a3:recovery-$(git rev-parse --shor
 bash "$A3/build.sh"
 ```
 
+## Debug2：候选取消字 H2D 验证
+
+本轮只执行下列两项。沿用上述环境，新建 OUT，先跑空闲场景，再独立跑忙时场景。
+沿用 debug1（`6351b3a`）的 `p1-idle` 超时和 `p1-busy` 时间线作为对照，不重跑 P0。
+
+```bash
+bash "$A3/run.sh" p1-idle-h2d
+bash "$A3/run.sh" p1-busy-h2d
+tar -czf "$OUT.tar.gz" -C "$OUT" .
+```
+
+仅在测试候选会话中，将设备端清零换成独立流从锁页 CPU 内存异步拷贝 4 字节零值。
+保留初始化流同步，记录拷贝前后 Event。原会话与原对照场景使用生产初始化。
+
+- 空闲：两个 F 在建组前、建组完成后和取消候选后均需保持同一个旧 DR 未完成。
+  之后启动两个 A，旧组必须继续正确收发。若超时，按各 rank 日志的
+  `zero_begin → zero_enqueued → armed → pre_sync_events → zero_ready → session → confirmed`
+  定位进度。`pre_sync_events` 是同步前快照，两个 Event 都完成后才记录 `zero_ready`。
+- 忙时：沿用下方 `p1-busy` 重叠和正确性要求。比较 `comm_ms`、`local_phases.comm.count`
+  和 `max_gap_overlapping_comm_ms`（与 pg → comm 相交的最长完整事务间隔）。
+  H2D 发生在 comm 之后，不能据此预设通信器获取停顿消失。
+- 两项均在建组计时之外读回旧组和候选取消字，再通过候选自身的取消流置位。
+  `summary.json` 中四个 rank 的 `cancel_check` 均应为 `[0, 0] → [0, 1]`。
+  `check_candidate_begin` 之后的超时属于附加校验阶段。候选不承载业务，不参与切换。
+  验收仍要求 `passed=true`、`exit-code=0`，各存活进程正常退出；失败也归档整个 OUT。
+
+## Debug1：旧组存活与候选建组对照
+
 每行独立执行，每个场景起一个容器，行内失败即停。先跑对照；对照失败先查环境和基线。
 P0 空闲退出和 P1 互相独立。两项空闲退出均成功后再执行最后一行在途注入。
 不要省略场景名（无参数仍运行历史关停回归）。重跑同名场景需新 OUT。

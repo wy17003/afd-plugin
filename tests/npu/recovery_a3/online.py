@@ -34,6 +34,8 @@ CASES = (
     "p0-before-cs",
     "p1-busy",
     "p1-idle",
+    "p1-idle-h2d",
+    "p1-busy-h2d",
     "p1-fail",
 )
 STARTUP_S = 180
@@ -169,6 +171,7 @@ class Experiment:
         self.result["epoch"] = epochs.pop()
         self.call("prime", A)
         p1 = self.case.startswith("p1-")
+        scenario = self.case.removesuffix("-h2d")
         inflight = self.case in ("p0-published", "p0-before-cs")
         victim = 0 if self.case == "p0-a0" else 1
         sources = A if p1 else (1 - victim,)
@@ -181,7 +184,7 @@ class Experiment:
             self.call("publish", (victim,))
             if self.case == "p0-before-cs":
                 self.call("hold", F)
-        elif self.case != "p1-idle":
+        elif scenario != "p1-idle":
             self.call("load", sources)
             spans["baseline"] = self.observe(sources, BASELINE_S)
 
@@ -192,7 +195,12 @@ class Experiment:
                 new = {item["epoch"] for item in candidate.values()}
                 if len(new) != 1 or new & {0, self.result["epoch"]}:
                     raise RuntimeError("Candidate epoch mismatch")
-            if self.case == "p1-idle":
+            if self.case.endswith("-h2d"):
+                # Keep the readback and cancellation test outside build timings.
+                if scenario == "p1-idle":
+                    self.call("idle", F)
+                self.result["cancel_check"] = self.call("check_candidate")
+            if scenario == "p1-idle":
                 self.call("idle", F)
                 self.call("load", sources)
             else:
@@ -201,7 +209,7 @@ class Experiment:
                     min(t["rendezvous"] for t in stages),
                     max(max(t.values()) for t in stages),
                 )
-                if self.case == "p1-busy":
+                if scenario == "p1-busy":
                     # Progress during TCPStore waits alone is insufficient.
                     spans["construct"] = (
                         min(t["plan"] for t in stages),
@@ -228,7 +236,8 @@ class Experiment:
             child.join(COMMAND_S)
             if child.exitcode != 0:
                 raise RuntimeError(f"Unclean rank {rank} exit: {child.exitcode}")
-        metrics = self.result["metrics"] = {}
+        metrics: dict[int, dict] = {}
+        self.result["metrics"] = metrics
         for rank in sources:
             times = json.loads((self.path / f"times-{rank}.json").read_text())
             metrics[rank] = {key: stats(times, *span) for key, span in spans.items()}
@@ -236,8 +245,19 @@ class Experiment:
                 raise RuntimeError("Missing completion evidence")
             gaps = [b - a for a, b in pairwise(times)]
             metrics[rank]["max_gap_ms"] = max(gaps) / 1e6
-            if self.case == "p1-busy":
+            if scenario == "p1-busy":
                 marks = candidate[rank]["phases"]
+                # A gap spanning the whole call has no completion inside it.
+                start, end = marks["pg"], marks["comm"]
+                metrics[rank]["comm_ms"] = (end - start) / 1e6
+                metrics[rank]["max_gap_overlapping_comm_ms"] = max(
+                    (
+                        (b - a) / 1e6
+                        for a, b in pairwise(times)
+                        if a < end and b > start
+                    ),
+                    default=None,
+                )
                 phases = sorted(marks, key=marks.get)
                 metrics[rank]["local_phases"] = {
                     right: stats(times, marks[left], marks[right])

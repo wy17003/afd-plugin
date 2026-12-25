@@ -8,6 +8,7 @@ import json
 import os
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import asdict, replace
 from multiprocessing.connection import Connection
 from pathlib import Path
@@ -26,6 +27,7 @@ from afd_plugin.connectors.npu.async_cam_runtime.async_cam_layered import (
     AsyncCAMLayeredExecutor,
 )
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_session import (
+    PUSH_CANCEL_FP16_ELEMENTS,
     CAMReceiverStoppedError,
     PushCAMSession,
 )
@@ -138,7 +140,9 @@ class Probe:
         self.held = threading.Event()
         self.victim_selected = threading.Event()
         self.traffic: list[int] = []
-        self.candidate = None
+        self.candidate: (
+            tuple[dist.ProcessGroup, PushCAMSession, Candidate, torch.npu.Stream] | None
+        ) = None
         self.work = 0
         self.stream = None
         torch.npu.set_device(DEVICE)
@@ -167,6 +171,13 @@ class Probe:
         cam.init_afd_connector()
         self.epoch = cam.graph_startup.session_epoch
         self.old = query_hccl_window(cam.group_name, rank)
+        if case.endswith("-h2d"):
+            # Keep the pinned source alive across the asynchronous copy.
+            self.host_zero = torch.zeros(
+                1, dtype=torch.int32, device="cpu", pin_memory=True
+            )
+            if not self.host_zero.is_pinned():
+                raise RuntimeError("H2D zero source is not pinned")
         if rank >= ATTENTION:
             self.thread = threading.Thread(target=self.serve, daemon=True)
             self.thread.start()
@@ -257,6 +268,62 @@ class Probe:
                 )
             self.traffic.append(time.monotonic_ns())
 
+    def initialize_h2d(
+        self, session: PushCAMSession, mark: Callable[[str], None]
+    ) -> None:
+        """Test-only variant of PushCAMSession.initialize for an unused candidate."""
+        stream = torch.npu.current_stream(DEVICE)
+        session.comm_args = torch.empty(
+            (PUSH_CANCEL_FP16_ELEMENTS,), dtype=torch.float16, device=DEVICE
+        )
+        word = session.comm_args.view(torch.int32)
+        if word.data_ptr() == self.session.comm_args.data_ptr():
+            raise RuntimeError("Shared cancellation word")
+        before, after = torch.npu.Event(), torch.npu.Event()
+        mark("zero_begin")
+        before.record()
+        word.copy_(self.host_zero, non_blocking=True)
+        after.record()
+        mark("zero_enqueued")
+        session._arm_cancel(DEVICE, word, torch.int32)
+        mark("armed")
+        print("pre_sync_events", before.query(), after.query(), flush=True)
+        # Keep the production stream fence; never publish an unfinished copy.
+        stream.synchronize()
+        if not before.query() or not after.query():
+            raise RuntimeError("Incomplete candidate H2D after stream fence")
+        mark("zero_ready")
+        session.placeholder = torch.empty((1,), dtype=session.dtype, device=DEVICE)
+
+    def check_candidate(self, deadline: float) -> dict:
+        """Cancel only the unused candidate; real old-group work follows."""
+        if self.candidate is None:
+            raise RuntimeError("Cannot verify a missing candidate")
+        _, session, _, stream = self.candidate
+        active = self.session.comm_args.view(torch.int32)
+        candidate = session.comm_args.view(torch.int32)
+        host = torch.empty(2, dtype=torch.int32, device="cpu", pin_memory=True)
+
+        def read_words():
+            remaining_seconds(deadline)
+            with torch.npu.stream(stream):
+                host[:1].copy_(active, non_blocking=True)
+                host[1:].copy_(candidate, non_blocking=True)
+                stream.synchronize()
+            return host.tolist()
+
+        before = read_words()
+        print("active_candidate_before", before, flush=True)
+        if before != [0, 0]:
+            raise RuntimeError(f"Unexpected initial cancel words: {before}")
+        remaining_seconds(deadline)
+        session.stop_submitting()
+        session.issue_cancel_copy().synchronize()
+        after = read_words()
+        if after != [0, 1]:
+            raise RuntimeError(f"Candidate cancel was not isolated: {after}")
+        return {"active_candidate_before": before, "active_candidate_after": after}
+
     def build(self, change: str, deadline: float) -> dict:
         cam = self.cam
         startup = Candidate(
@@ -302,7 +369,10 @@ class Probe:
                 raise RuntimeError("Candidate aliases the active communicator")
             mark("window")
             session = PushCAMSession(cam.activation_dtype, recovery=True)
-            session.initialize(DEVICE, name)
+            if self.case.endswith("-h2d"):
+                self.initialize_h2d(session, mark)
+            else:
+                session.initialize(DEVICE, name)
             self.candidate = (group, session, startup, stream)
             if session.comm_args.data_ptr() == self.session.comm_args.data_ptr():
                 raise RuntimeError("Shared cancellation word")
@@ -354,6 +424,8 @@ class Probe:
             return {"completed": len(self.traffic), "work": self.work}
         elif action == "build":
             return self.build(change, deadline)
+        elif action == "check_candidate":
+            return self.check_candidate(deadline)
         elif action == "stop":
             self.stop.set()
             if self.rank >= ATTENTION:
