@@ -115,6 +115,8 @@ class AFDNPUFFNWorker(NPUWorker):
         return recovery.state_for(self).generation
 
     prepare_afd_recovery = recovery.prepare_afd_recovery
+    supports_afd_candidate = recovery.supports_afd_candidate
+    prepare_afd_candidate = recovery.prepare_afd_candidate
     rebuild_afd_group = recovery.rebuild_afd_group
     verify_afd_replacement = recovery.verify_afd_replacement
 

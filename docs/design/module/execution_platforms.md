@@ -130,8 +130,12 @@ the worker synchronizes its device once. Preparation remains invalid until
 the original deadline, command, generation and session have been checked
 again. Blocking operations run outside the per-worker condition.
 
-A rebuild consumes preparation before calling
-`connector.rebuild_session(change_id, host, port, deadline)`. Success requires
+On basic UniProc eager Push, the Worker owns one candidate Future separate
+from the execution fence. Preparation can precede or follow cancellation.
+Only after local execution and device synchronization may the worker discard
+unpaired cancelled eager records. Ordered paths still reject unpaired receives.
+A rebuild consumes preparation before calling `activate_online_session`
+for a matching candidate or `rebuild_session` on ordered paths. Success requires
 a distinct session and explicit confirmation of old-group retirement.
 After rebinding the runner, `verify_session(change_id, deadline)` confirms
 traffic on the new group. A replacement performs only verification. A

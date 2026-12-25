@@ -352,6 +352,7 @@ class RecoveryTestWorld:
         )
         config.parallel_config.__dict__.update(
             _api_process_count=1,
+            distributed_executor_backend="uni",
             data_parallel_size_local=1,
             enable_dbo=False,
             use_ubatching=False,

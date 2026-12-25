@@ -62,6 +62,7 @@ from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
     GRAPH_STARTUP_TIMEOUT_SECONDS,
     POLL_SECONDS,
     AsyncCAMGraphStartup,
+    CandidatePlanRejectedError,
     remaining_seconds,
 )
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_window import (
@@ -428,6 +429,10 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 self.graph_startup.check_deadline()
                 query_hccl_window(self.group_name, self.world_rank)
                 self._confirm_candidate(self.graph_startup)
+                if self.graph_startup.pause is not None:
+                    self.graph_startup.confirm_retirement(
+                        None, self.graph_startup.deadline
+                    )
                 recovery.stage = "awaiting probe"
             self._initialized = True
             if change_id is not None:
@@ -456,8 +461,6 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         port: int,
         change_id: str | None,
         budget: ReplacementBudget | None = None,
-        *,
-        online: bool = False,
     ) -> ProcessGroup:
         name = AFD_ASYNC_CAM_GROUP_NAME
         timeout = timedelta(minutes=30)
@@ -475,7 +478,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             deadline=startup.deadline,
             pg_options=create_hccl_process_group_options(self.hccl_buffer_size_mb),
             store_callback=partial(
-                self._initialize_graph_startup, startup, budget=budget, online=online
+                self._initialize_graph_startup, startup, budget=budget
             ),
         )
 
@@ -489,7 +492,6 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         store: Store,
         *,
         budget: ReplacementBudget | None = None,
-        online: bool = False,
     ) -> float | None:
         if budget is not None:
             # A partial replacement can block before negotiation or HTTP startup.
@@ -521,6 +523,13 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 startup.attention_features = recovery_attention_features(
                     self.vllm_config
                 )
+            startup.online_capable = (
+                self.tp_size == 1
+                and not startup.graph_recovery
+                and not startup.attention_features
+                and self.vllm_config.parallel_config.distributed_executor_backend
+                == "uni"
+            )
             spec = self.vllm_config.speculative_config
             if spec is not None:
                 # Both roles must load the same remote draft layer range.
@@ -540,10 +549,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         if startup.deadline is not None:
             # A peer without the candidate barrier could retire its old group
             # while another rank is still validating its window.
-            signature += ":candidate_v1"
-        if online:
-            # Peers must agree on candidate-before-quiescence ordering.
-            signature += ":online_push_v1"
+            signature += ":candidate_v2"
         startup.initialize(store, signature)
         if budget is not None:
             assert startup.deadline is not None
@@ -555,7 +561,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 self.world_rank,
                 startup.deadline,
             )
-        if online:
+        if startup.pause is not None:
             if startup.uses_graph:
                 raise ValueError("Online preparation requires eager peers")
         elif startup.deadline is not None:
@@ -732,7 +738,13 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         return self._install_session(recovery, change_id, online=False)
 
     def prepare_online_session(
-        self, change_id: str, host: str, port: int, deadline: float
+        self,
+        change_id: str,
+        host: str,
+        port: int,
+        deadline: float,
+        *,
+        pause: bool = False,
     ) -> int:
         """Build on a worker control thread while the data thread keeps serving.
 
@@ -756,7 +768,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         remaining_seconds(deadline)
         with torch.npu.stream(torch.npu.Stream(device=f"npu:{self.local_rank}")):
             return self._prepare_session(
-                recovery, change_id, host, port, deadline, online=True
+                recovery, change_id, host, port, deadline, online=True, pause=pause
             )
 
     def _prepare_session(
@@ -768,6 +780,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         deadline: float,
         *,
         online: bool,
+        pause: bool = True,
         release_graph: Callable[[], None] | None = None,
     ) -> int:
         with recovery.lock:
@@ -794,6 +807,10 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             deadline=deadline,
         )
         startup.plan = self.graph_startup.plan
+        if not replacement:
+            startup.previous_epoch = self.graph_startup.session_epoch
+            if online:
+                startup.pause = pause
         session = self._new_session(startup)
         recovery.candidate_session = session
         try:
@@ -809,7 +826,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                     self.world_rank,
                     self.graph_startup.session_epoch,
                 )
-            group = self._create_group(startup, host, port, change_id, online=online)
+            group = self._create_group(startup, host, port, change_id)
             recovery.candidate_pg = group
             remaining_seconds(deadline)
             name = self._comm_name(group)
@@ -835,6 +852,13 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 recovery.prepared = (startup, name)
                 recovery.stage = "online candidate" if online else "candidate"
             return startup.session_epoch
+        except CandidatePlanRejectedError:
+            # The Store callback rejected before PG creation. No device work
+            # was submitted on this candidate; leave the old fence untouched.
+            with recovery.lock:
+                recovery.candidate_session = None
+                recovery.stage = "serving"
+            raise
         except Exception as exc:
             if self.cam_pg is not None:
                 logger.warning(
@@ -845,6 +869,16 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 )
             startup.fail(exc)
             raise
+
+    def fail_candidate(self, change_id: str, error: Exception) -> None:
+        """Report a failed local fence on the new Store, never the old one."""
+        recovery = self._recovery
+        if (
+            recovery is not None
+            and recovery.change_id == change_id
+            and recovery.prepared
+        ):
+            recovery.prepared[0].fail(error)
 
     def activate_online_session(self, change_id: str) -> bool:
         """Commit only after the worker joined old execution and fenced the device."""
@@ -881,6 +915,12 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                     ):
                         raise RuntimeError("Online CAM session has not drained")
                     previous = self.graph_startup.session_epoch
+                    logger.info(
+                        "AFD retirement change=%s rank=%d epoch=%d stage=prepared",
+                        change_id,
+                        self.world_rank,
+                        previous,
+                    )
                 startup.confirm_retirement(previous, deadline)
             # No further queries or submissions to the old communicator.
             # Never retry an ambiguous HCCL shutdown, including from close().

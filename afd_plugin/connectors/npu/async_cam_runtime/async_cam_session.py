@@ -212,6 +212,13 @@ class PushCAMSession(_RecoverableCAMSession):
     def attention_step(self) -> AbstractContextManager[None]:
         return nullcontext()
 
+    def discard_cancelled_attention(self) -> None:
+        """Worker has joined execution, isolated outputs and synchronized the device."""
+        with self._condition:
+            if not self._stopped or not self._copy_issued or self._active:
+                raise RuntimeError("Cannot discard live CAM transactions")
+            self.pending.clear()
+
     def confirm_shutdown(self) -> None:
         """Only the Eager FFN owner calls this after join and device sync."""
         with self._condition:

@@ -136,7 +136,9 @@ traffic, each Attention rank must complete a round trip through every FFN
 rank with finite results within the recovery deadline. See the
 [local E2E suite](../tests/e2e/README.md#async-cam-service-recovery-local-a3).
 
-Pause group traffic and identify all failed slots before submitting a round.
+Identify all failed slots before submitting a round. By default stop dispatch
+to the affected group immediately. If the old group can still serve, the
+launcher may instead keep routing to healthy Attention services during preparation.
 For one failed service or an experimental pair, confirm **all** failed process
 trees have exited before reusing any slot. Allocate one fresh Store address
 and one UUID for the whole round. Send `POST /afd/topology` concurrently to
@@ -145,6 +147,7 @@ each survivor with **only its own assignment**, for example:
 ```json
 {
   "change_id": "4ff3de0f-c22f-495e-9470-432cf18bf696",
+  "pause": true,
   "target": {
     "host": "a0",
     "port": 12502,
@@ -154,6 +157,20 @@ each survivor with **only its own assignment**, for example:
   }
 }
 ```
+
+The optional top-level `pause` is a strict JSON boolean. Omission and `true`
+are identical, including on retries. Use one value for all survivors:
+
+- `true`: stop admission and cancel old work before preparing the new group.
+  Use this when required experts are unavailable.
+- `false`: continue serving while the new group is prepared. Only basic
+  TP1 eager AsyncPush with local UniProc workers on both roles supports this
+  option (no DBO, SP, async scheduling or speculation). Unsupported groups
+  return 409. The final switch can abort requests. No commit POST is needed.
+
+During `pending`, inference may still be available. Neither policy preserves
+requests across cutover. Changing `pause` under the same UUID returns 409.
+Use the same plugin revision throughout the group.
 
 Counts are global worker totals. Include exactly one offset, even at zero:
 Attention uses `dp_rank_offset` (DP replicas), FFN uses `ep_rank_offset`
@@ -177,9 +194,15 @@ the identical body. A conflicting UUID assignment, reused Store or competing
 round returns 409. Unknown GET IDs return 404; retry transient unavailability
 within the deadline. UUIDs have no ordering.
 
-Resume routing only after every submission is confirmed and every target
-reports `ready` for this UUID. Keep traffic paused on `failed`, timeout or
-unresolved submission. Reconcile before retrying interrupted requests:
+Route to the new topology only after every submission is confirmed and
+every target reports `ready` for this UUID. An explicit FFN plan rejection
+before group creation leaves the old group serving only for `pause=false`.
+For `true` it remains fenced. In either case the launcher can submit a fresh
+UUID and Store after reconciling all survivors; an already fenced group
+requires `true`. Replaying the rejected UUID still returns `failed`.
+Other failures, timeouts or unresolved submissions require isolation and
+reconciliation. Do not infer availability from `failed` or retry automatically.
+Reconcile before retrying interrupted requests:
 already streamed tokens cannot be withdrawn.
 
 ## Compatibility aliases

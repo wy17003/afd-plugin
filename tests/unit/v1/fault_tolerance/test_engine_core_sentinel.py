@@ -41,6 +41,13 @@ class Worker:
     def bind_afd_recovery(self, rank):
         self.rank = rank
 
+    def supports_afd_candidate(self):
+        return True
+
+    def prepare_afd_candidate(self, command, host, port, pause):
+        self.candidate: Future[tuple[int, int]] = Future()
+        return self.candidate
+
     def prepare_afd_recovery(self, command, accepted):
         assert command.rank == self.rank
         accepted()
@@ -120,6 +127,20 @@ def _recover(engine, deadline, instruction="recover_afd"):
 
 def _reply(engine):
     return engine.output_queue.get(timeout=WAIT)[1].utility_output
+
+
+def test_candidate_utility_delivers_a_deferred_result_without_fencing_adds(engine):
+    assert engine.afd_recovery_rank() == (1, True)
+    args = (str(CHANGE), 0, time.monotonic() + WAIT, "store", 12502, False)
+    engine._handle_client_request(
+        EngineCoreRequestType.UTILITY, (0, 234, "afd_prepare_candidate", args)
+    )
+    with pytest.raises(Empty):
+        engine.output_queue.get_nowait()
+    assert engine.output_queue.track("live", 0)
+    engine.model_executor.driver_worker.candidate.set_result((1, 17))
+    reply = _reply(engine)
+    assert (reply.call_id, reply.result.result) == (234, (1, 17))
 
 
 def test_progress_is_independent_and_rebuild_waits_for_the_main_loop(engine):

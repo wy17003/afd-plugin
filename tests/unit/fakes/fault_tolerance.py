@@ -94,7 +94,9 @@ def ft_wire(monkeypatch):
 class UtilityClient:
     engine_ranks_managed = [0, 1]
 
-    def __init__(self, fail_at=None, *, failure=None):
+    def __init__(self, fail_at=None, *, failure=None, online=False):
+        self.online = online
+        self.epoch = 123
         self.fail_at = fail_at
         self.failure = [0, 0] if failure is None else failure
         self.messages = []
@@ -108,6 +110,10 @@ class UtilityClient:
             if isinstance(self.failure, BaseException):
                 raise self.failure
             return self.failure
+        if method == "afd_recovery_rank":
+            return [(rank, self.online) for rank in self.engine_ranks_managed]
+        if method == "afd_prepare_candidate":
+            return [(rank, self.epoch) for rank in self.engine_ranks_managed]
         return [0, 1]
 
 

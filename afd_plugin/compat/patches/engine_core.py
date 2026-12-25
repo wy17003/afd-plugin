@@ -582,6 +582,7 @@ def _install_afd_recovery(self) -> None:
     # ft_sentinel. Native FT is disabled so vLLM will not override this slot.
     self.ft_sentinel = sentinel
     self.afd_recovery_rank = sentinel.rank
+    self.afd_prepare_candidate = sentinel.prepare_candidate
     self.afd_pause = sentinel.pause
     self.afd_barrier = sentinel.barrier
     self.afd_rebuild = sentinel.rebuild

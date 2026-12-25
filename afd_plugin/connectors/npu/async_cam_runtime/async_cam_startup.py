@@ -21,6 +21,10 @@ POLL_SECONDS = 0.02
 logger = logging.getLogger(__name__)
 
 
+class CandidatePlanRejectedError(ValueError):
+    """All ranks rejected the same complete plan before creating a PG."""
+
+
 @dataclass(frozen=True)
 class FFNGraphPlan:
     requested: Literal["eager", "full"] = "eager"
@@ -80,6 +84,9 @@ class AsyncCAMGraphStartup:
         # is resolved from the existing plan exchange, before any CAM traffic.
         self.graph_recovery = graph_recovery
         self.uses_graph = graph_recovery
+        self.online_capable = False
+        self.pause: bool | None = None
+        self.previous_epoch: int | None = None
         self.attention_tp = 1
         self.attention_features: tuple[str, ...] = ()
         self.draft_layers: tuple[int, ...] = ()
@@ -158,6 +165,9 @@ class AsyncCAMGraphStartup:
                 raise RuntimeError(self._store.get(key).decode())
 
     def fail(self, error: Exception) -> None:
+        if isinstance(error, CandidatePlanRejectedError):
+            # Never turn a deterministic plan decision into a racing Store error.
+            return
         if not self._latch(error) or self._store is None:
             return
         # Wake local waiters before any potentially blocking Store operation.
@@ -260,6 +270,15 @@ class AsyncCAMGraphStartup:
                         "graph_recovery": self.graph_recovery,
                         "ffn": local_plan,
                         **(
+                            {
+                                "online_capable": self.online_capable,
+                                "pause": self.pause,
+                                "previous_epoch": self.previous_epoch,
+                            }
+                            if self.recovery
+                            else {}
+                        ),
+                        **(
                             {"attention_features": self.attention_features}
                             if self.attention_features
                             else {}
@@ -279,6 +298,20 @@ class AsyncCAMGraphStartup:
                 fields = entry["ffn"]
                 fields["layer_ids"] = tuple(fields["layer_ids"])
                 plans.append(FFNGraphPlan(**fields))
+            self.online_capable = all(
+                entry.get("online_capable", False) for entry in entries
+            )
+            if self.recovery and self.deadline is not None:
+                self._resolve_order(entries)
+            if self.pause is not None and any(plan.executor_error for plan in plans):
+                # No participant can reach PG creation or publish candidate.
+                # Keep the Store owner alive until everyone has read the plan.
+                self._publish("rejected")
+                if self.world_rank == 0:
+                    self._wait(self._keys("rejected", range(self.world_size)))
+                raise CandidatePlanRejectedError(
+                    "FFN rejected the candidate execution plan"
+                )
             self.mode = resolve_ffn_mode(plans)
             ffn_plan = plans[0]
             if any(entry.get("recovery", False) != self.recovery for entry in entries):
@@ -325,9 +358,29 @@ class AsyncCAMGraphStartup:
             if not set(self.draft_layers).issubset(ffn_plan.layer_ids):
                 raise ValueError("FFN plan missing DSpark expert layers")
             self.warmup_layer_id = ffn_plan.layer_ids[0]
+        except CandidatePlanRejectedError:
+            raise
         except Exception as exc:
             self.fail(exc)
             raise
+
+    def _resolve_order(self, entries: list[dict]) -> None:
+        # Replacements have no old execution and follow the survivors' order.
+        survivors = [e for e in entries if e.get("previous_epoch") is not None]
+        policies = {e["pause"] for e in survivors}
+        if not policies or policies == {None}:
+            return
+        epochs = {e["previous_epoch"] for e in survivors}
+        if (
+            not self.online_capable
+            or len(policies) != 1
+            or len(epochs) != 1
+            or any(not e["recovery"] for e in entries)
+            or 0 in epochs
+            or len({e["transport"] for e in entries}) != 1
+        ):
+            raise ValueError("Inconsistent online CAM recovery plan")
+        self.pause = policies.pop()
 
     def service_ready(self) -> None:
         self.check_deadline()

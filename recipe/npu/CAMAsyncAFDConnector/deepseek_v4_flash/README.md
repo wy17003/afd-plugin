@@ -188,7 +188,9 @@ EP2 shards (offsets 0 and 2); for TP2 W8A8 use two EP4 shards (offsets 0
 and 4) to accommodate the larger expert weights. Keep these profiles separate.
 After all failed process trees exit, send the
 [local target](../../../../docs/configuration.md#fixed-slot-recovery) to
-each survivor. Launch each replacement with its original model and rank
+each survivor. Use the default immediate pause for missing experts. Only
+request `pause=false` when the existing group can serve and all services
+meet the linked online preparation requirements. Launch each replacement with its original model and rank
 interval and the same new round UUID and Store. For an experimental pair,
 start both before waiting for readiness. No role changes its worker count
 or reloads surviving weights.

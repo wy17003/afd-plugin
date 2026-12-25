@@ -6,11 +6,15 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
 
 import pytest
 
+from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
+    CandidatePlanRejectedError,
+)
 from afd_plugin.v1.fault_tolerance import worker_control_channel
 from afd_plugin.v1.fault_tolerance.worker_control_channel import RecoverCommand
 from afd_plugin.v1.worker.npu.recovery import CAMReceiverStoppedError
@@ -76,6 +80,7 @@ class Connector:
         self.session = Session(self.events)
         self.world_rank = RANK
         self.graph_startup = SimpleNamespace(
+            online_capable=True,
             fail=lambda exc: self.events.append(str(exc)),
             deadline=time.monotonic() + WAIT * 2,
             uses_graph=False,
@@ -85,6 +90,13 @@ class Connector:
 
     def ffn_session(self):
         return self.session
+
+    def fail_candidate(self, change_id, error):
+        self.events.append(("failure", change_id, str(error)))
+
+    def activate_online_session(self, change_id):
+        self.session = Session(self.events)
+        return True
 
     def recv_attn_output(self):
         session = self.session
@@ -228,6 +240,63 @@ def rebuild(worker, command):
     return worker.rebuild_afd_group(
         command.change_id, command.generation, "store", 13501, command.deadline
     )
+
+
+def test_candidate_build_keeps_old_model_runnable(workers, command):
+    worker = workers.make()
+    runner = worker.model_runner
+    entered, release = Event(), Event()
+
+    def build(*args, **kwargs):
+        entered.set()
+        assert release.wait(WAIT)
+        return 42
+
+    runner.connector.prepare_online_session = build
+    runner.execute_model = lambda step: "old result"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            rpc = pool.submit(
+                worker.prepare_afd_candidate, command, "store", 13501, False
+            )
+            future = rpc.result(WAIT)
+            assert entered.wait(WAIT) and not future.done()
+            assert (
+                worker.execute_model(SimpleNamespace(num_scheduled_tokens={"old": 1}))
+                == "old result"
+            )
+            assert worker.afd_generation == 0
+        finally:
+            release.set()
+    assert future.result(WAIT) == (RANK, 42)
+    prepare(worker, command)
+    assert rebuild(worker, command) == RANK
+    assert worker.afd_generation == 1
+
+
+@pytest.mark.parametrize("pause", [False, True])
+def test_worker_can_replace_rejected_candidate_under_new_id(workers, command, pause):
+    worker = workers.make()
+    connector = worker.model_runner.connector
+
+    def reject(*args, **kwargs):
+        raise CandidatePlanRejectedError("invalid plan")
+
+    connector.prepare_online_session = reject
+    if pause:
+        prepare(worker, command)
+    first = worker.prepare_afd_candidate(command, "store", 13500, pause)
+    assert first.result(WAIT) == (RANK, 0)
+    retry = replace(command, change_id=str(NEXT), deadline=command.deadline + 1)
+    connector.prepare_online_session = lambda *args, **kwargs: 43
+    assert worker.prepare_afd_candidate(retry, "store", 13501, pause).result(WAIT) == (
+        RANK,
+        43,
+    )
+    if not pause:
+        prepare(worker, retry)
+    assert rebuild(worker, retry) == RANK
+    assert worker.afd_generation == 1
 
 
 def test_concurrent_workers_do_not_share_locks_or_consume_prepared_twice(

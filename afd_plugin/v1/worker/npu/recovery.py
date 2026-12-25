@@ -5,14 +5,19 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
-from threading import Condition, Event
+from threading import Condition, Event, Thread
 from typing import TYPE_CHECKING, Protocol, TypeAlias, cast, runtime_checkable
 
 from afd_plugin.config import ordered_attention_finish
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_session import (
     CAMReceiverStoppedError,
+    PushCAMSession,
+)
+from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
+    CandidatePlanRejectedError,
 )
 from afd_plugin.v1.fault_tolerance.worker_control_channel import RecoverCommand
 from afd_plugin.v1.worker.npu import recovery_streams
@@ -21,6 +26,7 @@ if TYPE_CHECKING:
     import torch
     from vllm.v1.outputs import AsyncModelRunnerOutput
 
+    from afd_plugin.connectors.npu.async_cam import CAMAsyncAFDConnector
     from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
         AsyncCAMGraphStartup,
     )
@@ -86,6 +92,7 @@ class AFDRecoveryState:
     ordered_finish: bool = False
     generation: int = 0
     command: RecoverCommand | None = None
+    candidate: tuple[RecoverCommand, Future[tuple[int, int]]] | None = None
     prepared: bool = False
     stopped: bool = False
     error: Exception | None = None
@@ -181,6 +188,11 @@ class AFDRecoveryState:
                 self.error = exc
                 exc.add_note(f"AFD rank {self.rank} failed during {self.stage}")
             self.condition.notify_all()
+            candidate = self.candidate
+        if candidate is not None:
+            cast("CAMAsyncAFDConnector", self.connector).fail_candidate(
+                candidate[0].change_id, exc
+            )
 
 
 def bind_afd_recovery(worker: NPUWorker, rank: int) -> AFDRecoveryState:
@@ -219,6 +231,78 @@ def state_for(worker: NPUWorker) -> AFDRecoveryState:
     if state is None:
         raise RuntimeError("AFD recovery is not bound")
     return state
+
+
+def supports_afd_candidate(worker: NPUWorker) -> bool:
+    return state_for(worker).connector.graph_startup.online_capable
+
+
+def prepare_afd_candidate(
+    worker: NPUWorker, command: RecoverCommand, host: str, port: int, pause: bool
+) -> Future[tuple[int, int]]:
+    """UniProc only. The local Future never crosses a process boundary."""
+    import torch
+
+    state = state_for(worker)
+    connector = cast("CAMAsyncAFDConnector", state.connector)
+    future: Future[tuple[int, int]] = Future()
+    with state.condition:
+        command.remaining()
+        if (
+            command.generation != state.generation
+            or command.rank != state.rank
+            or state.replacement is not None
+            or state.candidate is not None
+            or state.error is not None
+            or state.stopped != pause
+            or state.prepared != pause
+            or not supports_afd_candidate(worker)
+            or connector.ffn_session() is not state.session
+        ):
+            raise RuntimeError("Invalid AFD candidate preparation")
+        if pause:
+            # A rejected plan leaves the same generation fenced. Transfer the
+            # completed fence to a fresh attempt without issuing Cancel twice.
+            if state.command is None or not state.cancel_done.is_set():
+                raise RuntimeError("Missing completed AFD cancellation")
+            state.command = command
+        elif state.command is not None:
+            raise RuntimeError("Cannot prepare on a cancelling worker")
+        state.candidate = (command, future)
+
+    def prepare() -> None:
+        try:
+            torch.npu.set_device(worker.device)
+            if not pause:
+                worker.check_afd_execution()
+            try:
+                epoch = connector.prepare_online_session(
+                    command.change_id, host, port, command.deadline, pause=pause
+                )
+            except CandidatePlanRejectedError:
+                epoch = 0  # Reserved for a unanimous pre-PG rejection.
+            if not pause:
+                worker.check_afd_execution()
+            with state.condition:
+                command.remaining()
+                if (
+                    state.error is not None
+                    or state.generation != command.generation
+                    or state.stopped != pause
+                    or state.candidate != (command, future)
+                    or connector.ffn_session() is not state.session
+                ):
+                    raise RuntimeError("Stale AFD candidate result")
+                if epoch == 0:
+                    state.candidate = None
+        except Exception as exc:
+            connector.fail_candidate(command.change_id, exc)
+            future.set_exception(exc)
+        else:
+            future.set_result((state.rank, epoch))
+
+    Thread(target=prepare, name="AFDCandidate", daemon=True).start()
+    return future
 
 
 def prepare_afd_recovery(
@@ -312,6 +396,12 @@ def finish_afd_execution(worker: NPUWorker, command: RecoverCommand) -> int:
             command.remaining()
             if state.command != command or state.generation != command.generation:
                 raise RuntimeError("stale AFD preparation")
+            if (
+                not state.ordered_finish
+                and isinstance(session, PushCAMSession)
+                and session.has_pending_attention
+            ):
+                session.discard_cancelled_attention()
             state.prepared = True
             state.stage = "prepared"
         return state.reply_rank
@@ -345,7 +435,14 @@ def rebuild_afd_group(
         if state.connector.ffn_session() is not state.session:
             raise RuntimeError("prepared AFD session has changed")
         command.remaining()
-        if state.graph:
+        if state.candidate is not None:
+            attempt, future = state.candidate
+            if attempt != command or not future.done() or future.result()[1] <= 0:
+                raise RuntimeError("No matching prepared CAM candidate")
+            rebuilt = cast(
+                "CAMAsyncAFDConnector", state.connector
+            ).activate_online_session(change_id)
+        elif state.graph:
             runner = cast(
                 "AFDNPUAttentionModelRunnerV2 | AsyncNPUFFNModelRunner",
                 worker.model_runner,
@@ -428,6 +525,7 @@ def _verify(
         else:
             state.replacement = None
         state.command = None
+        state.candidate = None
         state.stage = "serving"
 
 

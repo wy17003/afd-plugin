@@ -327,7 +327,10 @@ actual vendor library path. Missing source operators fail startup.
   For TP4 or W8A8 recovery, use the separate plain AsyncPush graph
   profiles in [configuration](../configuration.md#fixed-slot-recovery).
   MegaPull recovery is eager TP1 only.
-  Keep failed rounds isolated. See [qualified scope](../support.md#tested-runtime-matrix).
+  For basic eager TP1 Push, the launcher can defer cancellation with
+  [`pause=false`](../configuration.md#fixed-slot-recovery). This requires
+  memory for both windows during live inference. Keep ambiguous failures
+  isolated. See [qualified scope](../support.md#tested-runtime-matrix).
 
 - Attention is eager except for the DeepSeek-V4 native decode graph profile above.
   FFN FULL targets homogeneous W4A8 or W8A8 layers on A3/910C;

@@ -114,8 +114,9 @@ unchanged local assignment and a fresh Store. It compares the role-specific
 offset and both worker counts against the validated startup layout. It never
 requests peer identities or orders UUIDs. Removal and resizing are conflicts.
 An identical retry returns the recorded result, including for a replacement
-initialized from startup arguments. A different target under the same ID or
-a competing change while pending or failed returns 409. Phase and error
+initialized from startup arguments. A different target or normalized pause
+policy under the same ID, a competing change or an unresolved failure
+returns 409. Phase and error
 details remain local. The server's native request validation handler maps
 malformed bodies and UUIDs to HTTP 400. A valid unknown change ID returns
 404. Neither rejection creates a change or closes admission.
@@ -131,7 +132,12 @@ plan exchange precedes reading the minimum across local DP and TP Workers.
 After engine startup the frontend consumes the same records before probing.
 Missing, duplicate or invalid records reject startup. No remote clock is read.
 Expiration publishes failure even if an RPC cannot immediately be cancelled.
-An incomplete result or failure leaves admission closed. Motor handles
+Admission is independent of change status. With deferred cancellation
+the manager keeps admission open while all local engines prepare the same
+candidate epoch. A unanimous pre-PG plan rejection alone permits a fresh
+attempt and preserves the existing admission state. A fenced retry reuses
+the completed cancellation without changing generation. An incomplete
+result or ambiguous failure closes admission. Motor handles
 cluster routing separately and waits for all services in the same round.
 
 ### Engine recovery control
@@ -154,7 +160,11 @@ the reserved fault tolerance method. Only cold startup gets a fresh probe budget
 Missing or mismatched replies stop startup. Only a replacement starts a
 verification round at this point. Native vLLM fault tolerance stays off.
 
-The frontend broadcasts a `recover_afd` instruction with the change ID,
+The ordinary `afd_prepare_candidate` utility starts a background task on
+each eligible UniProc worker. The engine returns its local Future through
+native deferred utility handling. The independent pipe remains available
+for cancellation. When cancellation is due, the frontend broadcasts a
+`recover_afd` instruction with the change ID,
 local generation and original deadline. On Attention, `AFDAttentionInputQueue`
 tracks new requests and client cancellations in `AFDAttentionOutputQueue`.
 The input thread closes the output queue to new inference results under
@@ -189,8 +199,8 @@ it after all admitted execute/sample RPCs, even on non-output ranks.
 All ranks must finish device synchronization before the barrier succeeds.
 Only then may `rebuild_afd_group` consume preparation. Each broadcast
 requires the local DP rank for TP1 or the ordered TP ranks and returns one EngineCore rank to
-the manager. Replacements only verify their new session. A failed or
-expired round leaves admission closed and cannot retry partial retirement.
+the manager. Replacements only verify their new session. No round retries
+partial retirement.
 
 ## Registration lifecycle
 

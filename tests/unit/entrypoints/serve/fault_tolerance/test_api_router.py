@@ -102,6 +102,8 @@ async def test_survivor_gates_inference_while_control_routes_remain_available():
         ).status_code == 400
         response = await client.post("/afd/topology", json=body)
         assert response.status_code == 202
+        del body["pause"]
+        assert (await client.post("/afd/topology", json=body)).status_code == 202
         assert response.json() == {"change_id": str(CHANGE), "status": "pending"}
         await asyncio.wait_for(core.started.wait(), 5)
         assert (await client.post("/v1/completions")).status_code == 503
@@ -163,6 +165,40 @@ async def test_control_schema_distinguishes_invalid_requests_from_conflicts():
         assert {"200", "400", "404", "503"} <= get.keys()
         assert "422" not in post and "422" not in get
         assert (await client.get("/afd/changes/not-a-uuid")).status_code == 400
+
+
+async def test_pending_online_round_accepts_inference_until_candidate():
+    core = PausedClient(pause_at="afd_prepare_candidate")
+    core.online = True
+    body = target().model_dump(mode="json")
+    body["pause"] = False
+    async with await client_for(service_config(), core=core) as client:
+        assert (await client.post("/afd/topology", json=body)).status_code == 202
+        await core.started.wait()
+        assert (await client.post("/v1/completions")).status_code == 200
+        assert (await client.post("/afd/topology", json=body)).status_code == 202
+        del body["pause"]
+        assert (await client.post("/afd/topology", json=body)).status_code == 409
+        core.release.set()
+        await core.finished.wait()
+        assert (await client.get(f"/afd/changes/{CHANGE}")).json()["status"] == "ready"
+    assert [m[0] for m in core.messages][1:] == [
+        "afd_prepare_candidate",
+        "handle_fault_tolerance",
+        "afd_barrier",
+        "afd_rebuild",
+        "afd_resume",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("pause", "expected"), [(False, 409), (1, 400), ("false", 400), (None, 400)]
+)
+async def test_invalid_or_unsupported_pause_does_not_close_admission(pause, expected):
+    body = target().model_dump(mode="json") | {"pause": pause}
+    async with await client_for(service_config()) as client:
+        assert (await client.post("/afd/topology", json=body)).status_code == expected
+        assert (await client.post("/v1/completions")).status_code == 200
 
 
 @pytest.mark.parametrize("failure", [None, "afd_verify_replacement"])
