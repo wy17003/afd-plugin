@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""The AFD sentinel's independent RECOVER channel to all local workers."""
+"""Out-of-band CAM candidate and cancellation messages for local workers."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from functools import partial
 from multiprocessing import Pipe
 from multiprocessing.connection import wait
 from multiprocessing.reduction import ForkingPickler
-from threading import Thread
+from threading import Lock, Thread
 from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 if sys.platform == "win32":
@@ -49,6 +49,21 @@ class WorkerReply:
     phase: Literal["ACCEPTED", "CANCEL_ISSUED", "PREPARED", "FAILED"]
 
 
+@dataclass(frozen=True)
+class CandidateCommand:
+    command: RecoverCommand
+    host: str
+    port: int
+    pause: bool
+
+
+@dataclass(frozen=True)
+class CandidateReply:
+    command: RecoverCommand
+    pid: int
+    epoch: int | None  # None: failed; zero: agreed pre-PG rejection.
+
+
 class RecoveryWorker(Protocol):
     rank: int
 
@@ -56,6 +71,10 @@ class RecoveryWorker(Protocol):
 
     @property
     def afd_generation(self) -> int: ...
+
+    def prepare_afd_candidate(
+        self, command: RecoverCommand, host: str, port: int, pause: bool
+    ) -> Future[tuple[int, int]]: ...
 
     def prepare_afd_recovery(
         self, command: RecoverCommand, accepted: Callable[[], None]
@@ -68,15 +87,48 @@ def _run_worker_control(
     worker: RecoveryWorker, rank: int, channel: Connection, cooperative: bool
 ) -> None:
     pid = os.getpid()
-    # A failed preparation never retries in place. The generation therefore
-    # also sequences commands within this worker process.
+    # Only RECOVER consumes a generation. Candidate preparation can precede
+    # or follow it, including a fresh UUID after a unanimous plan rejection.
     last_generation = -1
+    send_lock = Lock()
+
+    def send(reply: WorkerReply | CandidateReply) -> None:
+        # A candidate callback can run concurrently with cancellation.
+        with send_lock:
+            channel.send(reply)
+
+    def candidate_done(
+        command: RecoverCommand, future: Future[tuple[int, int]]
+    ) -> None:
+        try:
+            engine, epoch = future.result()
+            command.remaining()
+            if engine != rank:
+                raise ValueError("unexpected candidate engine rank")
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "AFD candidate failed change_id=%s rank=%d pid=%d",
+                command.change_id,
+                rank,
+                pid,
+            )
+            epoch = None
+        try:
+            send(CandidateReply(command, pid, epoch))
+        except (EOFError, OSError):
+            # Shutdown can precede completion of a blocked device call.
+            return
+
     with channel:
         try:
             while True:
-                command: RecoverCommand = channel.recv()
-                if command.generation <= last_generation:
-                    continue
+                request: RecoverCommand | CandidateCommand = channel.recv()
+                if isinstance(request, CandidateCommand):
+                    command = request.command
+                else:
+                    command = request
+                    if command.generation <= last_generation:
+                        continue
                 try:
                     command.remaining()
                     if (
@@ -84,10 +136,16 @@ def _run_worker_control(
                         or command.generation != worker.afd_generation
                     ):
                         raise ValueError("stale worker recovery command")
+                    if isinstance(request, CandidateCommand):
+                        future = worker.prepare_afd_candidate(
+                            command, request.host, request.port, request.pause
+                        )
+                        future.add_done_callback(partial(candidate_done, command))
+                        continue
                     last_generation = command.generation
                     worker.prepare_afd_recovery(
                         command,
-                        partial(channel.send, WorkerReply(command, pid, "ACCEPTED")),
+                        partial(send, WorkerReply(command, pid, "ACCEPTED")),
                     )
                     command.remaining()
                 except Exception:
@@ -97,9 +155,12 @@ def _run_worker_control(
                         rank,
                         pid,
                     )
-                    channel.send(WorkerReply(command, pid, "FAILED"))
+                    if isinstance(request, CandidateCommand):
+                        send(CandidateReply(command, pid, None))
+                    else:
+                        send(WorkerReply(command, pid, "FAILED"))
                 else:
-                    channel.send(
+                    send(
                         WorkerReply(
                             command, pid, "CANCEL_ISSUED" if cooperative else "PREPARED"
                         )
@@ -139,6 +200,26 @@ def _start_worker_control(
     return os.getpid()
 
 
+@dataclass
+class _Replies:
+    """One round may receive an emergency RECOVER during preparation."""
+
+    command: RecoverCommand
+    candidate: Future[tuple[int, int]] | None = None
+    recovery: Future[int] | None = None
+    accepted: Callable[[], None] | None = None
+
+    def pending(self) -> bool:
+        return any(
+            f is not None and not f.done() for f in (self.candidate, self.recovery)
+        )
+
+    def fail(self, error: Exception) -> None:
+        for result in (self.candidate, self.recovery):
+            if result is not None and not result.done():
+                result.set_exception(error)
+
+
 class AFDWorkerControlChannel:
     """Keep cancellation and acknowledgements off both ordinary RPC queues."""
 
@@ -147,6 +228,8 @@ class AFDWorkerControlChannel:
     ) -> None:
         self._ordered_finish = ordered_finish or len(channels) > 1
         self._channels = channels
+        self._lock = Lock()
+        self._replies: _Replies | None = None
 
     @classmethod
     def bind(
@@ -188,65 +271,148 @@ class AFDWorkerControlChannel:
                 for child in children:
                     child.close()
 
+    def prepare_candidate(
+        self, command: RecoverCommand, host: str, port: int, pause: bool
+    ) -> Future[tuple[int, int]]:
+        result: Future[tuple[int, int]] = Future()
+        with self._lock:
+            replies = self._round(command)
+            if replies.candidate is not None or replies.recovery is not None:
+                raise RuntimeError("overlapping AFD candidate")
+            replies.candidate = result
+            self._broadcast(replies, CandidateCommand(command, host, port, pause))
+        return result
+
     def recover(
         self, command: RecoverCommand, accepted: Callable[[], None]
     ) -> Future[int]:
-        """The EngineCore sentinel admits at most one command per generation."""
         result: Future[int] = Future()
-
-        def collect() -> None:
-            try:
-                command.remaining()
-                # Dispatch to every reachable worker before waiting for any reply.
-                failure = None
-                for channel in self._channels:
-                    try:
-                        channel.send(command)
-                    except OSError as exc:
-                        failure = exc
-                if failure is not None:
-                    raise failure
-                remaining = set(self._channels)
-                fenced: set[Connection] = set()
-                terminal = "CANCEL_ISSUED" if self._ordered_finish else "PREPARED"
-                # wait returns a subset of its inputs. Typeshed also permits
-                # sockets and handles, and omits Windows PipeConnection.
-                wait_pipes = cast(
-                    Callable[[list[Connection], float], list[Connection]], wait
-                )
-                while remaining:
-                    readable = wait_pipes(list(remaining), command.remaining())
-                    if not readable:
-                        raise TimeoutError(f"rank {command.rank} missing {terminal}")
-                    for channel in readable:
-                        reply: WorkerReply = channel.recv()
-                        command.remaining()
-                        if (
-                            reply.pid != self._channels[channel]
-                            or reply.command != command
-                        ):
-                            continue
-                        if reply.phase == "ACCEPTED":
-                            if channel in fenced:
-                                continue
-                            fenced.add(channel)
-                            if len(fenced) == len(self._channels):
-                                accepted()
-                        elif reply.phase == terminal and channel in fenced:
-                            remaining.remove(channel)
-                        else:
-                            raise RuntimeError(
-                                f"rank {command.rank} worker {reply.pid} "
-                                "failed to prepare"
-                            )
-                command.remaining()
-                result.set_result(command.rank)
-            except Exception as exc:
-                result.set_exception(exc)
-
-        Thread(target=collect, name="AFDRecoveryReplies", daemon=True).start()
+        with self._lock:
+            replies = self._round(command)
+            if replies.recovery is not None:
+                raise RuntimeError("overlapping AFD cancellation")
+            replies.accepted = accepted
+            replies.recovery = result
+            self._broadcast(replies, command)
         return result
 
-    def close(self) -> None:
+    def _round(self, command: RecoverCommand) -> _Replies:
+        command.remaining()
+        current = self._replies
+        if current is None or not current.pending():
+            return _Replies(command)
+        if current.command != command:
+            raise RuntimeError("overlapping AFD recovery")
+        return current
+
+    def _broadcast(
+        self, replies: _Replies, request: RecoverCommand | CandidateCommand
+    ) -> None:
+        # At most two small requests per pipe. Never wait for a worker ACK here.
+        failure = None
         for channel in self._channels:
-            channel.close()
+            try:
+                channel.send(request)
+            except OSError as exc:
+                failure = exc
+        if failure is not None:
+            # The reader may still be completing an earlier candidate.
+            result = (
+                replies.candidate
+                if isinstance(request, CandidateCommand)
+                else replies.recovery
+            )
+            assert result is not None
+            result.set_exception(failure)
+        elif self._replies is not replies:
+            self._replies = replies
+            Thread(
+                target=self._collect,
+                args=(replies,),
+                name="AFDRecoveryReplies",
+                daemon=True,
+            ).start()
+
+    def _collect(self, replies: _Replies) -> None:
+        command = replies.command
+        candidates: set[Connection] = set()
+        epoch = None
+        fenced: set[Connection] = set()
+        finished: set[Connection] = set()
+        terminal = "CANCEL_ISSUED" if self._ordered_finish else "PREPARED"
+        wait_pipes = cast(Callable[[list[Connection], float], list[Connection]], wait)
+        try:
+            while True:
+                with self._lock:
+                    if self._replies is not replies:
+                        return
+                    if not replies.pending():
+                        self._replies = None
+                        return
+                readable = wait_pipes(list(self._channels), command.remaining())
+                if not readable:
+                    raise TimeoutError(f"rank {command.rank} missing AFD replies")
+                # Consume one message before checking ownership again: completion
+                # callbacks may immediately submit the next phase or a fresh UUID.
+                channel = readable[0]
+                reply: WorkerReply | CandidateReply = channel.recv()
+                with self._lock:
+                    if self._replies is not replies:
+                        return
+                command.remaining()
+                if reply.pid != self._channels[channel] or reply.command != command:
+                    continue
+                if isinstance(reply, CandidateReply):
+                    candidate = replies.candidate
+                    if candidate is None or candidate.done() or channel in candidates:
+                        continue
+                    if (
+                        type(reply.epoch) is not int
+                        or reply.epoch < 0
+                        or (epoch is not None and epoch != reply.epoch)
+                    ):
+                        candidate.set_exception(
+                            RuntimeError(
+                                f"rank {command.rank} worker {reply.pid} "
+                                "failed candidate consensus"
+                            )
+                        )
+                        continue
+                    epoch = reply.epoch
+                    candidates.add(channel)
+                    if len(candidates) == len(self._channels):
+                        candidate.set_result((command.rank, epoch))
+                    continue
+                recovery = replies.recovery
+                if recovery is None or recovery.done() or channel in finished:
+                    continue
+                if reply.phase == "ACCEPTED":
+                    if channel not in fenced:
+                        fenced.add(channel)
+                        if len(fenced) == len(self._channels):
+                            assert replies.accepted is not None
+                            replies.accepted()
+                elif reply.phase == terminal and channel in fenced:
+                    finished.add(channel)
+                    if len(finished) == len(self._channels):
+                        recovery.set_result(command.rank)
+                else:
+                    recovery.set_exception(
+                        RuntimeError(
+                            f"rank {command.rank} worker {reply.pid} failed to prepare"
+                        )
+                    )
+        except Exception as exc:
+            with self._lock:
+                if self._replies is not replies:
+                    return
+                self._replies = None
+            replies.fail(exc)
+
+    def close(self) -> None:
+        with self._lock:
+            replies, self._replies = self._replies, None
+            for channel in self._channels:
+                channel.close()
+        if replies is not None:
+            replies.fail(RuntimeError("AFD control channel closed"))

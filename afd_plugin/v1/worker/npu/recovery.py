@@ -240,7 +240,7 @@ def supports_afd_candidate(worker: NPUWorker) -> bool:
 def prepare_afd_candidate(
     worker: NPUWorker, command: RecoverCommand, host: str, port: int, pause: bool
 ) -> Future[tuple[int, int]]:
-    """UniProc only. The local Future never crosses a process boundary."""
+    """The control thread forwards only the result of this worker-local Future."""
     import torch
 
     state = state_for(worker)
@@ -289,6 +289,9 @@ def prepare_afd_candidate(
                     state.error is not None
                     or state.generation != command.generation
                     or state.stopped != pause
+                    # Ordered TP cancellation leaves stopped=False until the
+                    # executor drains, but already invalidates a late result.
+                    or state.command != (command if pause else None)
                     or state.candidate != (command, future)
                     or connector.ffn_session() is not state.session
                 ):

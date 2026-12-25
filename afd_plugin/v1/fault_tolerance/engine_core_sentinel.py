@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import os
 from concurrent.futures import Future
 from functools import partial
 from queue import Queue
@@ -76,7 +75,6 @@ class AFDEngineCoreSentinel:
             self._ordered_finish,
         )
         self._worker_count = len(worker_pids)
-        self._local_worker = worker_pids == (os.getpid(),)
         self.attention_output_queue = attention_output_queue
         self._replacement_id = replacement_id
         self._generation = 0
@@ -104,9 +102,12 @@ class AFDEngineCoreSentinel:
 
     def rank(self) -> tuple[int, bool]:
         # Query after the FFN loop starts: binding precedes its CAM negotiation.
-        online = self._local_worker and self.engine.model_executor.collective_rpc(
+        capabilities = self.engine.model_executor.collective_rpc(
             "supports_afd_candidate"
-        ) == [True]
+        )
+        online = len(capabilities) == self._worker_count and all(
+            capable is True for capable in capabilities
+        )
         return self.engine.engine_index, online
 
     def prepare_candidate(
@@ -121,8 +122,8 @@ class AFDEngineCoreSentinel:
         command = RecoverCommand(
             change_id, generation, self.engine.engine_index, deadline
         )
-        if not self._local_worker or generation != self._generation:
-            raise RuntimeError("Online CAM requires the current UniProc worker")
+        if generation != self._generation:
+            raise RuntimeError("stale AFD candidate generation")
         if pause:
             if not self._finished or not self._paused or self._current is None:
                 raise RuntimeError("Missing AFD execution fence")
@@ -130,14 +131,7 @@ class AFDEngineCoreSentinel:
             self._current = command
         elif self._current is not None:
             raise RuntimeError("Old execution already fenced")
-        (future,) = self.engine.model_executor.collective_rpc(
-            "prepare_afd_candidate",
-            args=(command, host, port, pause),
-            timeout=command.remaining(),
-        )
-        if not isinstance(future, Future):
-            raise RuntimeError("Missing local AFD candidate future")
-        return future
+        return self.control.prepare_candidate(command, host, port, pause)
 
     def _enqueue(self, client_idx: int, output: UtilityOutput) -> None:
         batch = EngineCoreOutputs(

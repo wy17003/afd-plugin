@@ -447,7 +447,7 @@ handshake still applies to ordinary shutdown.
 
 ### Rebuild and verification
 
-The experimental TP1 eager Push connector also exposes
+The experimental eager Push connector (Attention TP1/TP2, FFN TP1) also exposes
 `prepare_online_session` and `activate_online_session` for fixed-slot
 recovery. Peers negotiate capability in the existing plan and validate
 independent candidate windows **before** quiescence on eligible groups.
@@ -468,7 +468,7 @@ Survivors use the original deadline for a fresh Store, startup negotiation,
 process group and verification. The group name includes the change UUID.
 The HCCL backend supplies the communicator name for operators and for the
 [local window query](../../../afd_plugin/connectors/npu/async_cam_runtime/async_cam_window.py).
-Before retiring the old group (before PG creation on ordered paths,
+Before retiring the old group (before PG creation on non-candidate paths,
 after candidate confirmation on online paths), each rank publishes a quiescence record on
 the new Store under the change UUID and session nonce. A survivor can enter
 this handshake only through rebuild after device synchronization and local

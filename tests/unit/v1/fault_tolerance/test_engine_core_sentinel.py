@@ -36,6 +36,7 @@ class Worker:
 
     def __init__(self) -> None:
         self.release = Event()
+        self.candidate: Future[tuple[int, int]] = Future()
         self.rebuilds: list[tuple] = []
 
     def bind_afd_recovery(self, rank):
@@ -45,7 +46,6 @@ class Worker:
         return True
 
     def prepare_afd_candidate(self, command, host, port, pause):
-        self.candidate: Future[tuple[int, int]] = Future()
         return self.candidate
 
     def prepare_afd_recovery(self, command, accepted):

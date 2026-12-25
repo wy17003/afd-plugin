@@ -160,10 +160,14 @@ the reserved fault tolerance method. Only cold startup gets a fresh probe budget
 Missing or mismatched replies stop startup. Only a replacement starts a
 verification round at this point. Native vLLM fault tolerance stays off.
 
-The ordinary `afd_prepare_candidate` utility starts a background task on
-each eligible UniProc worker. The engine returns its local Future through
-native deferred utility handling. The independent pipe remains available
-for cancellation. When cancellation is due, the frontend broadcasts a
+The ordinary `afd_prepare_candidate` utility sends the plan over the existing
+control pipes for both uni and mp. Each worker starts a background task and
+immediately resumes listening for cancellation. Only its terminal result
+crosses the pipe. A single reader matches replies by type, command and PID;
+all local workers have to agree on one epoch (zero for pre-group rejection).
+The engine returns its local Future through native deferred utility handling.
+Candidate commands do not consume the cancellation generation.
+When cancellation is due, the frontend broadcasts a
 `recover_afd` instruction with the change ID,
 local generation and original deadline. On Attention, `AFDAttentionInputQueue`
 tracks new requests and client cancellations in `AFDAttentionOutputQueue`.

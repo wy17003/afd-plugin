@@ -486,6 +486,20 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         backend = group._get_backend(torch.device("npu"))
         return str(backend.get_hccl_comm_name(self.world_rank))
 
+    def _supports_online(self) -> bool:
+        # tp_size describes the Attention domain on both roles. Each FFN
+        # engine still owns one local worker, including for TP2 Attention.
+        attention = self.afd_config.is_attention_server
+        backend = "mp" if attention and self.tp_size == 2 else "uni"
+        return (
+            self.tp_size in (1, 2)
+            and isinstance(self._session, PushCAMSession)
+            and not self.graph_startup.graph_recovery
+            and not self.graph_startup.uses_graph
+            and (not attention or not recovery_attention_features(self.vllm_config))
+            and self.vllm_config.parallel_config.distributed_executor_backend == backend
+        )
+
     def _initialize_graph_startup(
         self,
         startup: AsyncCAMGraphStartup,
@@ -523,13 +537,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 startup.attention_features = recovery_attention_features(
                     self.vllm_config
                 )
-            startup.online_capable = (
-                self.tp_size == 1
-                and not startup.graph_recovery
-                and not startup.attention_features
-                and self.vllm_config.parallel_config.distributed_executor_backend
-                == "uni"
-            )
+            startup.online_capable = self._supports_online()
             spec = self.vllm_config.speculative_config
             if spec is not None:
                 # Both roles must load the same remote draft layer range.
@@ -754,16 +762,9 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         """
         change_id = str(UUID(change_id))
         recovery = self._recovery
-        if (
-            recovery is None
-            or recovery.graph
-            or self.graph_startup.uses_graph
-            or self.tp_size != 1
-            or not isinstance(self._session, PushCAMSession)
-            or recovery_attention_features(self.vllm_config)
-        ):
+        if recovery is None or not self._supports_online():
             raise ValueError(
-                "Online preparation requires basic TP1 eager Push recovery"
+                "Online preparation requires basic TP1/TP2 eager Push recovery"
             )
         remaining_seconds(deadline)
         with torch.npu.stream(torch.npu.Stream(device=f"npu:{self.local_rank}")):

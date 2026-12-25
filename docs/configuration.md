@@ -164,8 +164,9 @@ are identical, including on retries. Use one value for all survivors:
 - `true`: stop admission and cancel old work before preparing the new group.
   Use this when required experts are unavailable.
 - `false`: continue serving while the new group is prepared. Only basic
-  TP1 eager AsyncPush with local UniProc workers on both roles supports this
-  option (no DBO, SP, async scheduling or speculation). Unsupported groups
+  eager AsyncPush supports this option: Attention TP1 (uni) or local TP2
+  (mp), with FFN TP1 (uni). No DBO, SP, async scheduling or speculation.
+  Unsupported groups
   return 409. The final switch can abort requests. No commit POST is needed.
 
 During `pending`, inference may still be available. Neither policy preserves

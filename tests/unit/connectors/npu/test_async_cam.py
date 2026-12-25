@@ -447,9 +447,14 @@ def test_online_candidate_waits_for_old_writers_before_activation(push_world):
     assert all(world.run(lambda member: member.verify_session(change, deadline)))
 
 
-@pytest.mark.parametrize(("victim", "pause"), [(1, False), (3, True)])
-def test_replacement_joins_candidate_in_normal_startup(push_world, victim, pause):
-    world = push_world
+@pytest.mark.parametrize(
+    ("tp", "victim", "pause"), [(1, 1, False), (1, 3, True), (2, 3, True)]
+)
+def test_replacement_joins_candidate_in_normal_startup(
+    monkeypatch, cam, tp, victim, pause
+):
+    world = RecoveryTestWorld(monkeypatch, cam.connector_module, tp=tp)
+    assert all(member.graph_startup.online_capable for member in world.members)
     change = str(uuid4())
     deadline = monotonic() + 5
     replacement = world.connector(victim, change)
