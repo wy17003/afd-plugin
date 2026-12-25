@@ -37,18 +37,31 @@ CASES = (
     "p1-idle-h2d",
     "p1-busy-h2d",
     "p1-fail",
+    "p2-idle",
+    "p2-busy",
+    "p2-a1",
+    "p2-f1",
 )
 STARTUP_S = 180
 COMMAND_S = 30
+SWITCH_S = 60
 BASELINE_S = 5
 OBSERVE_S = 120
 MAX_GAP_S = 5
 NS = 1_000_000_000
 
 
-def worker(rank: int, die: str, case: str, path: Path, pipe: Connection):
+def worker(
+    rank: int,
+    die: str,
+    case: str,
+    path: Path,
+    pipe: Connection,
+    replacement: str | None,
+):
     os.environ["ASCEND_RT_VISIBLE_DEVICES"] = die
-    with (path / f"rank-{rank}.log").open("w") as log:
+    suffix = "-replacement" if replacement else ""
+    with (path / f"rank-{rank}{suffix}.log").open("w") as log:
         os.dup2(log.fileno(), sys.stdout.fileno())
         os.dup2(log.fileno(), sys.stderr.fileno())
     faulthandler.enable()
@@ -64,7 +77,7 @@ def worker(rank: int, die: str, case: str, path: Path, pipe: Connection):
     threading.excepthook = fatal
     from tests.npu.recovery_a3.online_worker import run
 
-    run(rank, case, path, pipe)
+    run(rank, case, path, pipe, replacement)
 
 
 def stats(times: list[int], start: int, end: int) -> dict:
@@ -83,6 +96,7 @@ class Experiment:
         self.change = str(uuid4())
         self.children: dict[int, BaseProcess] = {}
         self.pipes: dict[int, Connection] = {}
+        self.round_deadline: float | None = None
         self.result = dict(case=case, change_id=self.change, passed=False)
 
     def record(self, stage: str, **fields):
@@ -94,6 +108,10 @@ class Experiment:
 
     def call(self, action: str, ranks=None, *, timeout=COMMAND_S) -> dict:
         deadline = time.monotonic() + timeout
+        if self.round_deadline is not None:
+            deadline = self.round_deadline
+            if deadline <= time.monotonic():
+                raise TimeoutError(f"Switch deadline expired before {action}")
         pending = {self.pipes[r]: r for r in (self.pipes if ranks is None else ranks)}
         self.record(action + "_begin", ranks=list(pending.values()))
         if action != "ready":
@@ -146,30 +164,40 @@ class Experiment:
             raise RuntimeError("Victim exited before injection")
         self.record("kill", rank=rank, pid=child.pid)
         child.kill()
-        child.join(COMMAND_S)
+        child.join(
+            COMMAND_S
+            if self.round_deadline is None
+            else max(0, self.round_deadline - time.monotonic())
+        )
         if child.exitcode != -signal.SIGKILL:
             raise RuntimeError(f"Victim exit: {child.exitcode}")
         self.pipes.pop(rank).close()
         self.record("exited", rank=rank, status=child.exitcode)
 
-    def run(self, dies):
+    def launch(self, rank: int, die: str, replacement: str | None = None):
         ctx = mp.get_context("spawn")
+        # This harness runs in Linux containers; Windows stubs give
+        # PipeConnection instead of the POSIX Connection type.
+        parent, endpoint = cast(tuple[Connection, Connection], ctx.Pipe())
+        proc = ctx.Process(
+            target=worker, args=(rank, die, self.case, self.path, endpoint, replacement)
+        )
+        proc.start()
+        endpoint.close()
+        self.children[rank], self.pipes[rank] = proc, parent
+
+    def run(self, dies):
         for rank, die in enumerate(dies):
-            # This harness runs in Linux containers; Windows stubs give
-            # PipeConnection instead of the POSIX Connection type.
-            parent, endpoint = cast(tuple[Connection, Connection], ctx.Pipe())
-            proc = ctx.Process(
-                target=worker, args=(rank, die, self.case, self.path, endpoint)
-            )
-            proc.start()
-            endpoint.close()
-            self.children[rank], self.pipes[rank] = proc, parent
+            self.launch(rank, die)
         ready = self.call("ready", timeout=STARTUP_S)
         epochs = {data["epoch"] for data in ready.values()}
         if len(epochs) != 1 or 0 in epochs:
             raise RuntimeError("Initial epoch mismatch")
         self.result["epoch"] = epochs.pop()
         self.call("prime", A)
+        if self.case.startswith("p2-"):
+            self.switch(dies, ready)
+            return
         p1 = self.case.startswith("p1-")
         scenario = self.case.removesuffix("-h2d")
         inflight = self.case in ("p0-published", "p0-before-cs")
@@ -222,13 +250,126 @@ class Experiment:
                 self.call("load", sources)
 
         spans["after"] = self.observe(sources, BASELINE_S if p1 else OBSERVE_S)
+        completed = self.stop(sources, int(inflight))
+        self.result["spans"] = spans
+        self.finish_metrics(sources, spans, completed, candidate if p1 else {})
+
+    def switch(self, dies, ready):
+        self.call("idle", F)
+        victim = {"p2-a1": A[1], "p2-f1": F[1]}.get(self.case)
+        live = tuple(rank for rank in A if rank != victim)
+        sources = live if self.case in ("p2-busy", "p2-a1") else ()
+        baseline = None
+        if sources:
+            self.call("load", sources)
+            baseline = self.observe(sources, BASELINE_S)
+            self.result["baseline"] = baseline
+
+        self.round_deadline = time.monotonic() + SWITCH_S
+        start = self.record("round_begin")
+        if victim is not None:
+            self.kill_victim(victim)
+        # Missing experts cannot serve. Fence the survivors before bringing
+        # back the failed F; for A loss the old data plane stays live.
+        paused = victim in F
+        if paused:
+            pause = start
+            frozen = self.freeze(live, tuple(r for r in F if r != victim))
+        if victim is not None:
+            self.launch(victim, dies[victim], self.change)
+            replacement = self.call("ready", (victim,))[victim]
+            if replacement["epoch"] or replacement["pid"] == ready[victim]["pid"]:
+                raise RuntimeError("Expected fresh process without an active CAM group")
+            self.result["replaced"] = dict(
+                rank=victim, old=ready[victim]["pid"], new=replacement["pid"]
+            )
+            ready[victim] = replacement
+        prepared = self.call("prepare")
+        self.result["candidate"] = prepared
+        epochs = {item["epoch"] for item in prepared.values()}
+        if len(epochs) != 1 or epochs & {0, self.result["epoch"]}:
+            raise RuntimeError("Missing, reused or inconsistent candidate epoch")
+        target = epochs.pop()
+        if not paused:
+            if not sources:
+                self.call("idle", F)
+            pause = self.record("pause_begin")
+            frozen = self.freeze(live, F)
+
+        switched = self.call("activate")
+        if any(
+            item["epoch"] != target or item["pid"] != ready[r]["pid"]
+            for r, item in switched.items()
+        ):
+            raise RuntimeError("Switch did not preserve target membership")
+        resume = self.record("resume")
+        self.call("load", A)
+        self.round_deadline = None
+        self.result.update(
+            switched=switched,
+            pause_ms=(resume - pause) / 1e6,
+            round_ms=(resume - start) / 1e6,
+            frozen=frozen,
+        )
+        after = self.observe(A, BASELINE_S)
+        completed = self.stop(A)
+        metrics: dict[int, dict] = {}
+        self.result["metrics"] = metrics
+        for rank in A:
+            times = json.loads((self.path / f"times-{rank}.json").read_text())
+            split = frozen[rank]["completed"] if rank in live else 0
+            old, new = times[:split], times[split:]
+            if (
+                len(new) != completed[rank]["completed"]
+                or len(new) < 2
+                or new[0] < resume
+            ):
+                raise RuntimeError("Missing post-switch traffic")
+            entry: dict = {
+                "after": stats(new, *after),
+                "resume_to_first_ms": (new[0] - resume) / 1e6,
+            }
+            metrics[rank] = entry
+            if rank in sources:
+                assert baseline is not None
+                phases = prepared[rank]["phases"]
+                begin, end = phases["begin"], phases["confirmed"]
+                if not old or old[-1] >= switched[rank]["installed"]:
+                    raise RuntimeError("Old completion outside the old session")
+                entry.update(
+                    baseline=stats(old, *baseline),
+                    prepare=stats(old, begin, end),
+                    construct=stats(old, phases["pg"], end),
+                    cutover_gap_ms=(new[0] - old[-1]) / 1e6,
+                )
+                if victim is not None:
+                    entry["restart"] = stats(old, start, begin)
+                    if not entry["restart"]["count"]:
+                        raise RuntimeError("Stalled during replacement startup")
+                if not entry["construct"]["count"] or not entry["baseline"]["count"]:
+                    raise RuntimeError("Missing overlap with candidate preparation")
+                self.comm_metrics(entry, old, phases)
+            if not entry["after"]["count"] or any(
+                b - a > MAX_GAP_S * NS for seq in (old, new) for a, b in pairwise(seq)
+            ):
+                raise RuntimeError(f"A{rank} stalled outside cutover")
+        self.result["passed"] = True
+
+    def freeze(self, attention, ffn):
+        senders = self.call("freeze", attention)
+        receivers = self.call("freeze", ffn)
+        expected = sum(item["completed"] for item in senders.values())
+        if any(item["measured"] != expected for item in receivers.values()):
+            raise RuntimeError("Old FFN transaction count mismatch")
+        return {**senders, **receivers}
+
+    def stop(self, sources, extra=0):
         completed = self.call("stop", sources)
         receivers = self.call("stop", F)
-        expected = sum(r["completed"] for r in completed.values()) + int(inflight)
+        expected = sum(r["completed"] for r in completed.values()) + extra
         for rank, reply in receivers.items():
             if reply["measured"] != expected:
                 raise RuntimeError(f"F rank {rank}: {reply}, expected {expected}")
-        self.result["spans"] = spans
         self.call("drained")
         self.call("close")
         for rank in self.pipes:
@@ -236,6 +377,9 @@ class Experiment:
             child.join(COMMAND_S)
             if child.exitcode != 0:
                 raise RuntimeError(f"Unclean rank {rank} exit: {child.exitcode}")
+        return completed
+
+    def finish_metrics(self, sources, spans, completed, candidate):
         metrics: dict[int, dict] = {}
         self.result["metrics"] = metrics
         for rank in sources:
@@ -245,19 +389,9 @@ class Experiment:
                 raise RuntimeError("Missing completion evidence")
             gaps = [b - a for a, b in pairwise(times)]
             metrics[rank]["max_gap_ms"] = max(gaps) / 1e6
-            if scenario == "p1-busy":
+            if self.case.removesuffix("-h2d") == "p1-busy":
                 marks = candidate[rank]["phases"]
-                # A gap spanning the whole call has no completion inside it.
-                start, end = marks["pg"], marks["comm"]
-                metrics[rank]["comm_ms"] = (end - start) / 1e6
-                metrics[rank]["max_gap_overlapping_comm_ms"] = max(
-                    (
-                        (b - a) / 1e6
-                        for a, b in pairwise(times)
-                        if a < end and b > start
-                    ),
-                    default=None,
-                )
+                self.comm_metrics(metrics[rank], times, marks)
                 phases = sorted(marks, key=marks.get)
                 metrics[rank]["local_phases"] = {
                     right: stats(times, marks[left], marks[right])
@@ -269,6 +403,16 @@ class Experiment:
             ):
                 raise RuntimeError(f"A{rank}: incomplete overlap or stalled traffic")
         self.result["passed"] = True
+
+    @staticmethod
+    def comm_metrics(metrics, times, marks):
+        start, end = marks["pg"], marks["comm"]
+        metrics["comm_ms"] = (end - start) / 1e6
+        metrics["comm_completions"] = stats(times, start, end)["count"]
+        metrics["max_gap_overlapping_comm_ms"] = max(
+            ((b - a) / 1e6 for a, b in pairwise(times) if a < end and b > start),
+            default=None,
+        )
 
     def finish(self):
         live = [p for p in self.children.values() if p.is_alive()]

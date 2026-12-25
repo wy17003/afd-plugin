@@ -1,11 +1,13 @@
-# A3 AsyncPush：P0 旧组存活与 P1 在线建组
+# A3 AsyncPush：旧组存活、在线建组与会话切换
 
 本轮只做算子实验。按 `A0,A1,F0,F1` 顺序分配四张空闲 A3 DIE，每个进程只有一个本地设备。
 TP1 Eager，F 分两片，真实 Push 四段算子、动态量化和 Layered GMM，复用
-[合成 W4A8 专家](../async_cam_runtime.py)，无需模型目录。不启动 Motor 或 vLLM 服务，不做连接切换。
+[合成 W4A8 专家](../async_cam_runtime.py)，无需模型目录。不启动 Motor 或 vLLM 服务。
 
 操作者将本地测试分支同步到原服务器后，在干净工作树中执行。可复用 debug18 镜像；
-启动器检查完整 revision 及文件差异，只读挂载验证目录。若没有旧镜像，改用下方构建命令。
+启动器检查完整 revision 及文件差异，只读挂载验证目录。P2 复用 debug18 时另只读挂载
+`async_cam.py` 和 `async_cam_session.py`，两个文件的 SHA-256 见 `inputs.txt` 和容器控制台。
+若没有匹配镜像，改用下方构建命令。
 
 ```bash
 cd /home/cyz/afd-plugin-a3-step21/
@@ -24,6 +26,42 @@ docker image inspect "$IMAGE" --format '{{.Id}} {{.Config.Labels}}'
 export BASE=afd-a3:recovery-pinned IMAGE="afd-a3:recovery-$(git rev-parse --short=12 HEAD)"
 bash "$A3/build.sh"
 ```
+
+## Debug3：P2 实际会话切换
+
+沿用上方环境，新建 OUT。仅执行以下四项，每项独立容器，第一项失败时先保留现场。
+每行可单独执行，失败也归档；重跑同名场景换新 OUT。不要省略场景名。
+
+```bash
+bash "$A3/run.sh" p2-idle
+bash "$A3/run.sh" p2-busy
+bash "$A3/run.sh" p2-a1
+bash "$A3/run.sh" p2-f1
+tar -czf "$OUT.tar.gz" -C "$OUT" .
+```
+
+| 场景 | 准备及暂停时机 |
+| --- | --- |
+| p2-idle | 两个 F 的旧 DR 在准备前后均未完成；候选确认后停止旧组 |
+| p2-busy | 两个 A 持续收发，候选确认后在完整事务边界停发 |
+| p2-a1 | SIGKILL 空闲 A1，确认退出后同 DIE 启动新进程；A0 在替代启动及候选构建期间均须有正确事务 |
+| p2-f1 | 空闲时 SIGKILL F1，确认退出后先停止存活端再启动替代 F1，不覆盖在途 F 故障 |
+
+P2 在 Worker 控制线程上运行 Connector 的在线准备，数据线程继续旧组收发。每轮共用 60 秒期限。
+编排器先收齐 A 的完整事务，再通知 F 取消旧 DR 并同步设备；各 rank 通过新 Store 确认旧组
+quiescent 后才退组、安装候选、重启接收和执行真实全 F probe。仅故障槽位换 PID。
+新旧 epoch 须不同，每代 F 完成笔数与 A 对齐；新组还要逐笔匹配原基线，正常退出。
+通过要求 `exit-code=0` 和 `summary.json` 的 `passed=true`。
+
+- `round_ms` 为变更开始至允许新组发送；`pause_ms` 从暂停指令前起算，F1 场景从注入前起算。
+  `cutover_gap_ms` 只对持续发送的 A 统计，取末笔旧组与首笔新组正确结果的完成时间差。
+  `resume_to_first_ms` 包含重新调度发送线程的开销。这些都是算子实验时间，不能代表实际服务恢复时长。
+- `candidate.*.phases` 和 `switched` 记录单调时钟 ns。带载 A 在获取通信名之前向数据流放置 Event，
+  独立线程约 100 ms 后尝试查询一次；只在 `pg < host_sample ≤ query_done < comm` 时解释该样本。
+  未采到不能判定 GIL 或设备阻塞；Event 只说明此前提交的工作是否完成。无需等待采样来开始切换。
+- `comm_completions` 及 `max_gap_overlapping_comm_ms` 区分准备期间的通信器停顿与正式切换间隔。
+  `construct` 统计本地 pg 返回至候选确认，排除仅在 Store 等待时有进展。
+  本轮不启用 HTTP 服务恢复路径，也不验证双组同时执行业务。
 
 ## Debug2：候选取消字 H2D 验证
 

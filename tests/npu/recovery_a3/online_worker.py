@@ -54,9 +54,47 @@ DEVICE = "npu:0"
 INJECTED = "P1 injected F1 candidate plan failure"
 # One automatic startup transfer and one reference per layer from each A.
 PRIMED = ATTENTION * (1 + len(LAYERS))
+TARGET_PORT = int(os.environ["AFD_E2E_AFD_PORT"]) + 1
+COMM_SAMPLE_S = 0.1  # Sample inside the ~240 ms interval seen in debug1.
 
 
-def connector_for(rank: int) -> CAMAsyncAFDConnector:
+class SwitchConnector(CAMAsyncAFDConnector):
+    """Observe the production call without intercepting operator submissions."""
+
+    data_stream: torch.npu.Stream | None = None
+    timing: dict[str, int | bool] | None = None
+
+    def _comm_name(self, group):
+        timing = self.timing
+        if timing is None:
+            return super()._comm_name(group)
+        timer = None
+        if self.data_stream is not None and self.world_rank < ATTENTION:
+            marker = torch.npu.Event()
+            marker.record(self.data_stream)
+
+            def sample():
+                timing["host_sample"] = time.monotonic_ns()
+                torch.npu.set_device(DEVICE)
+                timing["data_event_complete"] = marker.query()
+                timing["query_done"] = time.monotonic_ns()
+
+            timer = threading.Timer(COMM_SAMPLE_S, sample)
+            timer.start()
+        timing["pg"] = time.monotonic_ns()
+        try:
+            return super()._comm_name(group)
+        finally:
+            timing["comm"] = time.monotonic_ns()
+            if timer is not None:
+                timer.cancel()
+                timer.join()
+            print("communicator", timing, flush=True)
+
+
+def connector_for(
+    rank: int, case: str, replacement: str | None
+) -> CAMAsyncAFDConnector:
     attention = rank < ATTENTION
     offset = rank if attention else rank - ATTENTION
     config = SimpleNamespace(
@@ -70,7 +108,10 @@ def connector_for(rank: int) -> CAMAsyncAFDConnector:
                 "num_ffn_ranks": WORLD - ATTENTION,
                 "dp_rank_offset" if attention else "ep_rank_offset": offset,
                 "host": os.environ["HCCL_IF_IP"],
-                "port": int(os.environ["AFD_E2E_AFD_PORT"]),
+                "port": TARGET_PORT
+                if replacement
+                else int(os.environ["AFD_E2E_AFD_PORT"]),
+                "change_id": replacement,
                 "connector_extra_config": {
                     "dynamicQuant": 1,
                     "attn_ranks_per_dp": 1,
@@ -101,7 +142,8 @@ def connector_for(rank: int) -> CAMAsyncAFDConnector:
         ),
         speculative_config=None,
     )
-    return CAMAsyncAFDConnector(rank, 0, config, parse_afd_config(config), offset)
+    factory = SwitchConnector if case.startswith("p2-") else CAMAsyncAFDConnector
+    return factory(rank, 0, config, parse_afd_config(config), offset)
 
 
 def memory() -> dict:
@@ -132,7 +174,7 @@ class Candidate(AsyncCAMGraphStartup):
 
 
 class Probe:
-    def __init__(self, rank: int, case: str, path: Path):
+    def __init__(self, rank: int, case: str, path: Path, replacement: str | None):
         self.rank, self.case, self.path = rank, case, path
         self.gate = threading.Event()
         self.stop = threading.Event()
@@ -140,11 +182,14 @@ class Probe:
         self.held = threading.Event()
         self.victim_selected = threading.Event()
         self.traffic: list[int] = []
+        self.old_count = 0
+        self.warmups = PRIMED
         self.candidate: (
             tuple[dist.ProcessGroup, PushCAMSession, Candidate, torch.npu.Stream] | None
         ) = None
         self.work = 0
         self.stream = None
+        self.thread: threading.Thread | None = None
         torch.npu.set_device(DEVICE)
         torch.npu.config.allow_internal_format = True
         if (
@@ -156,7 +201,7 @@ class Probe:
         ensure_afd_async_ops_available()
         # No shared native rendezvous, launcher or watchdog can kill survivors.
         dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
-        self.cam = cam = connector_for(rank)
+        self.cam = cam = connector_for(rank, case, replacement)
         self.session = cam.ffn_session()
         if not isinstance(self.session, PushCAMSession) or not self.session.recovery:
             raise RuntimeError("Expected recovery-enabled AsyncPush")
@@ -168,9 +213,10 @@ class Probe:
                 layer_ids=LAYERS,
                 quantization=self.executor.quantization,
             )
-        cam.init_afd_connector()
+        if not replacement:
+            cam.init_afd_connector()
         self.epoch = cam.graph_startup.session_epoch
-        self.old = query_hccl_window(cam.group_name, rank)
+        self.old = None if replacement else query_hccl_window(cam.group_name, rank)
         if case.endswith("-h2d"):
             # Keep the pinned source alive across the asynchronous copy.
             self.host_zero = torch.zeros(
@@ -179,8 +225,9 @@ class Probe:
             if not self.host_zero.is_pinned():
                 raise RuntimeError("H2D zero source is not pinned")
         if rank >= ATTENTION:
-            self.thread = threading.Thread(target=self.serve, daemon=True)
-            self.thread.start()
+            if not replacement:
+                self.thread = threading.Thread(target=self.serve, daemon=True)
+                self.thread.start()
         else:
             self.inputs = []
             for layer in LAYERS:
@@ -193,6 +240,10 @@ class Probe:
                 ids = torch.arange(TOKENS * TOP_K).reshape(TOKENS, TOP_K) % modulus
                 weights = torch.full((TOKENS, TOP_K), 1 / TOP_K, device=DEVICE)
                 self.inputs.append((hidden, ids.to(DEVICE, torch.int32), weights))
+            if replacement:
+                self.references = torch.load(
+                    path / f"reference-{rank}.pt", weights_only=True
+                )
 
     @torch.inference_mode()
     def serve(self):
@@ -255,6 +306,8 @@ class Probe:
     def load(self):
         torch.npu.set_device(DEVICE)
         self.stream = torch.npu.current_stream().npu_stream
+        if isinstance(self.cam, SwitchConnector):
+            self.cam.data_stream = torch.npu.current_stream()
         while not self.stop.is_set():
             slot = len(self.traffic) % len(LAYERS)
             actual = self.exchange(slot)
@@ -424,28 +477,80 @@ class Probe:
             return {"completed": len(self.traffic), "work": self.work}
         elif action == "build":
             return self.build(change, deadline)
+        elif action == "prepare":
+            assert isinstance(self.cam, SwitchConnector)
+            timing: dict[str, int | bool] = {"begin": time.monotonic_ns()}
+            self.cam.timing = timing
+            epoch = self.cam.prepare_online_session(
+                change, self.cam.afd_config.host, TARGET_PORT, deadline
+            )
+            timing["confirmed"] = time.monotonic_ns()
+            if (
+                self.cam.ffn_session() is not self.session
+                or self.cam.graph_startup.session_epoch != self.epoch
+            ):
+                raise RuntimeError("Preparation replaced the active session")
+            return {"epoch": epoch, "phases": timing, "memory": memory()}
+        elif action == "activate":
+            self.cam.activate_online_session(change)
+            installed = time.monotonic_ns()
+            current = self.cam.ffn_session()
+            window = query_hccl_window(self.cam.group_name, self.rank)
+            if self.old is not None:
+                if self.session.comm_args is not None:
+                    raise RuntimeError("Old session not released")
+                ensure_independent_windows(self.old, window)
+            if current is self.session or not isinstance(current, PushCAMSession):
+                raise RuntimeError("No new Push session")
+            self.old, self.session = window, current
+            self.epoch = self.cam.graph_startup.session_epoch
+            self.stop = threading.Event()
+            self.work = 0
+            self.old_count = len(self.traffic)
+            # Each A sends exactly one striped verification transfer before load.
+            self.warmups = ATTENTION
+            if self.rank >= ATTENTION:
+                self.thread = threading.Thread(target=self.serve, daemon=True)
+                self.thread.start()
+            self.cam.verify_session(change, deadline)
+            return dict(
+                epoch=self.epoch,
+                installed=installed,
+                verified=time.monotonic_ns(),
+                window=asdict(window),
+                pid=os.getpid(),
+            )
         elif action == "check_candidate":
             return self.check_candidate(deadline)
-        elif action == "stop":
+        elif action in ("stop", "freeze"):
             self.stop.set()
             if self.rank >= ATTENTION:
                 self.session.stop_submitting()
                 self.session.issue_cancel_copy()
-            self.thread.join(remaining_seconds(deadline))
-            if self.thread.is_alive() or self.cam.has_pending_attention:
+            if self.thread is not None:
+                self.thread.join(remaining_seconds(deadline))
+                if self.thread.is_alive():
+                    raise RuntimeError("Data thread did not stop")
+            if self.cam.has_pending_attention:
                 raise RuntimeError("Old execution did not stop cleanly")
-            if self.rank >= ATTENTION:
+            if action == "freeze" and self.rank < ATTENTION:
+                # A exits at a complete DS/CR boundary, before F stops receiving.
+                self.session.stop_submitting()
+                self.session.issue_cancel_copy()
+            if self.rank >= ATTENTION or action == "freeze":
                 if not self.session.wait_submissions_stopped(deadline):
-                    raise TimeoutError("Active F submissions")
+                    raise TimeoutError("Active CAM submissions")
                 torch.npu.synchronize()
-                self.session.confirm_shutdown()
-            else:
+                if self.rank >= ATTENTION:
+                    self.session.confirm_shutdown()
+            if self.rank < ATTENTION and action == "stop":
                 (self.path / f"times-{self.rank}.json").write_text(
                     json.dumps(self.traffic)
                 )
             return {
-                "completed": len(self.traffic),
-                "measured": self.work - PRIMED if self.rank >= ATTENTION else 0,
+                "completed": len(self.traffic) - self.old_count,
+                "measured": self.work - self.warmups if self.rank >= ATTENTION else 0,
+                "fenced": time.monotonic_ns(),
             }
         elif action == "drained":
             torch.npu.synchronize()
@@ -471,14 +576,14 @@ class Probe:
 
 
 @torch.inference_mode()
-def run(rank: int, case: str, path: Path, pipe: Connection):
-    probe = Probe(rank, case, path)
+def run(rank: int, case: str, path: Path, pipe: Connection, replacement: str | None):
+    probe = Probe(rank, case, path, replacement)
     pipe.send(
         (
             "ready",
             dict(
                 epoch=probe.epoch,
-                window=asdict(probe.old),
+                window=asdict(probe.old) if probe.old is not None else None,
                 group=probe.cam.group_name,
                 pid=os.getpid(),
             ),

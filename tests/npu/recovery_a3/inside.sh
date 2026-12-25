@@ -39,7 +39,10 @@ if len(cases) != 8 or any(case.find("skipped") is not None for case in cases):
 PY
 fi
 case "$1" in
-  p[01]-*)
+  p[012]-*)
+    if [[ "$1" == p2-* ]]; then
+        sha256sum afd_plugin/connectors/npu/async_cam.py afd_plugin/connectors/npu/async_cam_runtime/async_cam_session.py
+    fi
     export HCCL_BUFFSIZE=256 BATCH_SIZE_FACTOR=0.00006103515625 OMP_NUM_THREADS=4
     export VLLM_PLUGINS=ascend,afd,afd_recovery VLLM_USE_V2_MODEL_RUNNER=1
     export TORCHELASTIC_USE_AGENT_STORE=False

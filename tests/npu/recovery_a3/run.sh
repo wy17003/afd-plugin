@@ -10,15 +10,24 @@ mkdir -p "$OUT"
 image_id=$(docker image inspect "$IMAGE" --format '{{.Id}}')
 image_rev=$(docker image inspect "$image_id" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')
 overlay=()
+online_code=(afd_plugin/connectors/npu/async_cam.py afd_plugin/connectors/npu/async_cam_runtime/async_cam_session.py)
 if [[ "$image_rev" != "$REV" ]]; then
+    exclusions=(':!tests/npu/recovery_a3' ':!tests/npu/README.md')
+    if [[ "$image_rev" == 8ae89e69d72786b7c74d3d45cf57517e835ba91a && "${1:-}" == p2-* ]]; then
+        exclusions+=(':!docs/design/module/connector_contracts.md' ':!tests/unit/fakes/async_cam.py' ':!tests/unit/connectors/npu/test_async_cam.py')
+        for file in "${online_code[@]}"; do
+            exclusions+=(":!$file")
+            overlay+=(-v "$root/$file:/opt/afd-plugin/$file:ro")
+        done
+    fi
     if [[ "$image_rev" != aa93d3b7b98e6260627cb3dda9f4f97996cc4642 &&
           "$image_rev" != 8ae89e69d72786b7c74d3d45cf57517e835ba91a ]] ||
-        ! git diff --quiet "$image_rev" "$REV" -- . ':!tests/npu/recovery_a3' ':!tests/npu/README.md'; then
+        ! git diff --quiet "$image_rev" "$REV" -- . "${exclusions[@]}"; then
         echo "镜像与当前提交不匹配，请先运行 build.sh。" >&2
         exit 2
     fi
-    echo "复用镜像 $image_id，仅读挂载本轮验证脚本 $REV"
-    overlay=(-v "$root/tests/npu/recovery_a3:/opt/afd-plugin/tests/npu/recovery_a3:ro")
+    echo "复用镜像 $image_id，只读挂载验证目录，P2 另挂载两个 Connector 文件，提交 $REV"
+    overlay+=(-v "$root/tests/npu/recovery_a3:/opt/afd-plugin/tests/npu/recovery_a3:ro")
 fi
 [[ "$TP1_DIES" =~ ^[0-9]+(,[0-9]+){5}$ && "$TP2_DIES" =~ ^[0-9]+(,[0-9]+){7}$ ]]
 IFS=, read -ra all <<< "$TP2_DIES"
@@ -27,10 +36,13 @@ out=$(realpath "$OUT")
 echo "结果目录：$out"
 echo "验证提交 $REV，镜像提交 $image_rev，镜像 ID $image_id"
 inputs=$(printf '%s\n' "$REV" "$image_id" "$image_rev" "$TP1_DIES" "$TP2_DIES" "$MODEL" "$DSPARK_MODEL" "$W8A8_MODEL" "$W8A8_DIES" "$IFACE" "$CANN")
-if [[ "${1:-}" == p[01]-* ]]; then
+if [[ "${1:-}" == p[012]-* ]]; then
     ONLINE_DIES=${ONLINE_DIES:-8,9,10,11}
-    [[ "$ONLINE_DIES" =~ ^[0-9]+(,[0-9]+){3}$ ]] || { echo "P0/P1 需要四张 DIE"; exit 2; }
+    [[ "$ONLINE_DIES" =~ ^[0-9]+(,[0-9]+){3}$ ]] || { echo "在线实验需要四张 DIE"; exit 2; }
     inputs+=$'\n'"ONLINE_DIES=$ONLINE_DIES"
+    if [[ "$1" == p2-* ]]; then
+        inputs+=$'\n'"$(sha256sum "${online_code[@]}")"
+    fi
 fi
 if [[ -e "$out/inputs.txt" ]]; then
     [[ $(< "$out/inputs.txt") == "$inputs" ]] || { echo "验证输入已变更，请设置新 OUT"; exit 2; }
@@ -41,8 +53,8 @@ run_case() {
     local name=$1 dies id status gate="" checkpoint=$MODEL folder="$out/$1"
     local -a args=() ids=()
     case "$name" in
-        p[01]-*)
-            dies=${ONLINE_DIES:?请单独运行 P0/P1}
+        p[012]-*)
+            dies=${ONLINE_DIES:?请单独运行在线实验}
             checkpoint=""
             ;;
         preflight-dspark|dspark-eager|dspark-target|push-dspark)
@@ -112,7 +124,12 @@ if [[ $# == 0 ]]; then
     set -- shutdown-pull shutdown-push
 fi
 for case_id in "$@"; do
+    if [[ "$1" == p2-* && "$case_id" != p2-* || "$1" != p2-* && "$case_id" == p2-* ]]; then
+        echo "P2 需使用独立批次" >&2
+        exit 2
+    fi
     case "$case_id" in
+        p2-idle|p2-busy|p2-a1|p2-f1) ;;
         p0-control|p0-a1|p0-a0|p0-published|p0-before-cs|p1-busy|p1-idle|p1-fail) ;;
         p1-idle-h2d|p1-busy-h2d) ;;
         shutdown-pull|shutdown-push) ;;
