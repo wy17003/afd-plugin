@@ -127,10 +127,115 @@ SHUTDOWN_EDITS = {
 }
 
 
+P3_EDITS = {
+    "v1/fault_tolerance/manager.py": [
+        (
+            "        self._accepting = not request.pause",
+            """        self._accepting = not request.pause
+        action = "closed" if request.pause and not fenced else "accepted"
+        evidence.trace(change_id, action)""",
+        ),
+        (
+            '        logger.info("AFD change=%s stage=admission_closed", change_id)',
+            """        if not self._changes[change_id].pause:
+            evidence.trace(change_id, "closed")
+        evidence.trace(change_id, "cancel")""",
+        ),
+        (
+            '            self._accepting = change.status == "ready"',
+            """            self._accepting = change.status == "ready"
+            evidence.trace(change_id, change.status)""",
+        ),
+    ],
+    "connectors/npu/async_cam.py": [
+        (
+            "        startup.plan = self.graph_startup.plan",
+            "        startup.plan = evidence.candidate_plan(self, change_id)",
+        ),
+        (
+            "            name = self._comm_name(group)",
+            """            evidence.trace(change_id, "comm_begin", self.world_rank)
+            name = self._comm_name(group)
+            evidence.trace(change_id, "comm_end", self.world_rank)""",
+        ),
+        (
+            "            self._confirm_candidate(startup)",
+            """            self._confirm_candidate(startup)
+            evidence.cam_stage(self, change_id, "candidate", startup)""",
+        ),
+        (
+            "            self.graph_startup, self._session = startup, session",
+            """            self.graph_startup, self._session = startup, session
+            evidence.cam_stage(self, change_id, "installed", startup)""",
+        ),
+        (
+            '            self.graph_startup.phase("probe", deadline)',
+            """            self.graph_startup.phase("probe", deadline)
+            evidence.cam_stage(self, change_id, "probe")""",
+        ),
+        (
+            "                self._confirm_candidate(self.graph_startup)",
+            """                self._confirm_candidate(self.graph_startup)
+                evidence.cam_stage(self, change_id, "candidate")""",
+        ),
+        (
+            "                self._start_recovered_session()",
+            """                evidence.cam_stage(self, change_id, "installed")
+                self._start_recovered_session()""",
+        ),
+    ],
+    WORKER + "recovery.py": [
+        (
+            "                epoch = connector.prepare_online_session(",
+            """                evidence.resources(worker, command, "old")
+                epoch = connector.prepare_online_session(""",
+        ),
+        (
+            '    state.stage = "verify new session"',
+            """    state.stage = "verify new session"
+    evidence.resources(worker, command, "new")""",
+        ),
+        (
+            '            state.stage = "prepared"',
+            """            state.stage = "prepared"
+            evidence.trace(command.change_id, "drained", state.connector.world_rank)""",
+        ),
+    ],
+    WORKER + "attention_worker.py": [
+        (
+            "            return super().determine_available_memory()",
+            """            result = super().determine_available_memory()
+            evidence.trace(self.model_runner.afd_config.change_id, "profile_done")
+            return result""",
+        ),
+        (
+            "            super().initialize_from_config(kv_cache_config)",
+            """            super().initialize_from_config(kv_cache_config)
+            evidence.trace(self.model_runner.afd_config.change_id, "kv_done")""",
+        ),
+        (
+            "            return super().compile_or_warm_up_model()",
+            """            result = super().compile_or_warm_up_model()
+            evidence.trace(self.model_runner.afd_config.change_id, "warmup_done")
+            return result""",
+        ),
+    ],
+    WORKER + "async_ffn_model_runner.py": [
+        (
+            "        self.connector.send_ffn_output(output, payload.context)",
+            """        evidence.hold_before_cs(
+            self.connector, states.token_nums_rankid_layeridx)
+        self.connector.send_ffn_output(output, payload.context)""",
+        ),
+    ],
+}
+
+
 def main():
     if sys.argv[1:2] not in (["--check"], ["--container"]) or sys.argv[2:] not in (
         [],
         ["--shutdown"],
+        ["--p3"],
     ):
         sys.exit("需要 --check 或 --container，可选 --shutdown")
     install = sys.argv[1] == "--container"
@@ -139,6 +244,8 @@ def main():
     ):
         sys.exit("仅容器内可注入")
     edits_by_file = SHUTDOWN_EDITS if "--shutdown" in sys.argv else EDITS
+    if "--p3" in sys.argv:
+        edits_by_file = P3_EDITS
     for file, edits in edits_by_file.items():
         path = Path("afd_plugin") / file
         source = path.read_text(encoding="utf-8")

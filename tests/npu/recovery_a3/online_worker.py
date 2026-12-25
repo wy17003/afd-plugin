@@ -129,6 +129,7 @@ def connector_for(
             ),
         ),
         parallel_config=SimpleNamespace(
+            distributed_executor_backend="uni",
             enable_dbo=False,
             use_ubatching=False,
             use_sequence_parallel_moe=False,

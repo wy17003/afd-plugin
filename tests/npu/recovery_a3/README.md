@@ -1,6 +1,62 @@
-# A3 AsyncPush：旧组存活、在线建组与会话切换
+# A3 AsyncPush：P3 服务级异步建连与切换
 
-本轮只做算子实验。按 `A0,A1,F0,F1` 顺序分配四张空闲 A3 DIE，每个进程只有一个本地设备。
+在原服务器同步测试提交后运行。P3 需要六张空闲 A3 DIE 和 DeepSeek-V4-Flash
+ModelSlim W4A8 权重。两端均为 TP1、Eager、UniProc，A0/A1 各一张、F0/F1 各两张（总 EP4）。
+使用本次提交完整构建；P2 的两文件挂载不能覆盖新的服务控制路径。
+可从本地增量 bundle 导入（服务器已有 `9aa73e3`），或使用操作者同步的同一提交。
+
+```bash
+cd /home/cyz/afd-plugin-a3-step21/
+git fetch /tmp/afd-p3.bundle refs/heads/codex/test-async-cam-switch
+git switch --detach FETCH_HEAD
+git log -3 --oneline
+export BASE=afd-a3:recovery-pinned IMAGE="afd-a3:recovery-$(git rev-parse --short=12 HEAD)"
+export MODEL=/home/cyz/DeepSeek-V4-Flash-w4a8-mtp TP1_DIES=8,9,10,11,12,13 IFACE=eth0
+export OUT="$PWD/afd-results/$(git rev-parse --short HEAD)-p3-$(date +%Y%m%d-%H%M%S)"
+A3=tests/npu/recovery_a3
+npu-smi info
+bash "$A3/build.sh"
+```
+
+构建成功后逐批运行，每个场景使用独立容器，批内首个失败即停。不要省略场景名。
+重跑已存在的场景请改用新 OUT。归档失败结果后再继续。
+
+```bash
+bash "$A3/run.sh" p3-s1
+bash "$A3/run.sh" p3-s2 p3-s3
+bash "$A3/run.sh" p3-s4 p3-s5
+bash "$A3/run.sh" p3-s6
+tar -czf "$OUT.tar.gz" -C "$OUT" .
+```
+
+| 场景 | 触发与预期 |
+| --- | --- |
+| p3-s1 | 双 A 带载，不杀进程，延迟暂停并换组 |
+| p3-s2 | 双 A 均收到首个 token 后替换 A1，A0 在准备期间持续输出并接受新请求 |
+| p3-s3 | F1 首个 rank 在实际 DR/GMM 后、CS 前留存来源和层号，杀 F1，立即暂停并替换 |
+| p3-s4 | 延迟暂停；F1 拒绝候选计划，原服务继续推理，新 UUID 和端口重试 |
+| p3-s5 | 立即暂停；同一拒绝后维持 503，新一轮复用已完成的取消 |
+| p3-s6 | 同一容器先替换 A1，再替换 F1（省略 pause），验证跨轮身份和默认策略 |
+
+检查各场景 `exit-code=0` 和 `check/run.json` 的 `acceptance_passed=true`。控制端
+复用原 E2E 的进程与输出检查，拒绝仅注入到测试容器里的候选计划副本。
+每个成功轮次在 `check/<场景>/<轮次>-<故障槽位>/` 保存：
+
+- `attempts.json`、`status.json` 和 `stages.json`：检查六个 rank 的候选、安装和 probe，
+  每个存活 rank 只排空一次。比较 PID、原生组对象、模型及参数地址摘要，非权重内容校验。
+- `traffic.json` 和 SSE 日志：健康入口长流允许自然达到长度后续发，最终切换需 abort 和 DONE；
+  短请求逐笔比对首个 token，成功恢复后另核对完整确定性输出。拒绝轮需重放原 failed。
+- `metrics.json`：单机单调时钟。round_ms 从注入前至编排器观察到全部 ready，含轮询；
+  admission_ms 为本地关闭至重新准入，comm_ms 单列建组期通信名获取。client_gap_ms 为
+  关闭前最后一次有效流事件到首次 503 后成功短请求的响应间隔，含采样开销，不是同一请求 ITL。
+  preparation_events_s 统计 SSE 有效事件而非解码 token 数。S4/S5 的整轮包括拒绝及重试。
+
+若中途失败，保留容器根结果的 `stages.jsonl`、`console.log`、各服务日志及清理记录。
+设备空闲内存为快照，运行时插桩有开销。此实验不验证跨切换保留请求或专家重分片。
+
+## 历史 P0～P2：算子实验
+
+以下旧镜像复现说明对应测试提交 `9aa73e3`，不使用 P3 工作树。按 `A0,A1,F0,F1` 顺序分配四张空闲 A3 DIE，每个进程只有一个本地设备。
 TP1 Eager，F 分两片，真实 Push 四段算子、动态量化和 Layered GMM，复用
 [合成 W4A8 专家](../async_cam_runtime.py)，无需模型目录。不启动 Motor 或 vLLM 服务。
 
@@ -11,7 +67,7 @@ TP1 Eager，F 分两片，真实 Push 四段算子、动态量化和 Layered GMM
 
 ```bash
 cd /home/cyz/afd-plugin-a3-step21/
-git fetch origin codex/test-async-cam-switch && git switch --detach FETCH_HEAD
+git switch --detach 9aa73e3
 git log -2 --oneline
 export IMAGE=afd-a3:recovery-8ae89e69d727 ONLINE_DIES=8,9,10,11 IFACE=eth0
 export OUT="$PWD/afd-results/$(git rev-parse --short HEAD)-online-$(date +%Y%m%d-%H%M%S)"

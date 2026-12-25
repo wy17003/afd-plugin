@@ -53,6 +53,7 @@ run_case() {
     local name=$1 dies id status gate="" checkpoint=$MODEL folder="$out/$1"
     local -a args=() ids=()
     case "$name" in
+        p3-s[1-6]) dies=$TP1_DIES ;;
         p[012]-*)
             dies=${ONLINE_DIES:?请单独运行在线实验}
             checkpoint=""
@@ -129,6 +130,7 @@ for case_id in "$@"; do
         exit 2
     fi
     case "$case_id" in
+        p3-s[1-6]) ;;
         p2-idle|p2-busy|p2-a1|p2-f1) ;;
         p0-control|p0-a1|p0-a0|p0-published|p0-before-cs|p1-busy|p1-idle|p1-fail) ;;
         p1-idle-h2d|p1-busy-h2d) ;;

@@ -1,0 +1,385 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+"""P3: exercise the real four-service API, with client and worker timestamps."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from itertools import pairwise
+from pathlib import Path
+from unittest.mock import patch
+from uuid import uuid4
+
+from tests.e2e.environment import parse_case_environment
+from tests.e2e.recovery import cases
+from tests.e2e.recovery.cases import Stage
+from tests.e2e.recovery.config import Profile
+from tests.e2e.recovery.recovery import (
+    REQUEST,
+    REQUEST_TIMEOUT,
+    STREAM_TIMEOUT,
+    Services,
+    require,
+    save,
+)
+
+RESULTS = Path("/results")
+# Empty tuple means rotate the session without killing a process.
+ROUNDS = {
+    "p3-s1": ((),),
+    "p3-s2": (("A1",),),
+    "p3-s3": (("F1",),),
+    "p3-s4": ((),),
+    "p3-s5": ((),),
+    "p3-s6": (("A1",), ("F1",)),
+}
+SAMPLE_INTERVAL = 0.05
+MS = 1_000_000
+ATTENTION = ("A0", "A1")
+
+
+async def stream(client, url, first, log, events):
+    # Rotate long requests if model loading exceeds a decode. Only a real
+    # abort followed by DONE ends the surviving stream at cutover.
+    payload = dict(REQUEST, stream=True, ignore_eos=True, max_tokens=2048)
+    with log.open("w") as output:
+        while True:
+            reason = None
+            async with client.stream(
+                "POST", url, json=payload, timeout=STREAM_TIMEOUT
+            ) as response:
+                response.raise_for_status()
+                async for line in response.aiter_lines():
+                    now = time.monotonic_ns()
+                    output.write(f"{now} {line}\n")
+                    if not line.startswith("data: "):
+                        continue
+                    if line == "data: [DONE]":
+                        if reason == "abort":
+                            events["abort"] = now
+                            return
+                        if reason != "length":
+                            raise AssertionError(f"{url}: unexpected finish {reason}")
+                        break
+                    choice = json.loads(line[6:])["choices"][0]
+                    if choice.get("token_ids") or choice.get("text"):
+                        events["tokens"].append(now)
+                        first.set()
+                    reason = choice.get("finish_reason") or reason
+                else:
+                    raise AssertionError(f"{url}: missing DONE")
+
+
+async def sample(client, url, token, events):
+    # No routing or retries inside the service. Stop at the first valid
+    # completion after observing the actual HTTP admission closure.
+    closed = False
+    while True:
+        begin = time.monotonic_ns()
+        response = await client.post(
+            url, json=dict(REQUEST, max_tokens=1), timeout=REQUEST_TIMEOUT
+        )
+        end = time.monotonic_ns()
+        if response.status_code == 503:
+            require(response, 503, "AFD service paused")
+            status = "paused"
+            closed = True
+        else:
+            response.raise_for_status()
+            choice = response.json()["choices"][0]
+            if choice["finish_reason"] == "abort":
+                status = "abort"
+            elif choice["token_ids"] == [token] and choice["finish_reason"] in (
+                "length",
+                "stop",
+            ):
+                status = "ok"
+            else:
+                raise AssertionError(f"Wrong short completion: {choice}")
+        events["samples"].append((begin, end, status))
+        if closed and status == "ok":
+            return
+        if closed:
+            await asyncio.sleep(SAMPLE_INTERVAL)
+
+
+def summarize(path, changes, events, before, start, ready, pause):
+    rows = [
+        json.loads(line) for line in (RESULTS / "stages.jsonl").read_text().splitlines()
+    ]
+    rows = [row for row in rows if row["change"] in changes]
+    save(path / "stages.json", rows)
+    current = changes[-1]
+
+    def stage(name, change=current):
+        return [row for row in rows if row["stage"] == name and row["change"] == change]
+
+    expected = set(range(6))
+    for name in ("candidate", "installed", "probe", "new"):
+        found = stage(name)
+        if len(found) != len(expected) or {row["rank"] for row in found} != expected:
+            raise AssertionError(f"Incomplete {name}: {found}")
+    epochs = {
+        r["epoch"] for r in rows if r["stage"] in ("candidate", "installed", "probe")
+    }
+    old = {r["epoch"] for r in stage("prepare")}
+    if len(epochs) != 1 or len(old) != 1 or epochs & old or 0 in old | epochs:
+        raise AssertionError(f"Invalid epoch transition {old} -> {epochs}")
+    if len(changes) == 2:
+        failed = changes[0]
+        if len(stage("rejected", failed)) != 1 or any(
+            stage(name, failed)
+            for name in ("comm_begin", "candidate", "installed", "probe")
+        ):
+            raise AssertionError("Rejected attempt crossed plan boundary")
+    summary = {
+        "epoch": epochs.pop(),
+        "old_epoch": old.pop(),
+        "round_ms": (ready - start) / MS,
+    }
+    retained = {r["rank"]: r for r in stage("old")}
+    if len(retained) != sum(len(info["workers"]) for info in before.values()):
+        raise AssertionError("Incomplete survivor evidence")
+    fences = [r for r in rows if r["stage"] == "drained"]
+    if len(fences) != len(retained) or {r["rank"] for r in fences} != retained.keys():
+        raise AssertionError("Missing or repeated execution fence")
+    if max(r["ns"] for r in fences) > min(r["ns"] for r in stage("installed")):
+        raise AssertionError("Installation before execution drain")
+    for item in stage("new"):
+        previous = retained.get(item["rank"])
+        if previous and any(
+            previous[k] != item[k] for k in ("pid", "weights", "native")
+        ):
+            raise AssertionError(f"Rank {item['rank']} changed resident resources")
+    for name in before:
+        if sum(r["service"] == name and r["stage"] == "cancel" for r in rows) != 1:
+            raise AssertionError(f"{name}: expected exactly one cancellation")
+    for service, traffic in events.items():
+        if service not in before:
+            continue
+
+        def one(name, service=service):
+            (timestamp,) = [
+                r["ns"] for r in rows if r["service"] == service and r["stage"] == name
+            ]
+            return timestamp
+
+        close, opened = one("closed"), one("ready")
+        one("cancel")
+        tokens = traffic["tokens"]
+        probes = traffic["samples"]
+        old_tokens = [t for t in tokens if t < close]
+        (prepare,) = [r["ns"] for r in stage("prepare") if r["service"] == service]
+        during = [t for t in tokens if prepare < t < close]
+        if not old_tokens or traffic["abort"] < close or opened <= close:
+            raise AssertionError(f"{service}: invalid cutover/early abort")
+        if any(end < close and status != "ok" for _, end, status in probes):
+            raise AssertionError(f"{service}: early rejection")
+        if not any(
+            s == "paused" and close <= end and begin <= opened
+            for begin, end, s in probes
+        ):
+            raise AssertionError(f"{service}: no HTTP pause evidence")
+        if not pause and (
+            not during
+            or not any(
+                s == "ok" and prepare <= begin < end < close for begin, end, s in probes
+            )
+        ):
+            raise AssertionError(f"{service}: no old-session progress")
+        begin, end = one("comm_begin"), one("comm_end")
+        if not pause and one("candidate") > close:
+            raise AssertionError("Closed before candidate confirmation")
+        if pause and close > begin:
+            raise AssertionError("Late immediate pause")
+        gaps = sorted(b - a for a, b in pairwise(during))
+        summary[service] = dict(
+            admission_ms=(opened - close) / MS,
+            comm_ms=(end - begin) / MS,
+            preparation_events=len(during),
+            preparation_events_s=len(during) * 1e9 / (close - prepare)
+            if during
+            else None,
+            p99_gap_ms=gaps[(len(gaps) * 99 - 1) // 100] / MS if gaps else None,
+            max_old_gap_ms=max((b - a for a, b in pairwise(old_tokens)), default=0)
+            / MS,
+            client_gap_ms=(probes[-1][1] - old_tokens[-1]) / MS,
+            first_new_response_ms=(probes[-1][1] - start) / MS,
+        )
+    print(json.dumps(summary), flush=True)
+    save(path / "metrics.json", summary)
+    return summary
+
+
+class SwitchServices(Services):
+    async def answers(self, client, path):
+        answers = await super().answers(client, path)
+        if path.name == "cold":
+            self.first_token = {
+                name: values[0][1][0] for name, values in answers.items()
+            }
+            self.epoch = None
+        return answers
+
+    async def submit(self, client, targets, change, pause):
+        async def post(name):
+            target = targets[name]
+            url = self.url(name, "/afd/topology")
+            reply = await client.post(url, json=target)
+            require(reply, 202, {"change_id": change, "status": "pending"})
+            conflict = await client.post(url, json=target | {"pause": not pause})
+            if conflict.status_code != 409:
+                raise AssertionError(f"{name} accepted conflicting pause policy")
+
+        await asyncio.gather(*(post(name) for name in targets))
+
+    async def rejected(self, client, targets, change, pause):
+        for name in targets:
+            url = self.url(name, f"/afd/changes/{change}")
+            while True:
+                reply = await client.get(url)
+                if reply.json().get("status") != "pending":
+                    require(reply, 200, {"change_id": change, "status": "failed"})
+                    break
+                await asyncio.sleep(SAMPLE_INTERVAL)
+        for name in ATTENTION:
+            response = await client.post(
+                self.url(name, "/v1/completions"), json=REQUEST
+            )
+            if pause:
+                require(response, 503, "AFD service paused")
+            else:
+                response.raise_for_status()
+                if (
+                    response.json()["choices"][0]["token_ids"][0]
+                    != self.first_token[name]
+                ):
+                    raise AssertionError("Old service output changed after rejection")
+
+    async def replace(self, client, before, victims, path, port, streaming):
+        path.mkdir()
+        case = self.profile.name
+        pause = case == "p3-s5" or "F1" in victims
+        reject = case in ("p3-s4", "p3-s5")
+        survivors = {n: ident for n, ident in before.items() if n not in victims}
+        events: dict[str, dict] = {
+            name: dict(tokens=[], samples=[]) for name in ATTENTION
+        }
+        first = {name: asyncio.Event() for name in ATTENTION}
+        streams = {
+            name: asyncio.create_task(
+                stream(
+                    client,
+                    self.url(name, "/v1/completions"),
+                    first[name],
+                    path / f"{name}.sse",
+                    events[name],
+                )
+            )
+            for name in ATTENTION
+        }
+        tasks = list(streams.values())
+        attempts = {}
+        try:
+            async with asyncio.timeout(self.profile.timeout):
+                await asyncio.wait_for(
+                    asyncio.gather(*(e.wait() for e in first.values())), STREAM_TIMEOUT
+                )
+                if case == "p3-s3":
+                    (RESULTS / "armed").touch()
+                    async with asyncio.timeout(30):
+                        while not (RESULTS / "selected").exists():
+                            await asyncio.sleep(SAMPLE_INTERVAL)
+                for task in tasks:
+                    if task.done():
+                        task.result()
+                        raise AssertionError("Missing live stream before injection")
+                start = time.monotonic_ns()
+                deadline = time.monotonic() + self.profile.timeout
+                if victims:
+                    await self.inject(victims, before, deadline)
+                for attempt in range(1 + int(reject)):
+                    change = str(uuid4())
+                    endpoint = port + attempt
+                    targets = {}
+                    for name in survivors:
+                        targets[name] = dict(
+                            change_id=change,
+                            target=self.profile.target(
+                                self.slots[name], self.env.afd_host, endpoint
+                            ),
+                        )
+                        if not (case == "p3-s6" and pause):
+                            targets[name]["pause"] = pause
+                    attempts[change] = targets
+                    save(path / "attempts.json", attempts)
+                    if reject and attempt == 0:
+                        (RESULTS / f"reject-{change}").touch()
+                    await self.submit(client, targets, change, pause)
+                    if attempt == 0:
+                        for name in ATTENTION:
+                            if name in survivors:
+                                tasks.append(
+                                    asyncio.create_task(
+                                        sample(
+                                            client,
+                                            self.url(name, "/v1/completions"),
+                                            self.first_token[name],
+                                            events[name],
+                                        )
+                                    )
+                                )
+                    if reject and attempt == 0:
+                        await self.rejected(client, targets, change, pause)
+                if victims:
+                    self.start(victims, path, endpoint, change)
+                after = await self.ready(client, path, deadline, change)
+                ready = time.monotonic_ns()
+                for task in tasks:
+                    if "A1" in victims and task is streams["A1"]:
+                        # SIGKILL of this process group is already verified by inject().
+                        continue
+                    await asyncio.wait_for(task, STREAM_TIMEOUT)
+                for uid, assignments in attempts.items():
+                    for name, body in assignments.items():
+                        reply = await client.post(
+                            self.url(name, "/afd/topology"),
+                            json=body | {"pause": pause},
+                        )
+                        require(
+                            reply,
+                            200,
+                            {
+                                "change_id": uid,
+                                "status": "ready" if uid == change else "failed",
+                            },
+                        )
+                if any(after[n] != survivors[n] for n in survivors):
+                    raise AssertionError("Survivor identity changed")
+                for name in victims:
+                    if before[name]["leader"] == after[name]["leader"] or any(
+                        before[name][key].items() & after[name][key].items()
+                        for key in ("engines", "workers")
+                    ):
+                        raise AssertionError(f"Incomplete replacement: {name}")
+                metrics = summarize(
+                    path, list(attempts), events, survivors, start, ready, pause
+                )
+                if self.epoch is not None and self.epoch != metrics["old_epoch"]:
+                    raise AssertionError("Lost previous generation")
+                self.epoch = metrics["epoch"]
+                return after
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            save(path / "traffic.json", events)
+
+
+if __name__ == "__main__":
+    scenario, env, preview = parse_case_environment(tuple(ROUNDS))
+    stage = Stage(Profile(scenario), ROUNDS[scenario])
+    with patch.object(cases, "Services", SwitchServices):
+        cases.run(scenario, (stage,), env, preview)

@@ -39,6 +39,14 @@ if len(cases) != 8 or any(case.find("skipped") is not None for case in cases):
 PY
 fi
 case "$1" in
+  p3-s[1-6])
+    python tests/npu/recovery_a3/preflight.py
+    python tests/npu/recovery_a3/instrument.py --container --p3
+    export AFD_P3_CASE="$1"
+    exec python -m tests.npu.recovery_a3.service_switch --scenario "$1" --model /model \
+      --device-backend npu --devices "$AFD_E2E_DEVICES" --afd-host "$HCCL_IF_IP" \
+      --startup-timeout 1800 --output-path /results/check
+    ;;
   p[012]-*)
     if [[ "$1" == p2-* ]]; then
         sha256sum afd_plugin/connectors/npu/async_cam.py afd_plugin/connectors/npu/async_cam_runtime/async_cam_session.py
