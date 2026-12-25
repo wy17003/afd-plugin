@@ -28,7 +28,19 @@ def trace(change, stage, rank=None, epoch=None, **fields):
 
 
 def cam_stage(cam, change, stage, startup=None):
-    trace(change, stage, cam.world_rank, (startup or cam.graph_startup).session_epoch)
+    fields = {}
+    if stage == "candidate" and startup is not None:
+        # Both windows are live here. This snapshot includes non-allocator memory.
+        import torch
+
+        fields["free"] = torch.npu.mem_get_info()[0]
+    trace(
+        change,
+        stage,
+        cam.world_rank,
+        (startup or cam.graph_startup).session_epoch,
+        **fields,
+    )
 
 
 def resources(worker, command, stage):
@@ -41,11 +53,20 @@ def resources(worker, command, stage):
     addresses = [p.data_ptr() for p in model.parameters()]
     if not addresses:
         raise RuntimeError("Missing model parameters")
+    tp = get_tp_group()
+    native = [id(get_world_group()), id(tp), id(model)]
+    if tp.world_size > 1:
+        group = tp.device_group
+        backend = group._get_backend(worker.device)
+        comm = backend.get_hccl_comm_name(tp.rank_in_group, init_comm=False)
+        if not comm or worker.rank != tp.rank_in_group:
+            raise RuntimeError("Missing original TP communicator")
+        native.extend([id(group), comm, backend.get_hccl_comm(tp.rank_in_group)])
     trace(
         command.change_id,
         stage,
         runner.connector.world_rank,
-        native=[id(get_world_group()), id(get_tp_group()), id(model)],
+        native=native,
         weights=hashlib.sha256(json.dumps(addresses).encode()).hexdigest(),
         free=torch.npu.mem_get_info()[0],
     )
@@ -54,9 +75,12 @@ def resources(worker, command, stage):
 def candidate_plan(cam, change):
     plan = cam.graph_startup.plan
     trace(change, "prepare", cam.world_rank, cam.graph_startup.session_epoch)
-    if cam.world_rank == 4 and Path(f"/results/reject-{change}").exists():
+    if (
+        cam.world_rank == cam.attn_size + cam.ffn_size // 2
+        and Path(f"/results/reject-{change}").exists()
+    ):
         trace(change, "rejected", cam.world_rank)
-        return replace(plan, executor_error="P3 F1 rejected candidate")
+        return replace(plan, executor_error="F1 rejected candidate")
     return plan
 
 
@@ -64,8 +88,8 @@ def hold_before_cs(cam, header):
     # The parent kills the entire F1 process group after observing this
     # transaction. Never let a missed injection silently release the CS.
     if (
-        os.environ["AFD_P3_CASE"] == "p3-s3"
-        and cam.world_rank == 4
+        os.environ["AFD_SWITCH_CASE"] == "p3-s3"
+        and cam.world_rank == cam.attn_size + cam.ffn_size // 2
         and os.environ["AFD_E2E_PROCESS_ROLE"] == "F1-cold"
         and Path("/results/armed").exists()
     ):
@@ -75,6 +99,94 @@ def hold_before_cs(cam, header):
         )
         Event().wait(timeout=60)
         raise TimeoutError("P3 missed the F1 kill point")
+
+
+SKEW = Path("/results/skew")
+GATE_TIMEOUT = 60
+POLL_INTERVAL = 0.01
+
+
+def before_candidate(cam, change):
+    # Fail inside the existing Store error propagation scope, before ACK.
+    if os.environ["AFD_SWITCH_CASE"] == "p4-t5" and cam.world_rank == 1:
+        trace(change, "injected", cam.world_rank)
+        raise RuntimeError("P4 injected A0 TP1 candidate failure")
+
+
+def skew_mark(rank, stage, **details):
+    path = SKEW / f"{rank}-{stage}.json"
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(dict(ns=time.monotonic_ns(), pid=os.getpid(), **details)))
+    tmp.replace(path)
+
+
+def arm_gather(worker, schedule):
+    # As in the Step 2.1 D+ probe, hold the original call, never add a collective.
+    if (
+        os.environ["AFD_SWITCH_CASE"] not in ("p4-t3", "p4-seq")
+        or os.environ["AFD_E2E_PROCESS_ROLE"] != "A0-cold"
+        or list(schedule.num_scheduled_tokens.values()) != [1]
+        or "_a3_gather" in vars(worker)
+        or not SKEW.is_dir()
+    ):
+        return
+    import torch
+
+    from afd_plugin.connectors.npu.async_cam_runtime import async_cam_layout
+
+    rank = worker.rank
+    gather = async_cam_layout.tensor_model_parallel_all_gather
+    done = worker._a3_gather = torch.npu.Event()
+    cam = worker.model_runner.connector
+
+    def gather_once(tensor, dim):
+        async_cam_layout.tensor_model_parallel_all_gather = gather
+        deadline = time.monotonic() + GATE_TIMEOUT
+
+        def wait_until(ready):
+            while not ready():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Missing TP{rank} skew gate")
+                time.sleep(POLL_INTERVAL)
+
+        prior = torch.npu.Event()
+        prior.record()
+        skew_mark(
+            rank,
+            "before",
+            request=next(iter(schedule.num_scheduled_tokens)),
+            epoch=cam.graph_startup.session_epoch,
+            shape=list(tensor.shape),
+            dtype=str(tensor.dtype),
+            dim=dim,
+        )
+        if rank == 1:
+            wait_until((SKEW / "0-held.json").is_file)
+        skew_mark(rank, "submit")
+        output = gather(tensor, dim)
+        done.record()
+        if rank == 0:
+            wait_until(prior.query)
+            if done.query():
+                raise RuntimeError("AllGather already completed without TP1")
+            skew_mark(rank, "pending")
+            for peer in (0, 1):
+                wait_until((SKEW / f"{peer}-cancel.json").is_file)
+            if done.query():
+                raise RuntimeError("AllGather not pending through both Cancels")
+            skew_mark(rank, "held")
+        return output
+
+    async_cam_layout.tensor_model_parallel_all_gather = gather_once
+
+
+def skew_progress(worker, command, phase):
+    done = vars(worker).get("_a3_gather")
+    if done is None:
+        return
+    if phase == "synced" and not done.query():
+        raise RuntimeError("Incomplete TP AllGather after device sync")
+    skew_mark(worker.rank, phase, change=command.change_id)
 
 
 def shutdown(stage):

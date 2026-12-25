@@ -141,7 +141,7 @@ for case_id in "$@"; do
         exit 2
     fi
     case "$case_id" in
-        p3-s[1-6]) ;;
+        p3-s[1-6]|p4-t[1-5]|p4-seq) ;;
         p2-idle|p2-busy|p2-a1|p2-f1) ;;
         p0-control|p0-a1|p0-a0|p0-published|p0-before-cs|p1-busy|p1-idle|p1-fail) ;;
         p1-idle-h2d|p1-busy-h2d) ;;

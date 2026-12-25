@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""P3: exercise the real four-service API, with client and worker timestamps."""
+"""P3/P4: exercise the four-service API with client and per-rank timestamps."""
 
 from __future__ import annotations
 
@@ -12,9 +12,11 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
+import httpx
+
 from tests.e2e.environment import parse_case_environment
 from tests.e2e.recovery import cases
-from tests.e2e.recovery.cases import Stage
+from tests.e2e.recovery.cases import Stage, execute
 from tests.e2e.recovery.config import Profile
 from tests.e2e.recovery.recovery import (
     REQUEST,
@@ -34,10 +36,67 @@ ROUNDS = {
     "p3-s4": ((),),
     "p3-s5": ((),),
     "p3-s6": (("A1",), ("F1",)),
+    "p4-t1": ((),),
+    "p4-t2": (("A1",),),
+    "p4-t3": (("F1",),),
+    "p4-t4": ((),),
+    "p4-t5": (),  # Failure isolation after the real cold baseline.
+    "p4-seq": ((), ("A1",), ("F1",)),
 }
 SAMPLE_INTERVAL = 0.05
 MS = 1_000_000
 ATTENTION = ("A0", "A1")
+
+
+SKEW = RESULTS / "skew"
+GATE_TIMEOUT = 45
+FAILURE_TIMEOUT = 60
+
+
+async def wait_skew(before):
+    async with asyncio.timeout(GATE_TIMEOUT):
+        while not all(
+            (SKEW / name).is_file() for name in ("0-pending.json", "1-before.json")
+        ):
+            await asyncio.sleep(SAMPLE_INTERVAL)
+    calls = [json.loads((SKEW / f"{rank}-before.json").read_text()) for rank in (0, 1)]
+    if (
+        {r["pid"] for r in calls} != set(before["A0"]["workers"])
+        or any(
+            calls[0][key] != calls[1][key]
+            for key in ("request", "epoch", "shape", "dtype", "dim")
+        )
+        or calls[0]["dim"] != 0
+        or (SKEW / "1-submit.json").exists()
+    ):
+        raise AssertionError("Expected the same A0 decode with only TP0 submitted")
+
+
+def verify_skew(path, change, start, epoch):
+    evidence = {p.stem: json.loads(p.read_text()) for p in SKEW.glob("*.json")}
+    save(path / "skew.json", evidence)
+    for rank in (0, 1):
+        before = evidence[f"{rank}-before"]
+        cancel = evidence[f"{rank}-cancel"]
+        synced = evidence[f"{rank}-synced"]
+        if (
+            before["epoch"] != epoch
+            or any(
+                r["change"] != change or r["pid"] != before["pid"]
+                for r in (cancel, synced)
+            )
+            or not (
+                before["ns"]
+                < start
+                < cancel["ns"]
+                < evidence["0-held"]["ns"]
+                < evidence["1-submit"]["ns"]
+                < synced["ns"]
+            )
+        ):
+            raise AssertionError(f"TP{rank} did not drain the held AllGather")
+    if not evidence["0-submit"]["ns"] < evidence["0-pending"]["ns"] < start:
+        raise AssertionError("Missing pending TP0 AllGather before F1 failure")
 
 
 async def stream(client, url, first, log, events):
@@ -105,7 +164,7 @@ async def sample(client, url, token, events):
             await asyncio.sleep(SAMPLE_INTERVAL)
 
 
-def summarize(path, changes, events, before, start, ready, pause):
+def summarize(path, changes, events, before, start, ready, pause, profile):
     rows = [
         json.loads(line) for line in (RESULTS / "stages.jsonl").read_text().splitlines()
     ]
@@ -116,7 +175,7 @@ def summarize(path, changes, events, before, start, ready, pause):
     def stage(name, change=current):
         return [row for row in rows if row["stage"] == name and row["change"] == change]
 
-    expected = set(range(6))
+    expected = set(range(profile.attention_ranks + profile.ffn_ranks))
     for name in ("candidate", "installed", "probe", "new"):
         found = stage(name)
         if len(found) != len(expected) or {row["rank"] for row in found} != expected:
@@ -142,8 +201,19 @@ def summarize(path, changes, events, before, start, ready, pause):
         "timing_errors": timing_errors,
     }
     retained = {r["rank"]: r for r in stage("old")}
-    if len(retained) != sum(len(info["workers"]) for info in before.values()):
-        raise AssertionError("Incomplete survivor evidence")
+    summary["candidate_delta_bytes"] = {
+        r["rank"]: retained[r["rank"]]["free"] - r["free"]
+        for r in stage("candidate")
+        if r["rank"] in retained
+    }
+    for service, info in before.items():
+        pids = {r["pid"] for r in retained.values() if r["service"] == service}
+        if pids != set(info["workers"]):
+            raise AssertionError(f"{service}: incomplete survivor evidence")
+    for name in ("prepare", "comm_begin", "comm_end"):
+        found = stage(name)
+        if len(found) != len(retained) or {r["rank"] for r in found} != retained.keys():
+            raise AssertionError(f"Incomplete survivor {name}")
     fences = [r for r in rows if r["stage"] == "drained"]
     if len(fences) != len(retained) or {r["rank"] for r in fences} != retained.keys():
         raise AssertionError("Missing or repeated execution fence")
@@ -180,7 +250,11 @@ def summarize(path, changes, events, before, start, ready, pause):
         tokens = traffic["tokens"]
         probes = traffic["samples"]
         old_tokens = [t for t in tokens if t < close]
-        prepare = one("prepare")
+
+        def workers(name, service=service):
+            return {r["rank"]: r["ns"] for r in stage(name) if r["service"] == service}
+
+        prepare = min(workers("prepare").values())
         during = [t for t in tokens if prepare < t < close]
         successful = [(b, e) for b, e, s in probes if s == "ok" and e < close]
         accepted = close if pause else one("accepted")
@@ -202,15 +276,17 @@ def summarize(path, changes, events, before, start, ready, pause):
             timing_errors.append(f"{service}: no successful pending admission")
         if not pause and (not during or not completed):
             timing_errors.append(f"{service}: no old-session progress")
-        begin, end = one("comm_begin"), one("comm_end")
-        if not pause and one("candidate") > close:
+        begin, end = workers("comm_begin"), workers("comm_end")
+        comm = {rank: (end[rank] - ts) / MS for rank, ts in begin.items()}
+        if not pause and max(workers("candidate").values()) > close:
             timing_errors.append(f"{service}: closed before candidate confirmation")
-        if pause and close > begin:
+        if pause and close > prepare:
             timing_errors.append(f"{service}: late immediate pause")
         gaps = sorted(b - a for a, b in pairwise(during))
         summary[service] = dict(
             admission_ms=(opened - close) / MS,
-            comm_ms=(end - begin) / MS,
+            comm_ms=max(comm.values()),
+            comm_ms_by_rank=comm,
             admitted_shorts=admitted,
             preparation_completed_shorts=completed,
             preparation_contained_shorts=contained,
@@ -230,6 +306,11 @@ def summarize(path, changes, events, before, start, ready, pause):
 
 
 class SwitchServices(Services):
+    def close(self):
+        super().close()
+        if self.cleanup["forced"]:
+            raise RuntimeError(f"Forced survivor shutdown: {self.cleanup['forced']}")
+
     async def answers(self, client, path):
         answers = await super().answers(client, path)
         if path.name == "cold":
@@ -258,7 +339,7 @@ class SwitchServices(Services):
 
         await asyncio.gather(*(post(name) for name in targets))
 
-    async def rejected(self, client, targets, change, pause):
+    async def wait_failed(self, client, targets, change, *, expect_paused):
         for name in targets:
             url = self.url(name, f"/afd/changes/{change}")
             while True:
@@ -271,7 +352,7 @@ class SwitchServices(Services):
             response = await client.post(
                 self.url(name, "/v1/completions"), json=REQUEST
             )
-            if pause:
+            if expect_paused:
                 require(response, 503, "AFD service paused")
             else:
                 response.raise_for_status()
@@ -285,7 +366,10 @@ class SwitchServices(Services):
         path.mkdir()
         case = self.profile.name
         pause = case == "p3-s5" or "F1" in victims
-        reject = case in ("p3-s4", "p3-s5")
+        reject = case in ("p3-s4", "p3-s5", "p4-t4")
+        skew = self.profile.tp == 2 and "F1" in victims
+        if skew:
+            (RESULTS / "skew").mkdir()
         survivors = {n: ident for n, ident in before.items() if n not in victims}
         events: dict[str, dict] = {
             name: dict(tokens=[], samples=[]) for name in ATTENTION
@@ -310,6 +394,8 @@ class SwitchServices(Services):
                 await asyncio.wait_for(
                     asyncio.gather(*(e.wait() for e in first.values())), STREAM_TIMEOUT
                 )
+                if skew:
+                    await wait_skew(before)
                 if case == "p3-s3":
                     (RESULTS / "armed").touch()
                     async with asyncio.timeout(30):
@@ -355,7 +441,9 @@ class SwitchServices(Services):
                                     )
                                 )
                     if reject and attempt == 0:
-                        await self.rejected(client, targets, change, pause)
+                        await self.wait_failed(
+                            client, targets, change, expect_paused=pause
+                        )
                 if victims:
                     self.start(victims, path, endpoint, change)
                 after = await self.ready(client, path, deadline, change)
@@ -388,8 +476,17 @@ class SwitchServices(Services):
                     ):
                         raise AssertionError(f"Incomplete replacement: {name}")
                 metrics = summarize(
-                    path, list(attempts), events, survivors, start, ready, pause
+                    path,
+                    list(attempts),
+                    events,
+                    survivors,
+                    start,
+                    ready,
+                    pause,
+                    self.profile,
                 )
+                if skew:
+                    verify_skew(path, change, start, metrics["old_epoch"])
                 self.timing_errors = metrics["timing_errors"]
                 if self.epoch is not None and self.epoch != metrics["old_epoch"]:
                     raise AssertionError("Lost previous generation")
@@ -402,8 +499,72 @@ class SwitchServices(Services):
             save(path / "traffic.json", events)
 
 
+async def isolate(stage, services, record):
+    # Run the normal cold baseline, but never request a successful post-fault
+    # completion from a deliberately isolated service.
+    baseline = await execute(stage, services, record)
+    path = services.path / "isolation"
+    path.mkdir()
+    before = services.identities()
+    change = str(uuid4())
+    targets = {
+        name: dict(
+            change_id=change,
+            pause=False,
+            target=services.profile.target(
+                slot, services.env.afd_host, services.env.afd_port + 1
+            ),
+        )
+        for name, slot in services.slots.items()
+    }
+    save(path / "attempts.json", {change: targets})
+    async with httpx.AsyncClient(trust_env=False) as client:
+        async with asyncio.timeout(FAILURE_TIMEOUT):
+            await services.submit(client, targets, change, False)
+            await services.wait_failed(client, targets, change, expect_paused=True)
+            for name, target in targets.items():
+                reply = await client.post(
+                    services.url(name, "/afd/topology"), json=target
+                )
+                require(reply, 200, {"change_id": change, "status": "failed"})
+                conflict = await client.post(
+                    services.url(name, "/afd/topology"),
+                    json=dict(
+                        target,
+                        change_id=str(uuid4()),
+                        pause=True,
+                        target=dict(target["target"], port=services.env.afd_port + 2),
+                    ),
+                )
+                if conflict.status_code != 409:
+                    raise AssertionError(f"{name} allowed an unsafe retry")
+    rows = [
+        json.loads(line) for line in (RESULTS / "stages.jsonl").read_text().splitlines()
+    ]
+    rows = [r for r in rows if r["change"] == change]
+    save(path / "stages.json", rows)
+    expected = list(range(stage.profile.attention_ranks + stage.profile.ffn_ranks))
+    injected = [r for r in rows if r["stage"] == "injected"]
+    if (
+        [(r["service"], r["rank"]) for r in injected] != [("A0", 1)]
+        or injected[0]["pid"] not in before["A0"]["workers"]
+        or any(r["stage"] in ("candidate", "installed", "probe", "ready") for r in rows)
+        or sorted(r["service"] for r in rows if r["stage"] == "cancel")
+        != sorted(targets)
+        or sorted(r["rank"] for r in rows if r["stage"] == "drained") != expected
+        or services.identities() != before
+    ):
+        raise AssertionError("Missing single-rank injection or incomplete isolation")
+    record["isolated"] = sorted(targets)
+    return baseline
+
+
 if __name__ == "__main__":
     scenario, env, preview = parse_case_environment(tuple(ROUNDS))
-    stage = Stage(Profile(scenario), ROUNDS[scenario])
-    with patch.object(cases, "Services", SwitchServices):
+    profile = Profile(scenario, tp=2 if scenario.startswith("p4-") else 1)
+    stage = Stage(profile, ROUNDS[scenario])
+    with (
+        patch.object(cases, "Services", SwitchServices),
+        patch.object(cases, "execute", isolate if scenario == "p4-t5" else execute),
+    ):
         cases.run(scenario, (stage,), env, preview)

@@ -1,8 +1,50 @@
-# A3 AsyncPush：P3 服务级异步建连与切换
+# A3 AsyncPush：P4 TP2 Eager 异步建连与切换
+
+P4 需要当前测试提交的完整镜像，不复用 P3 镜像。沿用固定版本基础镜像、
+DeepSeek-V4-Flash ModelSlim W4A8 和原服务器目录。先检查八张 DIE 均空闲。
+TP2：A0、A1 各两张，本地 MP；F0、F1 各两张，UniProc、TP1 + EP4。
+TP1 回归使用同一批次中的前六张，场景顺序执行。
+
+```bash
+cd /home/cyz/afd-plugin-a3-step21/
+git log -3 --oneline
+export BASE=afd-a3:recovery-pinned IMAGE="afd-a3:recovery-$(git rev-parse --short=12 HEAD)"
+export MODEL=/home/cyz/DeepSeek-V4-Flash-w4a8-mtp IFACE=eth0
+export TP1_DIES=8,9,10,11,12,13 TP2_DIES=8,9,10,11,12,13,14,15
+export OUT="$PWD/afd-results/$(git rev-parse --short HEAD)-p4-$(date +%Y%m%d-%H%M%S)"
+A3=tests/npu/recovery_a3
+npu-smi info
+bash "$A3/build.sh" && bash "$A3/run.sh" p3-s1 p4-seq p4-t4 p4-t5
+tar -czf "$OUT.tar.gz" -C "$OUT" .
+```
+
+| 场景 | 验收内容 |
+| --- | --- |
+| p3-s1 | TP1 回归。新 Channel 下双 A 带载在线换组 |
+| p4-seq | 同一容器连续运行 T1～T3，检查每轮 epoch 接续。也可以用下面三个独立场景定位失败 |
+| p4-t1 | 双 A 带载换组，`pause=false`，两个 A 都保持推理和准入 |
+| p4-t2 | 带载替换整个 A1，`pause=false`，A0 保持推理和准入 |
+| p4-t3 | A0 真实 AllGather 已有一端提交时替换 F1，`pause=true`。两个 TP rank 提交 Cancel 后，落后端沿原路径完成匹配 |
+| p4-t4 | F1 首个 rank 拒绝计划，`pause=false`，旧组续服，同代新 UUID 和 Store 重试成功 |
+| p4-t5 | A0 的 TP rank 1 在窗口初始化后、candidate 确认前抛错。60 秒内四端 failed、双 A 返回 503、重放保持 failed、拒绝新轮次，禁止安装新组 |
+
+每项要求 `exit-code=0`、`check/run.json` 中 `acceptance_passed=true`，
+另核对清理结果无异常及强杀。批内首个失败即停；保留结果，重跑用新 OUT。
+T1～T4 沿用下方 P3 的流式、短请求及恢复后完整输出判据。每个存活 rank
+都要提供准备、获取通信名及排空记录；八个 rank 的安装和验证 epoch 一致。
+核对存活进程、模型参数地址、原生 TP 组对象、通信名和句柄；
+`comm_ms_by_rank` 给出各 A rank 耗时，`comm_ms` 为其中最大值。
+`candidate_delta_bytes` 为各存活 rank 从准备前到新旧窗口共存时的设备空闲内存差值，
+包含业务波动，不代表显存峰值。
+T3 的 `skew.json` 记录同一请求两端的实际调用与设备 Event 检查；
+只延迟原始调用，不补发 collective。它不是设备时间线。
+T5 只做冷启动基线和隔离验收，检查 `check/p4-t5/isolation/`。
+
+## P3 服务级异步建连与切换（历史复现）
 
 在原服务器同步测试提交后运行。P3 需要六张空闲 A3 DIE 和 DeepSeek-V4-Flash
 ModelSlim W4A8 权重。两端均为 TP1、Eager、UniProc，A0/A1 各一张、F0/F1 各两张（总 EP4）。
-首轮补测只跑 S4～S6。检出最新测试提交，保留原结果，使用新 OUT。
+首轮补测只跑 S4～S6。使用当时的测试提交 `707e630`，保留原结果，使用新 OUT。
 启动器核对首轮镜像 ID、完整 revision 和提交差异；仅验证目录有变化时才只读挂载该目录。
 
 ```bash

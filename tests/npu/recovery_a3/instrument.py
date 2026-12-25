@@ -160,7 +160,8 @@ P3_EDITS = {
         ),
         (
             "            self._confirm_candidate(startup)",
-            """            self._confirm_candidate(startup)
+            """            evidence.before_candidate(self, change_id)
+            self._confirm_candidate(startup)
             evidence.cam_stage(self, change_id, "candidate", startup)""",
         ),
         (
@@ -196,12 +197,27 @@ P3_EDITS = {
     evidence.resources(worker, command, "new")""",
         ),
         (
+            "        cancel_stream = session.issue_cancel_copy()",
+            """        cancel_stream = session.issue_cancel_copy()
+        evidence.skew_progress(worker, command, "cancel")""",
+        ),
+        (
+            "        worker.synchronize_device()",
+            """        worker.synchronize_device()
+        evidence.skew_progress(worker, command, "synced")""",
+        ),
+        (
             '            state.stage = "prepared"',
             """            state.stage = "prepared"
             evidence.trace(command.change_id, "drained", state.connector.world_rank)""",
         ),
     ],
     WORKER + "attention_worker.py": [
+        (
+            "        self._afd_req_ids = list(scheduler_output.num_scheduled_tokens)",
+            """        evidence.arm_gather(self, scheduler_output)
+        self._afd_req_ids = list(scheduler_output.num_scheduled_tokens)""",
+        ),
         (
             "            return super().determine_available_memory()",
             """            result = super().determine_available_memory()
