@@ -69,7 +69,11 @@ def resources(worker, command, stage):
         comm = backend.get_hccl_comm_name(tp.rank_in_group, init_comm=False)
         if not comm or worker.rank != tp.rank_in_group:
             raise RuntimeError("Missing original TP communicator")
-        native.extend([id(group), comm, backend.get_hccl_comm(tp.rank_in_group)])
+        native.extend([id(group), comm])
+        # On local DP2 the handle lookup can initialize another communicator
+        # because both replicas use TP ranks 0 and 1. Only observe the name.
+        if os.environ["AFD_SWITCH_CASE"] != "p6-sp":
+            native.append(backend.get_hccl_comm(tp.rank_in_group))
     trace(
         command.change_id,
         stage,

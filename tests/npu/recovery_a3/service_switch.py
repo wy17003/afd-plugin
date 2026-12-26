@@ -93,21 +93,27 @@ async def wait_progress(change, attention_ranks, events, tasks):
     deadline = time.monotonic() + GATE_TIMEOUT
     expected = set(range(attention_ranks))
     while True:
-        for task in tasks:
-            if task.done():
-                task.result()
-                raise AssertionError("Traffic stopped before F1 joined the retry")
         # Workers append concurrently. Only consume newline-terminated records.
         prepared = {}
+        stopped = None
         for line in (RESULTS / "stages.jsonl").read_bytes().split(b"\n")[:-1]:
             row = json.loads(line)
             if row["change"] != change:
                 continue
-            if row["stage"] in ("closed", "failed"):
-                raise AssertionError(f"Premature retry termination: {row}")
+            if row["stage"] in ("closed", "failed") and stopped is None:
+                stopped = f"{row['service']} {row['stage']}"
             if row["stage"] == "prepare" and row["service"] in ATTENTION:
                 prepared[row["rank"]] = row["ns"]
         missing_ranks = sorted(expected - prepared.keys())
+        for task in tasks:
+            if task.done():
+                task.result()
+                stopped = stopped or "traffic stopped"
+        if stopped:
+            raise AssertionError(
+                f"{change}: {stopped} before F1 submission; "
+                f"missing Attention prepare ranks: {missing_ranks}"
+            )
         missing = [f"rank {rank} prepare" for rank in missing_ranks]
         since = max(prepared.values(), default=0)
         for name, traffic in events.items():

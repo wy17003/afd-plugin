@@ -13,7 +13,19 @@ overlay=()
 online_code=(afd_plugin/connectors/npu/async_cam.py afd_plugin/connectors/npu/async_cam_runtime/async_cam_session.py)
 if [[ "$image_rev" != "$REV" ]]; then
     exclusions=(':!tests/npu/recovery_a3' ':!tests/npu/README.md')
-    if [[ "$image_rev" == 4bd930e5325a9b2a6429e76c411e136b8717c5af ]]; then
+    if [[ "$image_rev" == d133178eb53495cdd3dd57c614885905c8a9840c ]]; then
+        [[ "$image_id" == sha256:d4fad10ff9550789b210d0860a0673f8d5663844bd76897ce7248bc70b1a31c7 ]] || {
+            echo "不是首轮 P6 镜像，请使用当前提交重新构建。" >&2
+            exit 2
+        }
+        for case_id in "${@:-}"; do
+            [[ "$case_id" == p6-* || "$case_id" == preflight-w8a8 ]] || {
+                echo "首轮 P6 镜像仅用于 P6 场景及 W8A8 预检" >&2
+                exit 2
+            }
+        done
+        exclusions=(':!tests/npu/recovery_a3')
+    elif [[ "$image_rev" == 4bd930e5325a9b2a6429e76c411e136b8717c5af ]]; then
         [[ "$image_id" == sha256:15453f04a1af0af7f4c4af26e09a93123376642053e4237d9ee3a46fa81eb9cb ]] || {
             echo "不是首轮 P3 镜像，请使用当前提交重新构建。" >&2
             exit 2

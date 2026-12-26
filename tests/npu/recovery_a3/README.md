@@ -1,6 +1,6 @@
 # A3 P6：已有执行能力在线切换和 MegaPull 建连探针
 
-使用当前测试提交完整构建，沿用 P5 的固定版本基础镜像、网卡及服务器目录。
+使用当前测试提交完整构建，或按下方说明复用首轮 P6 镜像。沿用 P5 的固定版本基础镜像、网卡及服务器目录。
 先核对空闲显存，按实际设备修改下方编号。服务用例每项独立容器，首个失败即停。
 保留失败目录，重跑使用新的 OUT。W8A8 需十张 DIE 和独立权重。
 
@@ -9,7 +9,7 @@ cd /home/cyz/afd-plugin-a3-step21/
 git log -3 --oneline
 export BASE=afd-a3:recovery-pinned IMAGE="afd-a3:recovery-$(git rev-parse --short=12 HEAD)"
 export MODEL=/home/cyz/DeepSeek-V4-Flash-w4a8-mtp IFACE=eth0
-export W8A8_MODEL=/new_data/weight/DeepSeek-V4-Flash-w8a8
+export W8A8_MODEL=/new_data/weight/DeepSeek-V4-Flash-w8a8-mtp
 export TP1_DIES=8,9,10,11,12,13 TP2_DIES=8,9,10,11,12,13,14,15
 export W8A8_DIES=6,7,8,9,10,11,12,13,14,15
 export OUT="$PWD/afd-results/$(git rev-parse --short HEAD)-p6-$(date +%Y%m%d-%H%M%S)"
@@ -18,6 +18,16 @@ npu-smi info
 bash "$A3/build.sh" && bash "$A3/run.sh" p6-tp4
 bash "$A3/run.sh" preflight-w8a8 p6-w8a8
 bash "$A3/run.sh" p6-dbo p6-sp p6-async p6-dbo-async
+```
+
+首轮 P6 补测：保留上方环境设置，使用新 OUT，将构建及运行命令替换为以下命令。
+启动器核对首轮镜像 ID、完整 revision 和 Git 差异；仅验证目录变化时只读挂载该目录。
+W8A8 沿用带 `-mtp` 后缀的权重目录，不启用投机解码。
+
+```bash
+export IMAGE=sha256:d4fad10ff9550789b210d0860a0673f8d5663844bd76897ce7248bc70b1a31c7
+bash "$A3/run.sh" p6-sp p6-async p6-dbo-async
+bash "$A3/run.sh" preflight-w8a8 p6-w8a8
 ```
 
 ## P6.1～P6.2 服务矩阵
@@ -42,6 +52,7 @@ bash "$A3/run.sh" p6-dbo p6-sp p6-async p6-dbo-async
 - 冷启动与切换后的 `features.json`、`replays.json`：FFN 实际执行精度与 replay，
   A 业务批次、图 replay、同批次两路 DBO hook 和 receive，或 SP 非空本地行数。
   SP 要求至少同一个 DP 副本的两个 TP rank 命中；候选确认、排空及安装仍覆盖全部 rank。
+  SP 比对原生组对象、已有通信名、模型及权重地址摘要；不查询可能触发额外建连的 HCCL 句柄。
 - 异步调度按 EngineCore PID 和本地代次匹配未完成 Future 涉及的多个请求，
   不要求多个 batch 同时在途。DBO 和异步调度还检查健康 A 在在线准备期间的命中。
   多长流场景以主流计时，额外长流也要在关闭准入后中止并收到 DONE。
