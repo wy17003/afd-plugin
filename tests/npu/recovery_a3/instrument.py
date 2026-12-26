@@ -247,21 +247,76 @@ P3_EDITS = {
 }
 
 
+P5_EDITS = {
+    WORKER + "attention_worker.py": EDITS[WORKER + "attention_worker.py"],
+    WORKER + "attention_model_runner_v2.py": EDITS[
+        WORKER + "attention_model_runner_v2.py"
+    ],
+    WORKER + "async_ffn_model_runner.py": [
+        (
+            "        self._capture_graph()",
+            """        evidence.before_capture(self)
+        self._capture_graph()
+        evidence.captured(self)""",
+        ),
+        (
+            "        self._graph_pending = False",
+            """        if self._graph_replay_count:
+            evidence.emit(self.connector, "ffn_replay")
+        self._graph_pending = False""",
+        ),
+    ],
+    "connectors/npu/async_cam.py": [
+        (
+            "                        self._retire_graph(release_graph, deadline)",
+            """                        self._retire_graph(release_graph, deadline)
+                        evidence.cam_stage(self, change_id, "graph_released")""",
+        ),
+        (
+            "                startup.confirm_retirement(previous, deadline)",
+            """                evidence.cam_stage(self, change_id, "quiescent_begin")
+                startup.confirm_retirement(previous, deadline)""",
+        ),
+        (
+            "        except CandidatePlanRejectedError:",
+            """        except CandidatePlanRejectedError:
+            self._a3_rejected = True""",
+        ),
+    ],
+    WORKER + "recovery.py": [
+        (
+            "            ).recover_afd_graph()",
+            """            ).recover_afd_graph()
+            evidence.cam_stage(state.connector, change_id, "a_recaptured")""",
+        ),
+        (
+            "worker.model_runner).verify_afd_graph()",
+            """worker.model_runner).verify_afd_graph()
+        evidence.cam_stage(state.connector, command.change_id, "a_verified")""",
+        ),
+    ],
+}
+
+
 def main():
     if sys.argv[1:2] not in (["--check"], ["--container"]) or sys.argv[2:] not in (
         [],
         ["--shutdown"],
         ["--p3"],
+        ["--p5"],
     ):
-        sys.exit("需要 --check 或 --container，可选 --shutdown")
+        sys.exit("需要 --check 或 --container，可选 --shutdown、--p3 或 --p5")
     install = sys.argv[1] == "--container"
     if install and (
         Path.cwd() != Path("/opt/afd-plugin") or not Path("/.dockerenv").exists()
     ):
         sys.exit("仅容器内可注入")
     edits_by_file = SHUTDOWN_EDITS if "--shutdown" in sys.argv else EDITS
-    if "--p3" in sys.argv:
-        edits_by_file = P3_EDITS
+    if "--p3" in sys.argv or "--p5" in sys.argv:
+        edits_by_file = P3_EDITS.copy()
+        if "--p5" in sys.argv:
+            for file, edits in P5_EDITS.items():
+                edits_by_file[file] = [*edits_by_file.get(file, []), *edits]
     for file, edits in edits_by_file.items():
         path = Path("afd_plugin") / file
         source = path.read_text(encoding="utf-8")

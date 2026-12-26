@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""P3/P4: exercise the four-service API with client and per-rank timestamps."""
+"""P3–P5: exercise the four-service API with client and per-rank timestamps."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ import httpx
 
 from tests.e2e.environment import parse_case_environment
 from tests.e2e.recovery import cases
-from tests.e2e.recovery.cases import Stage, execute
+from tests.e2e.recovery.cases import DECODE, Stage, execute
 from tests.e2e.recovery.config import Profile
 from tests.e2e.recovery.recovery import (
     REQUEST,
@@ -42,6 +42,12 @@ ROUNDS = {
     "p4-t4": ((),),
     "p4-t5": (),  # Failure isolation after the real cold baseline.
     "p4-seq": ((), ("A1",), ("F1",)),
+    "p5-g1": ((),),
+    "p5-g2": (("A1",),),
+    "p5-g3": (("A1",),),
+    "p5-g4": (("F1",),),
+    "p5-g5": ((),),
+    "p5-g6": (),
 }
 SAMPLE_INTERVAL = 0.05
 MS = 1_000_000
@@ -51,6 +57,17 @@ ATTENTION = ("A0", "A1")
 SKEW = RESULTS / "skew"
 GATE_TIMEOUT = 45
 FAILURE_TIMEOUT = 60
+
+
+def switch_profile(name):
+    if not name.startswith("p5-"):
+        return Profile(name, tp=2 if name.startswith("p4-") else 1)
+    return Profile(
+        name,
+        tp=1 if name in ("p5-g1", "p5-g2") else 2,
+        attention_graph=None if name == "p5-g1" else DECODE,
+        ffn_graph=name != "p5-g2",
+    )
 
 
 async def wait_retry_progress(change, attention_ranks, events, tasks):
@@ -204,11 +221,91 @@ async def sample(client, url, token, events):
             await asyncio.sleep(SAMPLE_INTERVAL)
 
 
-def summarize(path, changes, events, before, start, ready, pause, profile):
-    rows = [
+def traces():
+    return [
         json.loads(line) for line in (RESULTS / "stages.jsonl").read_text().splitlines()
     ]
-    rows = [row for row in rows if row["change"] in changes]
+
+
+def graph_ranks(profile):
+    a = set(range(profile.attention_ranks)) if profile.attention_graph else set()
+    f = (
+        {profile.attention_ranks + i for i in range(profile.ffn_ranks)}
+        if profile.ffn_graph
+        else set()
+    )
+    return a, f
+
+
+def check_replays(profile, path, epoch):
+    # Attention markers come from request batches only. FULL FFN completion
+    # includes startup traffic and cannot identify an individual request.
+    rows = [
+        row
+        for row in traces()
+        if row["stage"] in ("target_replay", "ffn_replay")
+        and (row["change"] == "cold" if epoch is None else row["epoch"] == epoch)
+    ]
+    save(path / "replays.json", rows)
+    a, f = graph_ranks(profile)
+    if len({row["epoch"] for row in rows}) != 1:
+        raise AssertionError("Expected a single active graph epoch")
+    for stage, expected in (("target_replay", a), ("ffn_replay", f)):
+        if {row["rank"] for row in rows if row["stage"] == stage} != expected:
+            raise AssertionError(f"Missing or unexpected {stage}: {rows}")
+    return rows[0]["epoch"]
+
+
+def check_graph_switch(profile, rows, survivors, *, failed=False):
+    a, f = graph_ranks(profile)
+
+    def stamps(stage, expected):
+        found = [r for r in rows if r["stage"] == stage]
+        times = {r["rank"]: r["ns"] for r in found}
+        if len(found) != len(expected) or times.keys() != expected:
+            raise AssertionError(f"Missing or duplicate {stage}: {found}")
+        return times
+
+    ranks = set(range(profile.attention_ranks + profile.ffn_ranks))
+    candidates = stamps("candidate", ranks)
+    drains = stamps("drained", survivors)
+    releases = stamps("graph_released", survivors & (a | f))
+    votes = stamps("quiescent_begin", survivors)
+    installs = stamps("installed", ranks)
+    for rank, released in releases.items():
+        if not max(drains[rank], candidates[rank]) < released < votes[rank]:
+            raise AssertionError(f"Unsafe graph retirement on rank {rank}")
+    if max(votes.values()) > min(installs.values()):
+        raise AssertionError("Installed before old graph retirement")
+    if failed:
+        return
+    if profile.name == "p5-g1":
+        stamps("idle_receiver", f)
+    elif profile.name != "p5-g4":
+        old = {r["epoch"] for r in rows if r["stage"] == "prepare"}
+        closed = {r["service"]: r["ns"] for r in rows if r["stage"] == "closed"}
+        live = {
+            r["rank"]
+            for r in rows
+            if r["stage"] == "target_replay"
+            and r["epoch"] in old
+            and r["ns"] < closed[r["service"]]
+        }
+        if live != survivors & a:
+            raise AssertionError(f"Missing online Attention graph replay: {live}")
+    captured = stamps("f_captured", f)
+    recaptured = stamps("a_recaptured", survivors & a)
+    verified = stamps("a_verified", a)
+    if any(t <= installs[r] for r, t in (captured | recaptured).items()):
+        raise AssertionError("Capture before installation")
+    if any(t <= max(captured.values(), default=0) for t in recaptured.values()):
+        raise AssertionError("Attention recaptured before FFN")
+    if any(verified[r] <= t for r, t in recaptured.items()):
+        raise AssertionError("Replay verification before recapture")
+
+
+def summarize(path, changes, events, before, start, ready, pause, profile):
+    rows = [row for row in traces() if row["change"] in changes]
     save(path / "stages.json", rows)
     current = changes[-1]
 
@@ -230,9 +327,21 @@ def summarize(path, changes, events, before, start, ready, pause, profile):
         failed = changes[0]
         if len(stage("rejected", failed)) != 1 or any(
             stage(name, failed)
-            for name in ("comm_begin", "candidate", "installed", "probe")
+            for name in (
+                "comm_begin",
+                "candidate",
+                "graph_released",
+                "installed",
+                "probe",
+            )
         ):
             raise AssertionError("Rejected attempt crossed plan boundary")
+        if profile.attention_graph:
+            resumed = {
+                r["rank"] for r in stage("rejected_replay", failed) if r["epoch"] in old
+            }
+            if not graph_ranks(profile)[0] <= resumed:
+                raise AssertionError("No old Attention replay after rejection")
     timing_errors: list[str] = []
     summary = {
         "epoch": epochs.pop(),
@@ -241,6 +350,10 @@ def summarize(path, changes, events, before, start, ready, pause, profile):
         "timing_errors": timing_errors,
     }
     retained = {r["rank"]: r for r in stage("old")}
+    if profile.attention_graph or profile.ffn_graph:
+        check_graph_switch(
+            profile, [r for r in rows if r["change"] == current], set(retained)
+        )
     summary["candidate_delta_bytes"] = {
         r["rank"]: retained[r["rank"]]["free"] - r["free"]
         for r in stage("candidate")
@@ -276,7 +389,7 @@ def summarize(path, changes, events, before, start, ready, pause, profile):
             ]
             if attempts != [stop]:
                 raise AssertionError(f"{name}: expected one {action} on {stop}")
-    for service, traffic in events.items():
+    for service in ATTENTION:
         if service not in before:
             continue
 
@@ -287,6 +400,12 @@ def summarize(path, changes, events, before, start, ready, pause, profile):
             return timestamp
 
         close, opened = one("closed", stop), one("ready")
+        if profile.name == "p5-g1":
+            if not one("candidate") < close < opened:
+                raise AssertionError(f"{service}: invalid idle cutover")
+            summary[service] = dict(admission_ms=(opened - close) / MS)
+            continue
+        traffic = events[service]
         tokens = traffic["tokens"]
         probes = traffic["samples"]
         old_tokens = [t for t in tokens if t < close]
@@ -353,18 +472,21 @@ class SwitchServices(Services):
 
     async def answers(self, client, path):
         answers = await super().answers(client, path)
+        graph = self.profile.attention_graph or self.profile.ffn_graph
         if path.name == "cold":
             self.baseline = answers
             self.first_token = {
                 name: values[0][1][0] for name, values in answers.items()
             }
-            self.epoch = None
+            self.epoch = check_replays(self.profile, path, None) if graph else None
         elif self.timing_errors:
             # Finish both full completions even when the timing gate failed.
             # Raising here prevents the outer E2E from comparing them itself.
             if answers != self.baseline:
                 self.timing_errors.append("Output changed after cutover")
             raise AssertionError("; ".join(self.timing_errors))
+        elif graph:
+            check_replays(self.profile, path, self.epoch)
         return answers
 
     async def submit(self, client, targets, change, pause):
@@ -408,15 +530,16 @@ class SwitchServices(Services):
         path.mkdir()
         case = self.profile.name
         pause = case == "p3-s5" or "F1" in victims
-        reject = case in ("p3-s4", "p3-s5", "p4-t4")
-        skew = self.profile.tp == 2 and "F1" in victims
+        reject = case in ("p3-s4", "p3-s5", "p4-t4", "p5-g5")
+        skew = case in ("p4-t3", "p4-seq") and "F1" in victims
         if skew:
             (RESULTS / "skew").mkdir()
         survivors = {n: ident for n, ident in before.items() if n not in victims}
+        traffic = () if case == "p5-g1" else ATTENTION
         events: dict[str, dict] = {
-            name: dict(tokens=[], samples=[]) for name in ATTENTION
+            name: dict(tokens=[], samples=[]) for name in traffic
         }
-        first = {name: asyncio.Event() for name in ATTENTION}
+        first = {name: asyncio.Event() for name in traffic}
         streams = {
             name: asyncio.create_task(
                 stream(
@@ -427,7 +550,7 @@ class SwitchServices(Services):
                     events[name],
                 )
             )
-            for name in ATTENTION
+            for name in traffic
         }
         tasks = list(streams.values())
         attempts = {}
@@ -468,7 +591,7 @@ class SwitchServices(Services):
                     save(path / "attempts.json", attempts)
                     if reject and attempt == 0:
                         (RESULTS / f"reject-{change}").touch()
-                    if case == "p4-t4" and attempt == 1:
+                    if case in ("p4-t4", "p5-g5") and attempt == 1:
                         # The retry can otherwise finish inside one sampling cycle.
                         early = {k: v for k, v in targets.items() if k != "F1"}
                         await self.submit(client, early, change, pause)
@@ -479,7 +602,7 @@ class SwitchServices(Services):
                     else:
                         await self.submit(client, targets, change, pause)
                     if attempt == 0:
-                        for name in ATTENTION:
+                        for name in traffic:
                             if name in survivors:
                                 tasks.append(
                                     asyncio.create_task(
@@ -589,17 +712,25 @@ async def isolate(stage, services, record):
                 )
                 if conflict.status_code != 409:
                     raise AssertionError(f"{name} allowed an unsafe retry")
-    rows = [
-        json.loads(line) for line in (RESULTS / "stages.jsonl").read_text().splitlines()
-    ]
-    rows = [r for r in rows if r["change"] == change]
+    rows = [r for r in traces() if r["change"] == change]
     save(path / "stages.json", rows)
     expected = list(range(stage.profile.attention_ranks + stage.profile.ffn_ranks))
-    injected = [r for r in rows if r["stage"] == "injected"]
+    recapture = stage.profile.name == "p5-g6"
+    if recapture:
+        check_graph_switch(stage.profile, rows, set(expected), failed=True)
+        victim = "F1"
+        rank = stage.profile.attention_ranks + stage.profile.ffn_ranks // 2
+        injection = "recapture_injected"
+        forbidden = ("a_recaptured", "a_verified", "probe", "ready")
+    else:
+        victim, rank = "A0", 1
+        injection = "injected"
+        forbidden = ("candidate", "installed", "probe", "ready")
+    injected = [r for r in rows if r["stage"] == injection]
     if (
-        [(r["service"], r["rank"]) for r in injected] != [("A0", 1)]
-        or injected[0]["pid"] not in before["A0"]["workers"]
-        or any(r["stage"] in ("candidate", "installed", "probe", "ready") for r in rows)
+        [(r["service"], r["rank"]) for r in injected] != [(victim, rank)]
+        or injected[0]["pid"] not in before[victim]["workers"]
+        or any(r["stage"] in forbidden for r in rows)
         or sorted(r["service"] for r in rows if r["stage"] == "cancel")
         != sorted(targets)
         or sorted(r["rank"] for r in rows if r["stage"] == "drained") != expected
@@ -612,10 +743,12 @@ async def isolate(stage, services, record):
 
 if __name__ == "__main__":
     scenario, env, preview = parse_case_environment(tuple(ROUNDS))
-    profile = Profile(scenario, tp=2 if scenario.startswith("p4-") else 1)
+    profile = switch_profile(scenario)
     stage = Stage(profile, ROUNDS[scenario])
     with (
         patch.object(cases, "Services", SwitchServices),
-        patch.object(cases, "execute", isolate if scenario == "p4-t5" else execute),
+        patch.object(
+            cases, "execute", isolate if scenario in ("p4-t5", "p5-g6") else execute
+        ),
     ):
         cases.run(scenario, (stage,), env, preview)

@@ -1,4 +1,54 @@
-# A3 AsyncPush：P4 TP2 Eager 异步建连与切换
+# A3 AsyncPush：P5 图模式异步建连与切换
+
+使用当前测试提交完整构建，不能复用 P4 镜像。沿用原 A3 服务器、固定基础镜像、
+DeepSeek-V4-Flash ModelSlim W4A8 权重。先检查所选 DIE 的空闲显存。
+G1、G2 使用六张 DIE，G3～G6 使用八张。F0、F1 各两张，TP1 + EP4。
+各场景独立容器，批内首个失败即停。先验证两种独立模式，再运行 TP2 双图。
+
+```bash
+cd /home/cyz/afd-plugin-a3-step21/
+git log -3 --oneline
+export BASE=afd-a3:recovery-pinned IMAGE="afd-a3:recovery-$(git rev-parse --short=12 HEAD)"
+export MODEL=/home/cyz/DeepSeek-V4-Flash-w4a8-mtp IFACE=eth0
+export TP1_DIES=8,9,10,11,12,13 TP2_DIES=8,9,10,11,12,13,14,15
+export OUT="$PWD/afd-results/$(git rev-parse --short HEAD)-p5-$(date +%Y%m%d-%H%M%S)"
+A3=tests/npu/recovery_a3
+npu-smi info
+bash "$A3/build.sh" && bash "$A3/run.sh" p5-g1 p5-g2
+```
+
+前两项通过后，沿用同一环境和输出目录：
+
+```bash
+bash "$A3/run.sh" p5-g3 p5-g4 p5-g5 p5-g6
+tar -czf "$OUT.tar.gz" -C "$OUT" .
+```
+
+| 场景 | Attention | FFN | pause | 触发和预期 |
+| --- | --- | --- | --- | --- |
+| p5-g1 | TP1 Eager | FULL | false | 冷启动基线结束后不再发推理请求，旧 F 接收有待完成 replay 时换组，恢复后验证输出 |
+| p5-g2 | TP1 FULL_DECODE_ONLY | Eager | false | 带载替换 A1，A0 旧图持续推理，只有存活图端释放旧图 |
+| p5-g3 | TP2 FULL_DECODE_ONLY | FULL | false | 带载替换整个 A1，A0 两个 rank 保持旧图 replay，F 先捕图、A 后重捕 |
+| p5-g4 | TP2 FULL_DECODE_ONLY | FULL | true | 在途替换 F1，立即暂停，排空后准备。只验证服务恢复，不注入 TP 延迟 |
+| p5-g5 | TP2 FULL_DECODE_ONLY | FULL | false | F1 拒绝建组前计划，旧图继续 replay，沿用 T4 的进展判据放行新 UUID 和 Store 重试 |
+| p5-g6 | TP2 FULL_DECODE_ONLY | FULL | false | 冷启动基线后换组，配对预热完成时在 F1 首个 rank 重捕入口抛错，四端隔离，不进入 probe |
+
+检查每项 `exit-code=0`、`check/run.json` 中 `acceptance_passed=true`，清理记录无强杀或错误。
+检查 `check/<场景>/` 内的证据：
+
+- G1～G5 比较冷启动和切换后的双 A 完整输出（批量 1、2、4）。`replays.json` 校验
+  各图端 rank 的真实 replay 和对应 epoch。A 只计业务批次，另有 `a_verified`
+  记录恢复时的原生 decode 验证；F 计实际完成的 replay 批次，可能包含启动流量。
+- `stages.json` 检查旧执行排空、候选确认、旧图释放、进入 quiescent、安装与重捕。
+  替代实例没有旧图。G1 的 `idle_receiver` 是主机侧待完成状态，不是设备时间线。
+  G2、G3、G5 还要求准备期间每个健康 A rank 有旧图业务 replay。
+- G2～G5 沿用下方 P4、P3 的准入和流量判据。G1 没有在途请求，按 Manager 事件记录暂停。
+  `metrics.json` 记录实测暂停和候选内存快照，不把约 20 秒作为通过门槛。
+- G6 检查 `isolation/stages.json`。所有 rank 已排空并安装新组，只有指定 F rank 注入。
+  60 秒内四端 failed、双 A 返回 503，旧 UUID 重放仍为 failed，新 UUID 被拒绝。
+  不要求失败后继续推理。失败时保留原目录、各服务日志及 `stages.jsonl`，重跑使用新 OUT。
+
+## P4 TP2 Eager 异步建连与切换
 
 P4 需要当前测试提交的完整镜像，不复用 P3 镜像。沿用固定版本基础镜像、
 DeepSeek-V4-Flash ModelSlim W4A8 和原服务器目录。先检查八张 DIE 均空闲。

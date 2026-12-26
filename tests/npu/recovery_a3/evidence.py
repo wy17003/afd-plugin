@@ -49,6 +49,14 @@ def resources(worker, command, stage):
     from vllm.distributed.parallel_state import get_tp_group, get_world_group
 
     runner = worker.model_runner
+    if (
+        stage == "old"
+        and os.environ["AFD_SWITCH_CASE"] == "p5-g1"
+        and worker.afd_expected_role == "ffn"
+    ):
+        if not (runner._service_announced and runner._graph_pending):
+            raise RuntimeError("Missing idle FULL receiver during preparation")
+        cam_stage(runner.connector, command.change_id, "idle_receiver")
     model = runner.get_model()
     addresses = [p.data_ptr() for p in model.parameters()]
     if not addresses:
@@ -75,6 +83,8 @@ def resources(worker, command, stage):
 def candidate_plan(cam, change):
     plan = cam.graph_startup.plan
     trace(change, "prepare", cam.world_rank, cam.graph_startup.session_epoch)
+    cam._a3_attempt = change
+    cam._a3_rejected = False
     if (
         cam.world_rank == cam.attn_size + cam.ffn_size // 2
         and Path(f"/results/reject-{change}").exists()
@@ -82,6 +92,27 @@ def candidate_plan(cam, change):
         trace(change, "rejected", cam.world_rank)
         return replace(plan, executor_error="F1 rejected candidate")
     return plan
+
+
+def before_capture(runner):
+    # All ranks have finished paired warmup. Fail on a TP1 FFN worker before
+    # native capture so no Attention TP peer is stranded in a collective.
+    command = runner.afd_recovery.command
+    cam = runner.connector
+    if (
+        command is not None
+        and os.environ["AFD_SWITCH_CASE"] == "p5-g6"
+        and cam.world_rank == cam.attn_size + cam.ffn_size // 2
+    ):
+        cam_stage(cam, command.change_id, "recapture_injected")
+        raise RuntimeError("P5 injected FFN recapture failure")
+
+
+def captured(runner):
+    state = runner.afd_recovery
+    change = state.command.change_id if state.command else state.replacement
+    if change:
+        cam_stage(runner.connector, change, "f_captured")
 
 
 def hold_before_cs(cam, header):
@@ -203,6 +234,19 @@ def report(owner, epoch, rank, feature, detail=""):
 
 
 def emit(connector, feature, detail=""):
+    if os.environ.get("AFD_SWITCH_CASE", "").startswith("p5-"):
+        if feature in ("target_replay", "ffn_replay"):
+            change = vars(connector).get("_a3_attempt", connector.afd_config.change_id)
+            rejected = vars(connector).get("_a3_rejected", False)
+            key = (change, connector.graph_startup.session_epoch, rejected)
+            if vars(connector).get("_a3_replay") != key:
+                connector._a3_replay = key
+                cam_stage(
+                    connector,
+                    change or "cold",
+                    "rejected_replay" if rejected else feature,
+                )
+        return
     report(
         connector,
         connector.graph_startup.session_epoch,

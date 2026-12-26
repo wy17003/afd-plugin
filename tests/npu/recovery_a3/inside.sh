@@ -39,9 +39,11 @@ if len(cases) != 8 or any(case.find("skipped") is not None for case in cases):
 PY
 fi
 case "$1" in
-  p3-s[1-6]|p4-t[1-5]|p4-seq)
+  p3-s[1-6]|p4-t[1-5]|p4-seq|p5-g[1-6])
     python tests/npu/recovery_a3/preflight.py
-    python tests/npu/recovery_a3/instrument.py --container --p3
+    probes=--p3
+    if [[ "$1" == p5-* ]]; then probes=--p5; fi
+    python tests/npu/recovery_a3/instrument.py --container "$probes"
     export AFD_SWITCH_CASE="$1"
     exec python -m tests.npu.recovery_a3.service_switch --scenario "$1" --model /model \
       --device-backend npu --devices "$AFD_E2E_DEVICES" --afd-host "$HCCL_IF_IP" \
