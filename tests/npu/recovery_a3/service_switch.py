@@ -53,6 +53,46 @@ GATE_TIMEOUT = 45
 FAILURE_TIMEOUT = 60
 
 
+async def wait_retry_progress(change, attention_ranks, events, tasks):
+    """Hold back F1 until both A services make progress on this retry."""
+    deadline = time.monotonic() + GATE_TIMEOUT
+    expected = set(range(attention_ranks))
+    while True:
+        for task in tasks:
+            if task.done():
+                task.result()
+                raise AssertionError("Traffic stopped before F1 joined the retry")
+        # Workers append concurrently. Only consume newline-terminated records.
+        prepared = {}
+        for line in (RESULTS / "stages.jsonl").read_bytes().split(b"\n")[:-1]:
+            row = json.loads(line)
+            if row["change"] != change:
+                continue
+            if row["stage"] in ("closed", "failed"):
+                raise AssertionError(f"Premature retry termination: {row}")
+            if row["stage"] == "prepare" and row["service"] in ATTENTION:
+                prepared[row["rank"]] = row["ns"]
+        missing_ranks = sorted(expected - prepared.keys())
+        missing = [f"rank {rank} prepare" for rank in missing_ranks]
+        since = max(prepared.values(), default=0)
+        for name in ATTENTION:
+            traffic = events[name]
+            if any(status != "ok" for _, _, status in traffic["samples"]):
+                raise AssertionError(f"{name}: early abort or rejection before F1")
+            if missing_ranks:
+                continue
+            if not traffic["tokens"] or traffic["tokens"][-1] <= since:
+                missing.append(f"{name} SSE")
+            if not traffic["samples"] or traffic["samples"][-1][0] <= since:
+                missing.append(f"{name} short completion")
+        if not missing:
+            print(f"{change}: both A services progressed; submitting F1", flush=True)
+            return
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"{change}: waiting for {missing} before F1")
+        await asyncio.sleep(SAMPLE_INTERVAL)
+
+
 async def wait_skew(before):
     async with asyncio.timeout(GATE_TIMEOUT):
         while not all(
@@ -428,7 +468,16 @@ class SwitchServices(Services):
                     save(path / "attempts.json", attempts)
                     if reject and attempt == 0:
                         (RESULTS / f"reject-{change}").touch()
-                    await self.submit(client, targets, change, pause)
+                    if case == "p4-t4" and attempt == 1:
+                        # The retry can otherwise finish inside one sampling cycle.
+                        early = {k: v for k, v in targets.items() if k != "F1"}
+                        await self.submit(client, early, change, pause)
+                        await wait_retry_progress(
+                            change, self.profile.attention_ranks, events, tasks
+                        )
+                        await self.submit(client, {"F1": targets["F1"]}, change, pause)
+                    else:
+                        await self.submit(client, targets, change, pause)
                     if attempt == 0:
                         for name in ATTENTION:
                             if name in survivors:
