@@ -311,6 +311,7 @@ def test_eager_ffn_cannot_bypass_graph_contract(wire, quantization, reason):
 @pytest.mark.parametrize(
     ("tp", "quants", "error"),
     [
+        (2, ("W4A8", "W4A8"), None),
         (2, ("W8A8", "W8A8"), None),
         (2, ("W8A8", "W4A8"), "homogeneous"),
         (2, ("unknown", "unknown"), "homogeneous"),
@@ -323,12 +324,15 @@ def test_graph_recovery_checks_loaded_ffn_precision_on_every_rank(tp, quants, er
     for owner in owners:
         owner.recovery = owner.graph_recovery = True
         owner.attention_tp = tp
+        owner.online_capable = tp == 2
     plans = [None] * tp + [full_plan(quantization=q) for q in quants]
     errors = negotiate(owners, plans, ["push"] * len(owners))
     if error:
         assert all(error in str(exc) for exc in errors)
     else:
         assert not any(errors)
+        expected = tp == 2 and quants == ("W4A8", "W4A8")
+        assert all(owner.online_capable is expected for owner in owners)
 
 
 def test_whole_world_agrees_before_service_readiness():

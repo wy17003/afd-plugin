@@ -448,12 +448,22 @@ def test_online_candidate_waits_for_old_writers_before_activation(push_world):
 
 
 @pytest.mark.parametrize(
-    ("tp", "victim", "pause"), [(1, 1, False), (1, 3, True), (2, 3, True)]
+    ("tp", "victim", "pause", "graph_role", "released"),
+    [
+        (1, 1, False, None, []),
+        (1, 3, True, None, []),
+        (2, 3, True, None, []),
+        (1, 1, False, "attention", [0]),
+        (1, 1, False, "ffn", [2, 3]),
+        (2, 3, True, "both", [0, 1, 2]),
+    ],
 )
 def test_replacement_joins_candidate_in_normal_startup(
-    monkeypatch, cam, tp, victim, pause
+    monkeypatch, cam, tp, victim, pause, graph_role, released
 ):
-    world = RecoveryTestWorld(monkeypatch, cam.connector_module, tp=tp)
+    world = RecoveryTestWorld(
+        monkeypatch, cam.connector_module, tp=tp, graph_role=graph_role
+    )
     assert all(member.graph_startup.online_capable for member in world.members)
     change = str(uuid4())
     deadline = monotonic() + 5
@@ -462,8 +472,16 @@ def test_replacement_joins_candidate_in_normal_startup(
     initial = replacement.ffn_session()
 
     def switch(member):
+        def release():
+            store = world.stores[f"afd_async_cam_{change}"]
+            prefix = "ffn_graph/" + store.get("ffn_graph/nonce").decode()
+            assert store.check([f"{prefix}/candidate/{i}" for i in range(4)])
+            assert not store.check([f"{prefix}/quiescent/{member.world_rank}"])
+            assert not world.torch.destroyed
+            world.retired_graphs.append(member.world_rank)
+
         if member is replacement:
-            member.init_afd_connector()
+            world.start(member)
         else:
             old = member.ffn_session()
             if pause:
@@ -473,23 +491,61 @@ def test_replacement_joins_candidate_in_normal_startup(
             if not pause:
                 old.stop_submitting()
                 old.issue_cancel_copy()
-            member.activate_online_session(change)
+            member.activate_online_session(change, release_graph=release)
+            world.serve(member)
         return member.verify_session(change, deadline)
 
     assert all(world.run(switch))
+    assert sorted(world.retired_graphs) == released
+    if graph_role:
+        for member in world.members:
+            member.commit_graph_startup()
     assert replacement.ffn_session() is initial
     assert len({m.graph_startup.session_epoch for m in world.members}) == 1
     assert len(world.torch.destroyed) == 3
 
 
-def test_collective_plan_rejection_preserves_active_group_for_fresh_attempt(push_world):
-    world = push_world
+def test_graph_release_failure_prevents_peer_retirement(monkeypatch, cam):
+    world = RecoveryTestWorld(
+        monkeypatch, cam.connector_module, graph_role="both", tp=2
+    )
+    change = str(uuid4())
+    deadline = monotonic() + 5
+    world.run(
+        lambda member: member.prepare_online_session(change, "fresh", 1234, deadline)
+    )
+    store = world.stores[f"afd_async_cam_{change}"]
+    prefix = "ffn_graph/" + store.get("ffn_graph/nonce").decode()
+
+    def activate(member):
+        def release():
+            if member.world_rank == 1:
+                raise RuntimeError("graph reset failed")
+
+        session = member.ffn_session()
+        session.stop_submitting()
+        session.issue_cancel_copy()
+        with pytest.raises(RuntimeError, match="graph reset failed"):
+            member.activate_online_session(change, release_graph=release)
+
+    world.run(activate)
+    assert not store.check([f"{prefix}/quiescent/1"])
+    assert not world.torch.destroyed
+
+
+@pytest.mark.parametrize("graph_role", [None, "both"])
+def test_collective_plan_rejection_preserves_active_group_for_fresh_attempt(
+    monkeypatch, cam, graph_role
+):
+    world = RecoveryTestWorld(monkeypatch, cam.connector_module, graph_role=graph_role)
     change = str(uuid4())
     deadline = monotonic() + 5
     previous = [member.cam_pg for member in world.members]
     ffn = world.members[-1]
     valid = ffn.graph_startup.plan
-    ffn.graph_startup.plan = replace(valid, executor_error="unsupported weights")
+    ffn.graph_startup.plan = replace(
+        valid, executor_error="unsupported weights", quantization=None
+    )
 
     def reject(member):
         with pytest.raises(async_cam_startup.CandidatePlanRejectedError):

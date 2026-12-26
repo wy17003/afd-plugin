@@ -494,8 +494,12 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         return (
             self.tp_size in (1, 2)
             and isinstance(self._session, PushCAMSession)
-            and not self.graph_startup.graph_recovery
-            and not self.graph_startup.uses_graph
+            and (
+                not attention
+                or not self.graph_startup.graph_recovery
+                or self.vllm_config.compilation_config.cudagraph_mode.name
+                == "FULL_DECODE_ONLY"
+            )
             and (not attention or not recovery_attention_features(self.vllm_config))
             and self.vllm_config.parallel_config.distributed_executor_backend == backend
         )
@@ -569,10 +573,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 self.world_rank,
                 startup.deadline,
             )
-        if startup.pause is not None:
-            if startup.uses_graph:
-                raise ValueError("Online preparation requires eager peers")
-        elif startup.deadline is not None:
+        if startup.pause is None and startup.deadline is not None:
             # Survivors reach rebuild only after all local workers synchronized.
             # A new process has no old window; its predecessor has exited.
             previous = (
@@ -608,7 +609,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         return startup.deadline
 
     def _confirm_candidate(self, startup: AsyncCAMGraphStartup) -> None:
-        """Include replacements in the last barrier before any destructive step."""
+        """Confirm every candidate, including replacements, before CAM retirement."""
         assert startup.deadline is not None
         remaining_seconds(startup.deadline)
         startup.phase("candidate", startup.deadline)
@@ -764,7 +765,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         recovery = self._recovery
         if recovery is None or not self._supports_online():
             raise ValueError(
-                "Online preparation requires basic TP1/TP2 eager Push recovery"
+                "Online preparation requires basic TP1/TP2 AsyncPush recovery"
             )
         remaining_seconds(deadline)
         with torch.npu.stream(torch.npu.Stream(device=f"npu:{self.local_rank}")):
@@ -841,13 +842,10 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 session.initialize(f"npu:{self.local_rank}", name, online=True)
             else:
                 session.initialize(f"npu:{self.local_rank}", name)
-            if recovery.graph:
-                if release_graph is None:
-                    raise RuntimeError(
-                        "Graph retirement required before CAM retirement"
-                    )
-                remaining_seconds(deadline)
-                release_graph()
+            # Immediate-only profiles already published quiescence before
+            # joining the group. Their last release fence remains candidate.
+            if recovery.graph and not online:
+                self._retire_graph(release_graph, deadline)
             self._confirm_candidate(startup)
             with recovery.lock:
                 recovery.prepared = (startup, name)
@@ -881,15 +879,33 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         ):
             recovery.prepared[0].fail(error)
 
-    def activate_online_session(self, change_id: str) -> bool:
+    @staticmethod
+    def _retire_graph(
+        release_graph: Callable[[], None] | None, deadline: float
+    ) -> None:
+        if release_graph is None:
+            raise RuntimeError("Graph retirement required before CAM retirement")
+        remaining_seconds(deadline)
+        release_graph()
+
+    def activate_online_session(
+        self, change_id: str, *, release_graph: Callable[[], None] | None = None
+    ) -> bool:
         """Commit only after the worker joined old execution and fenced the device."""
         recovery = self._recovery
         if recovery is None:
             raise RuntimeError("CAM recovery is disabled")
-        return self._install_session(recovery, str(UUID(change_id)), online=True)
+        return self._install_session(
+            recovery, str(UUID(change_id)), online=True, release_graph=release_graph
+        )
 
     def _install_session(
-        self, recovery: _CAMRecovery, change_id: str, *, online: bool
+        self,
+        recovery: _CAMRecovery,
+        change_id: str,
+        *,
+        online: bool,
+        release_graph: Callable[[], None] | None = None,
     ) -> bool:
         with recovery.lock:
             expected = "online candidate" if online else "candidate"
@@ -915,6 +931,11 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                         or self.has_pending_attention
                     ):
                         raise RuntimeError("Online CAM session has not drained")
+                    if recovery.graph:
+                        # Only the executor may reset a drained graph. Keep its
+                        # old window live until every peer confirms this fence.
+                        startup.check_failure()
+                        self._retire_graph(release_graph, deadline)
                     previous = self.graph_startup.session_epoch
                     logger.info(
                         "AFD retirement change=%s rank=%d epoch=%d stage=prepared",

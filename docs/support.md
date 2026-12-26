@@ -54,11 +54,14 @@ ModelSlim W4A8, AsyncPush targets Attention TP1/TP2 eager or decode graphs;
 FFN independently targets eager or FULL at TP1 with EP. MegaPull recovery
 is eager TP1 on both roles. Separate experimental AsyncPush graph profiles
 admit TP4 W4A8 and TP1/TP2 W8A8 without advanced Attention features.
-Online candidate preparation with deferred cancellation targets basic eager
-Push with Attention TP1 (uni) or TP2 (local mp) and FFN TP1 (uni). The
+Online candidate preparation targets basic AsyncPush with Attention TP1
+(uni) or TP2 (local mp) and FFN TP1 (uni). The
 TP1 W4A8 service tests on `9013288` with `4bd930e` and `707e630` probes
-covered six scenarios. The shared control channel and online TP2 path await
-A3 validation. Cutover can abort active requests. Resizing and expert
+covered six scenarios. On `dd3cedb`, A3 eager tests (probes through
+`a002b6c`) covered TP1 regression, four TP2 switches including rejection
+and retry, and one expected isolation. Online W4A8 graph preparation
+(Attention decode graphs, FFN FULL or both) awaits A3 validation.
+Cutover can abort active requests. Resizing and expert
 redistribution are unsupported.
 
 Historical A3 evidence covers TP1 eager Push (`8fb1914`, `bfdcf55`), Pull

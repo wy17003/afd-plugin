@@ -110,8 +110,10 @@ after this fence fails preparation. No control thread issues a compensating coll
 Graph workers never abort streams. FFN fences each replay, drains the admitted
 prefix of its batch and joins the receiver before reporting preparation.
 A graph-capable Attention step follows the ordered path even on native eager
-fallback. The worker supplies a local graph release callback inside rebuild;
-the connector invokes it after window validation and before candidate publication.
+fallback. The worker supplies a local graph release callback inside rebuild.
+For a prepared candidate the connector invokes it after the execution fence,
+before the existing quiescence vote. Immediate-only profiles release after
+window validation and before candidate publication.
 When either role uses graphs, a new-session watcher on both roles can
 cancel blocked CAM waits on shared failure or timeout;
 it never releases resources. It exits before successful admission.
@@ -130,7 +132,7 @@ the worker synchronizes its device once. Preparation remains invalid until
 the original deadline, command, generation and session have been checked
 again. Blocking operations run outside the per-worker condition.
 
-On eligible eager Push (Attention TP1 uni or TP2 mp, FFN TP1 uni),
+On eligible Push (Attention TP1 uni or TP2 mp, FFN TP1 uni),
 the Worker owns one candidate Future separate
 from the execution fence. Preparation can precede or follow cancellation.
 Only after local execution and device synchronization may the worker discard

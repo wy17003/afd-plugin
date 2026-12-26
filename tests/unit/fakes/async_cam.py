@@ -342,7 +342,7 @@ class RecoveryTestWorld:
         self.serve(member)
 
     def serve(self, member):
-        if self.graph_role == "ffn" and member.world_rank >= 2:
+        if self.graph_role in ("ffn", "both") and member.world_rank >= 2:
             member.graph_startup.phase("warmup")
             member.graph_startup.phase("captured")
             member.graph_startup.service_ready()
@@ -368,13 +368,16 @@ class RecoveryTestWorld:
         config.scheduler_config.async_scheduling = False
         config.speculative_config = None
         role = "attention" if rank < 2 else "ffn"
-        config.model_config.enforce_eager = self.graph_role != role
+        config.model_config.enforce_eager = self.graph_role not in (role, "both")
         if self.graph_role or self.tp > 1:
             config.model_config.hf_text_config = SimpleNamespace(
                 model_type="deepseek_v4"
             )
             config.compilation_config = SimpleNamespace(
-                mode=0, cudagraph_mode=SimpleNamespace(name="FULL")
+                mode=0,
+                cudagraph_mode=SimpleNamespace(
+                    name="FULL_DECODE_ONLY" if rank < 2 else "FULL"
+                ),
             )
             config.lora_config = config.kv_transfer_config = None
             config.cache_config = SimpleNamespace(enable_prefix_caching=False)
@@ -402,7 +405,7 @@ class RecoveryTestWorld:
         member = self.module.CAMAsyncAFDConnector(0, 0, config, afd, rank % 2)
         if rank >= 2:
             member.graph_startup.plan = FFNGraphPlan(
-                requested="full" if role == self.graph_role else "eager",
+                requested="eager" if config.model_config.enforce_eager else "full",
                 signature="loaded",
                 layer_ids=(3,),
                 quantization="W4A8",

@@ -438,27 +438,24 @@ def rebuild_afd_group(
         if state.connector.ffn_session() is not state.session:
             raise RuntimeError("prepared AFD session has changed")
         command.remaining()
+        release_graph = None
+        if state.graph:
+            runner = cast(
+                "AFDNPUAttentionModelRunnerV2 | AsyncNPUFFNModelRunner",
+                worker.model_runner,
+            )
+            release_graph = runner.release_afd_graph
         if state.candidate is not None:
             attempt, future = state.candidate
             if attempt != command or not future.done() or future.result()[1] <= 0:
                 raise RuntimeError("No matching prepared CAM candidate")
             rebuilt = cast(
                 "CAMAsyncAFDConnector", state.connector
-            ).activate_online_session(change_id)
-        elif state.graph:
-            runner = cast(
-                "AFDNPUAttentionModelRunnerV2 | AsyncNPUFFNModelRunner",
-                worker.model_runner,
-            )
-            rebuilt = state.connector.rebuild_session(
-                change_id,
-                host,
-                port,
-                deadline,
-                release_graph=runner.release_afd_graph,
-            )
+            ).activate_online_session(change_id, release_graph=release_graph)
         else:
-            rebuilt = state.connector.rebuild_session(change_id, host, port, deadline)
+            rebuilt = state.connector.rebuild_session(
+                change_id, host, port, deadline, release_graph=release_graph
+            )
         if rebuilt is not True:
             raise RuntimeError("old AFD group retirement unconfirmed")
         session = state.connector.ffn_session()

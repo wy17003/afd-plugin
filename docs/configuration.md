@@ -163,11 +163,17 @@ are identical, including on retries. Use one value for all survivors:
 
 - `true`: stop admission and cancel old work before preparing the new group.
   Use this when required experts are unavailable.
-- `false`: continue serving while the new group is prepared. Only basic
-  eager AsyncPush supports this option: Attention TP1 (uni) or local TP2
-  (mp), with FFN TP1 (uni). No DBO, SP, async scheduling or speculation.
-  Unsupported groups
+- `false`: continue serving while the new group is prepared. Basic AsyncPush
+  supports Attention TP1 (uni) or local TP2 (mp), with FFN TP1 (uni).
+  With W4A8, Attention can independently use eager or `FULL_DECODE_ONLY`
+  and FFN can use eager or `FULL`. Other graph profiles, DBO, SP, async
+  scheduling and speculation require immediate pause. Unsupported groups
   return 409. The final switch can abort requests. No commit POST is needed.
+
+Only communication resources overlap. The old graphs serve until the local
+execution fence. Graph owners release them before retiring the old group and
+recapture after installation; warmup, recapture and verification remain
+inside the pause. A pre-group plan rejection never releases a graph.
 
 During `pending`, inference may still be available. Neither policy preserves
 requests across cutover. Changing `pause` under the same UUID returns 409.

@@ -338,6 +338,13 @@ class AsyncCAMGraphStartup:
                     # Use the loaded executor, not a model path or CLI label.
                     # Keep TP4 and advanced execution on the W4A8 path.
                     quantizations = {plan.quantization for plan in plans}
+                    # Check after deterministic rejection: a failed executor
+                    # may have no precision to report. W8A8 keeps its original
+                    # immediate rebuild, including with an eager peer.
+                    if self.uses_graph and quantizations == {"W8A8"}:
+                        self.online_capable = False
+                        if self.pause is not None:
+                            raise ValueError("Online graph recovery requires W4A8")
                     if features[0] or self.attention_tp == 4:
                         if quantizations != {"W4A8"}:
                             raise ValueError("TP4 or advanced recovery requires W4A8")

@@ -424,8 +424,12 @@ W4A8; plain TP1/TP2 graphs also admit W8A8. DSpark peers agree on the draft toke
 range and check it against the loaded FFN table before CAM traffic.
 If either role uses graphs, both validate the vendor capability and
 loaded executor plan and watch the new session for failure. Only graph survivors
-release graphs while the old communicator and cancellation tensor are live,
-before publishing the existing candidate acknowledgement.
+release graphs while the old communicator and cancellation tensor are live.
+With online preparation, the candidate acknowledgement covers communication
+resources only. The local graph stays executable until cancellation and device
+drain. Reset succeeds before the survivor publishes `quiescent`; a failed
+reset signals the new Store and prevents retirement everywhere. Immediate-only
+profiles retain the earlier release fence before `candidate`.
 
 Every Attention rank in such a session sends a striped warmup. FULL FFN
 consumes one chunk per TP domain, captures, then announces service after
@@ -447,10 +451,12 @@ handshake still applies to ordinary shutdown.
 
 ### Rebuild and verification
 
-The experimental eager Push connector (Attention TP1/TP2, FFN TP1) also exposes
+The experimental Push connector (Attention TP1/TP2, FFN TP1) also exposes
 `prepare_online_session` and `activate_online_session` for fixed-slot
 recovery. Peers negotiate capability in the existing plan and validate
 independent candidate windows **before** quiescence on eligible groups.
+Graph eligibility uses the loaded W4A8 plan on all FFN ranks, including
+when only Attention has graphs. Preparing a window never captures a graph.
 Survivors agree on pause policy and old epoch. Replacements follow that
 order synchronously with a single session. A deterministic FFN plan rejection
 before PG creation is terminal for this attempt. Only on rejection, the

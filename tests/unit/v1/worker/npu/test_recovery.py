@@ -94,7 +94,10 @@ class Connector:
     def fail_candidate(self, change_id, error):
         self.events.append(("failure", change_id, str(error)))
 
-    def activate_online_session(self, change_id):
+    def activate_online_session(self, change_id, *, release_graph=None):
+        if release_graph:
+            release_graph()
+        self.events.append("activate")
         self.session = Session(self.events)
         return True
 
@@ -415,8 +418,9 @@ def test_attention_cancels_between_forward_and_sampling_and_rejects_late_output(
 
 
 @pytest.mark.parametrize("tp_rank", [None, 0, 1])
+@pytest.mark.parametrize("pause", [None, False, True])
 def test_graph_drain_precedes_retirement_and_replay_precedes_probe(
-    workers, command, tp_rank
+    workers, command, tp_rank, pause
 ):
     worker = workers.make(graph=True, tp_rank=tp_rank)
     rank = RANK if tp_rank is None else tp_rank
@@ -427,6 +431,15 @@ def test_graph_drain_precedes_retirement_and_replay_precedes_probe(
     runner.sample_tokens = lambda _: SimpleNamespace(
         kv_connector_output=None, sampled_token_ids=[[7]]
     )
+
+    def candidate():
+        runner.connector.prepare_online_session = lambda *args, **kwargs: 42
+        assert worker.prepare_afd_candidate(command, "store", 13501, pause).result(
+            WAIT
+        ) == (RANK, 42)
+
+    if pause is False:
+        candidate()
     prepare(worker, command)
     assert (
         worker.execute_model(SimpleNamespace(num_scheduled_tokens={"old": 1})) is None
@@ -435,6 +448,8 @@ def test_graph_drain_precedes_retirement_and_replay_precedes_probe(
     with pytest.raises(RuntimeError, match="PREPARED"):
         rebuild(worker, command)
     assert worker.finish_afd_execution(command.change_id, 0, command.deadline) == rank
+    if pause is True:
+        candidate()
     assert rebuild(worker, command) == rank
     assert [e[0] if isinstance(e, tuple) else e for e in events] == [
         "fence",
@@ -444,14 +459,15 @@ def test_graph_drain_precedes_retirement_and_replay_precedes_probe(
         "idle",
         "sync",
         "release",
-        "rebuild",
+        "rebuild" if pause is None else "activate",
         "capture",
         "replay",
         "verify",
     ]
 
 
-def test_failed_recapture_isolates_the_installed_session(workers, command):
+@pytest.mark.parametrize("online", [False, True])
+def test_failed_recapture_isolates_the_installed_session(workers, command, online):
     worker = workers.make(graph=True)
     runner = worker.model_runner
 
@@ -459,6 +475,9 @@ def test_failed_recapture_isolates_the_installed_session(workers, command):
         raise RuntimeError("recapture failed")
 
     runner.recover_afd_graph = fail
+    if online:
+        runner.connector.prepare_online_session = lambda *args, **kwargs: 42
+        worker.prepare_afd_candidate(command, "store", 13501, False).result(WAIT)
     prepare(worker, command)
     worker.finish_afd_execution(command.change_id, 0, command.deadline)
     with pytest.raises(RuntimeError, match="recapture failed"):
