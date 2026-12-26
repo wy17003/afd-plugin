@@ -54,13 +54,15 @@ ModelSlim W4A8, AsyncPush targets Attention TP1/TP2 eager or decode graphs;
 FFN independently targets eager or FULL at TP1 with EP. MegaPull recovery
 is eager TP1 on both roles. Separate experimental AsyncPush graph profiles
 admit TP4 W4A8 and TP1/TP2 W8A8 without advanced Attention features.
-Online candidate preparation targets basic AsyncPush with Attention TP1
-(uni) or TP2 (local mp) and FFN TP1 (uni). The
+Online candidate preparation targets AsyncPush with FFN TP1 (uni). The
 TP1 W4A8 service tests on `9013288` with `4bd930e` and `707e630` probes
 covered six scenarios. On `dd3cedb`, A3 eager tests (probes through
 `a002b6c`) covered TP1 regression, four TP2 switches including rejection
-and retry, and one expected isolation. Online W4A8 graph preparation
-(Attention decode graphs, FFN FULL or both) awaits A3 validation.
+and retry, and one expected isolation. On `17947cfc`, A3 W4A8 probes
+at `4237420a` passed five graph switches (independent or dual graph
+execution) and one expected recapture isolation. This does not qualify
+graceful FULL FFN shutdown. Online TP4 W4A8, TP2 W8A8, DBO, FlashComm1/SP
+and async scheduling await A3 validation. MegaPull is immediate-pause only.
 Cutover can abort active requests. Resizing and expert
 redistribution are unsupported.
 
@@ -72,9 +74,9 @@ and subsequent successful replacements on that build with `746fa9b` scripts
 do not establish a fix. The reorganized build `484ede8` passed six positive
 changes and one missing-FFN isolation check with matching role modes.
 Build `cc7e730` passed seven replacements with independent execution modes
-and shared replacement deadlines (74 matching completions). This does not
-qualify the experimental AsyncPush recovery paths for eager DBO,
-Attention-local FlashComm1, async scheduling or DSpark. The
+and shared replacement deadlines (74 matching completions). Immediate-pause
+tests covered DBO, SP and async scheduling at `e09756b`, TP4 W4A8 at
+`aa93d3b` and TP2 W8A8 at `b2898ca` separately. DSpark remains unqualified. The
 [service tests](../tests/e2e/README.md#async-cam-service-recovery-local-a3)
 compare model outputs; they do not establish remote-write completion on peer loss.
 

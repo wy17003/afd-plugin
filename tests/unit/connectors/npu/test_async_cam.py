@@ -505,6 +505,60 @@ def test_replacement_joins_candidate_in_normal_startup(
     assert len(world.torch.destroyed) == 3
 
 
+@pytest.mark.parametrize(
+    ("tp", "graphs", "features", "precision", "eligible"),
+    [
+        (4, "both", (), "W4A8", True),
+        (4, "attention", (), "W4A8", False),
+        (2, "both", (), "W8A8", True),
+        (1, "both", (), "W8A8", False),
+        (1, "ffn", ("dbo",), "W4A8", True),
+        (2, "both", ("sp",), "W4A8", True),
+        (1, None, ("async",), "W4A8", True),
+        (2, "ffn", ("dbo", "async"), "W4A8", True),
+        (2, "both", ("sp", "async"), "W4A8", False),
+    ],
+)
+def test_online_profile_agreement_across_local_tp_and_ffn_workers(
+    monkeypatch, cam, tp, graphs, features, precision, eligible
+):
+    world = RecoveryTestWorld(
+        monkeypatch,
+        cam.connector_module,
+        tp=tp,
+        graph_role=graphs,
+        features=features,
+        precision=precision,
+    )
+    assert all(m.graph_startup.online_capable is eligible for m in world.members)
+    change = str(uuid4())
+    deadline = monotonic() + 5
+    if eligible:
+        epochs = world.run(
+            lambda m: m.prepare_online_session(change, "fresh", 1234, deadline)
+        )
+        assert len(set(epochs)) == 1 and epochs[0] > 0
+        assert not world.torch.destroyed
+
+        def activate(member):
+            session = member.ffn_session()
+            session.stop_submitting()
+            session.issue_cancel_copy()
+            member.activate_online_session(
+                change,
+                release_graph=lambda: world.retired_graphs.append(member.world_rank),
+            )
+            world.serve(member)
+
+        world.run(activate)
+    else:
+        assert all(world.rebuild(change))
+    assert all(world.run(lambda m: m.verify_session(change, deadline)))
+    if graphs:
+        for member in world.members:
+            member.commit_graph_startup()
+
+
 def test_graph_release_failure_prevents_peer_retirement(monkeypatch, cam):
     world = RecoveryTestWorld(
         monkeypatch, cam.connector_module, graph_role="both", tp=2

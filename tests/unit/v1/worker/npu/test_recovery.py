@@ -527,8 +527,14 @@ def test_cancel_preserves_paired_execution_until_ordered_finish(
     assert worker.sample_tokens(None).sampled_token_ids == [[7]]
 
 
-def test_unpaired_dbo_receive_prevents_retirement(workers, command):
+@pytest.mark.parametrize("online", [False, True])
+def test_unpaired_dbo_receive_prevents_retirement(workers, command, online):
     worker = workers.make(feature="dbo")
+    if online:
+        worker.model_runner.connector.prepare_online_session = lambda *args, **kwargs: (
+            42
+        )
+        worker.prepare_afd_candidate(command, "store", 13501, False).result(WAIT)
     worker.model_runner.connector.has_pending_attention = True
     prepare(worker, command)
     with pytest.raises(RuntimeError, match="Unpaired CAM receive"):
@@ -537,8 +543,9 @@ def test_unpaired_dbo_receive_prevents_retirement(workers, command):
         rebuild(worker, command)
 
 
+@pytest.mark.parametrize("online", [False, True])
 def test_lazy_async_batches_discard_old_copies_and_preserve_request_ids(
-    workers, command
+    workers, command, online
 ):
     worker = workers.make(feature="async")
 
@@ -554,6 +561,11 @@ def test_lazy_async_batches_discard_old_copies_and_preserve_request_ids(
     for name in ("one", "two"):
         worker.execute_model(SimpleNamespace(num_scheduled_tokens={name: 1}))
         outputs.append(worker.sample_tokens(None))
+    if online:
+        worker.model_runner.connector.prepare_online_session = lambda *args, **kwargs: (
+            42
+        )
+        worker.prepare_afd_candidate(command, "store", 13501, False).result(WAIT)
     prepare(worker, command)
     assert outputs[0].get_output().req_ids == ["one"]
     assert worker.finish_afd_execution(command.change_id, 0, command.deadline) == RANK

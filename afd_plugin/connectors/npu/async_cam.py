@@ -488,19 +488,26 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
 
     def _supports_online(self) -> bool:
         # tp_size describes the Attention domain on both roles. Each FFN
-        # engine still owns one local worker, including for TP2 Attention.
+        # engine still owns one local worker, including for TP2/TP4 Attention.
         attention = self.afd_config.is_attention_server
-        backend = "mp" if attention and self.tp_size == 2 else "uni"
+        backend = "mp" if attention and self.tp_size > 1 else "uni"
+        graph = self.graph_startup.graph_recovery
+        # Keep the TP4 profile on dual graphs. The plan exchange takes the
+        # intersection across both roles and validates the loaded precision.
+        if self.tp_size == 4 and not graph:
+            return False
+        if attention:
+            features = recovery_attention_features(self.vllm_config)
+            if features not in ((), ("dbo",), ("sp",), ("async",), ("dbo", "async")):
+                return False
+            if graph and (
+                self.vllm_config.compilation_config.cudagraph_mode.name
+                != "FULL_DECODE_ONLY"
+            ):
+                return False
         return (
-            self.tp_size in (1, 2)
+            self.tp_size in (1, 2, 4)
             and isinstance(self._session, PushCAMSession)
-            and (
-                not attention
-                or not self.graph_startup.graph_recovery
-                or self.vllm_config.compilation_config.cudagraph_mode.name
-                == "FULL_DECODE_ONLY"
-            )
-            and (not attention or not recovery_attention_features(self.vllm_config))
             and self.vllm_config.parallel_config.distributed_executor_backend == backend
         )
 
@@ -764,9 +771,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         change_id = str(UUID(change_id))
         recovery = self._recovery
         if recovery is None or not self._supports_online():
-            raise ValueError(
-                "Online preparation requires basic TP1/TP2 AsyncPush recovery"
-            )
+            raise ValueError("Online preparation requires eligible AsyncPush recovery")
         remaining_seconds(deadline)
         with torch.npu.stream(torch.npu.Stream(device=f"npu:{self.local_rank}")):
             return self._prepare_session(

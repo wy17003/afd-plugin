@@ -132,9 +132,12 @@ the worker synchronizes its device once. Preparation remains invalid until
 the original deadline, command, generation and session have been checked
 again. Blocking operations run outside the per-worker condition.
 
-On eligible Push (Attention TP1 uni or TP2 mp, FFN TP1 uni),
+On eligible Push (Attention TP1 uni or TP2/TP4 mp, FFN TP1 uni),
 the Worker owns one candidate Future separate
 from the execution fence. Preparation can precede or follow cancellation.
+Until cancellation, DBO hooks, SP shards and queued async outputs continue
+to use the active session. Every local TP worker contributes its candidate
+result before its engine votes; all local DP engines agree before cutover.
 Only after local execution and device synchronization may the worker discard
 unpaired cancelled eager records. Ordered paths still reject unpaired receives.
 A rebuild consumes preparation before calling `activate_online_session`

@@ -327,10 +327,11 @@ actual vendor library path. Missing source operators fail startup.
   For TP4 or W8A8 recovery, use the separate plain AsyncPush graph
   profiles in [configuration](../configuration.md#fixed-slot-recovery).
   MegaPull recovery is eager TP1 only.
-  For basic Push (Attention TP1 uni or local TP2 mp, FFN TP1 uni),
+  For eligible Push profiles (including TP4 W4A8 dual graphs, plain TP2
+  W8A8 graphs and W4A8 DBO, SP or async scheduling),
   the launcher can defer cancellation with
   [`pause=false`](../configuration.md#fixed-slot-recovery). This requires
-  memory for both windows during live inference. W4A8 decode graphs on
+  memory for both windows during live inference. W4A8 TP1/TP2 decode graphs on
   Attention and FULL on FFN can be selected independently. Only the old
   graphs run during preparation; the pause includes recapture and replay
   checks on the new session. Keep ambiguous failures

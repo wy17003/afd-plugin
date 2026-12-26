@@ -451,12 +451,14 @@ handshake still applies to ordinary shutdown.
 
 ### Rebuild and verification
 
-The experimental Push connector (Attention TP1/TP2, FFN TP1) also exposes
+The experimental Push connector (Attention TP1/TP2/TP4, FFN TP1) also exposes
 `prepare_online_session` and `activate_online_session` for fixed-slot
 recovery. Peers negotiate capability in the existing plan and validate
 independent candidate windows **before** quiescence on eligible groups.
-Graph eligibility uses the loaded W4A8 plan on all FFN ranks, including
-when only Attention has graphs. Preparing a window never captures a graph.
+Online graph eligibility uses the loaded FFN precision. TP4 requires both
+roles to run graphs; W8A8 graphs require plain TP2. The existing feature
+agreement covers DBO, SP and async scheduling. Preparing a window never
+captures a graph, owns a DBO hook or participates in native TP communication.
 Survivors agree on pause policy and old epoch. Replacements follow that
 order synchronously with a single session. A deterministic FFN plan rejection
 before PG creation is terminal for this attempt. Only on rejection, the
