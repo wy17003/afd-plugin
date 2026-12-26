@@ -350,7 +350,9 @@ class SwitchServices(Services):
                 await asyncio.sleep(SAMPLE_INTERVAL)
         for name in ATTENTION:
             response = await client.post(
-                self.url(name, "/v1/completions"), json=REQUEST
+                self.url(name, "/v1/completions"),
+                json=REQUEST,
+                timeout=client.timeout if expect_paused else REQUEST_TIMEOUT,
             )
             if expect_paused:
                 require(response, 503, "AFD service paused")
