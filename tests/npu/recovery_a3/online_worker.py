@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Device work for the isolated, four-process AsyncPush probes."""
+"""Device work for the isolated, four-process Async CAM probes."""
 
 from __future__ import annotations
 
@@ -26,9 +26,14 @@ from afd_plugin.connectors.npu.async_cam import CAMAsyncAFDConnector
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_layered import (
     AsyncCAMLayeredExecutor,
 )
+from afd_plugin.connectors.npu.async_cam_runtime.async_cam_mega import (
+    AsyncCAMMegaExecutor,
+)
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_session import (
+    PULL_STOP_INDEX,
     PUSH_CANCEL_FP16_ELEMENTS,
     CAMReceiverStoppedError,
+    PullCAMSession,
     PushCAMSession,
 )
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
@@ -54,6 +59,9 @@ DEVICE = "npu:0"
 INJECTED = "P1 injected F1 candidate plan failure"
 # One automatic startup transfer and one reference per layer from each A.
 PRIMED = ATTENTION * (1 + len(LAYERS))
+# Cam::Pull::State word offsets in afd_pull_layout.h.
+PULL_EPOCH = 0
+PULL_COMPLETED = 96
 TARGET_PORT = int(os.environ["AFD_E2E_AFD_PORT"]) + 1
 COMM_SAMPLE_S = 0.1  # Sample inside the ~240 ms interval seen in debug1.
 
@@ -114,6 +122,7 @@ def connector_for(
                 "change_id": replacement,
                 "connector_extra_config": {
                     "dynamicQuant": 1,
+                    "ffn_mega_moe": case.startswith("p6-pull-"),
                     "attn_ranks_per_dp": 1,
                     "hccl_buffer_size": int(os.environ["HCCL_BUFFSIZE"]),
                 },
@@ -173,6 +182,12 @@ class Candidate(AsyncCAMGraphStartup):
         # no retirement phase: never publish a false quiescent acknowledgement.
         remaining_seconds(deadline)
 
+    def phase(self, stage, deadline=None):
+        if stage == "pull-initialized":
+            self.initialized_ns = time.monotonic_ns()
+            print("pull_local_ready", self.initialized_ns, flush=True)
+        super().phase(stage, deadline)
+
 
 class Probe:
     def __init__(self, rank: int, case: str, path: Path, replacement: str | None):
@@ -186,9 +201,16 @@ class Probe:
         self.old_count = 0
         self.warmups = PRIMED
         self.candidate: (
-            tuple[dist.ProcessGroup, PushCAMSession, Candidate, torch.npu.Stream] | None
+            tuple[
+                dist.ProcessGroup,
+                PushCAMSession | PullCAMSession,
+                Candidate,
+                torch.npu.Stream,
+            ]
+            | None
         ) = None
         self.work = 0
+        self.idle_returns = 0
         self.stream = None
         self.thread: threading.Thread | None = None
         torch.npu.set_device(DEVICE)
@@ -204,15 +226,29 @@ class Probe:
         dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
         self.cam = cam = connector_for(rank, case, replacement)
         self.session = cam.ffn_session()
-        if not isinstance(self.session, PushCAMSession) or not self.session.recovery:
-            raise RuntimeError("Expected recovery-enabled AsyncPush")
+        self.pull = case.startswith("p6-pull-")
+        expected = PullCAMSession if self.pull else PushCAMSession
+        if not isinstance(self.session, expected) or not self.session.recovery:
+            raise RuntimeError("Unexpected CAM transport or recovery disabled")
         if rank >= ATTENTION:
             layers = SyntheticModel(DEVICE, True, weight_seed=rank).layers
-            self.executor = AsyncCAMLayeredExecutor(layers)
+            signature = expert_weight_signature(layers, cam_receive_capacity())
+            if self.pull:
+                self.mega = AsyncCAMMegaExecutor(
+                    layers,
+                    topology=cam.topology,
+                    max_num_batched_tokens=MAX_TOKENS,
+                    topk=TOP_K,
+                    tp_size=1,
+                    capacity=cam_receive_capacity(),
+                )
+                signature = "native_mc2:" + signature
+            else:
+                self.executor = AsyncCAMLayeredExecutor(layers)
             cam.graph_startup.plan = FFNGraphPlan(
-                signature=expert_weight_signature(layers, cam_receive_capacity()),
+                signature=signature,
                 layer_ids=LAYERS,
-                quantization=self.executor.quantization,
+                quantization=None if self.pull else self.executor.quantization,
             )
         if not replacement:
             cam.init_afd_connector()
@@ -227,7 +263,11 @@ class Probe:
                 raise RuntimeError("H2D zero source is not pinned")
         if rank >= ATTENTION:
             if not replacement:
-                self.thread = threading.Thread(target=self.serve, daemon=True)
+                if self.pull:
+                    self.mega.bind_communication(cam.comm_args, cam.group_name)
+                self.thread = threading.Thread(
+                    target=self.serve_pull if self.pull else self.serve, daemon=True
+                )
                 self.thread.start()
         else:
             self.inputs = []
@@ -245,6 +285,31 @@ class Probe:
                 self.references = torch.load(
                     path / f"reference-{rank}.pt", weights_only=True
                 )
+
+    @torch.inference_mode()
+    def serve_pull(self):
+        torch.npu.set_device(DEVICE)
+        self.stream = torch.npu.current_stream().npu_stream
+        session = self.session
+        assert isinstance(session, PullCAMSession)
+        session.before_first_step()
+        completed = session.comm_args.view(torch.int64)[PULL_COMPLETED]
+
+        def receive():
+            self.mega()
+            torch.npu.synchronize()
+            session.after_step()
+            self.work = int(completed.item())
+
+        while not self.stop.is_set():
+            previous = self.work
+            receive()
+            if previous == self.work == PRIMED and not session.pull_has_active_source():
+                self.idle_returns += 1
+                self.pending.set()
+        # The supervisor has joined both Attention senders. Finish an active
+        # source on its original executor before the quiet/stopped handshake.
+        session.drain(receive)
 
     @torch.inference_mode()
     def serve(self):
@@ -354,9 +419,11 @@ class Probe:
         if self.candidate is None:
             raise RuntimeError("Cannot verify a missing candidate")
         _, session, _, stream = self.candidate
-        active = self.session.comm_args.view(torch.int32)
-        candidate = session.comm_args.view(torch.int32)
-        host = torch.empty(2, dtype=torch.int32, device="cpu", pin_memory=True)
+        dtype = torch.int64 if self.pull else torch.int32
+        index = PULL_STOP_INDEX if self.pull else 0
+        active = self.session.comm_args.view(dtype)[index : index + 1]
+        candidate = session.comm_args.view(dtype)[index : index + 1]
+        host = torch.empty(2, dtype=dtype, device="cpu", pin_memory=True)
 
         def read_words():
             remaining_seconds(deadline)
@@ -370,6 +437,13 @@ class Probe:
         print("active_candidate_before", before, flush=True)
         if before != [0, 0]:
             raise RuntimeError(f"Unexpected initial cancel words: {before}")
+        if self.pull:
+            for owner, expected in (
+                (self.session, self.epoch),
+                (session, session.startup.session_epoch),
+            ):
+                if int(owner.comm_args.view(dtype)[PULL_EPOCH].item()) != expected:
+                    raise RuntimeError("Incorrect native Pull epoch")
         remaining_seconds(deadline)
         session.stop_submitting()
         session.issue_cancel_copy().synchronize()
@@ -422,11 +496,15 @@ class Probe:
             if name == cam.group_name or group is cam.cam_pg:
                 raise RuntimeError("Candidate aliases the active communicator")
             mark("window")
-            session = PushCAMSession(cam.activation_dtype, recovery=True)
+            session = cam._new_session(startup)
             if self.case.endswith("-h2d"):
+                assert isinstance(session, PushCAMSession)
                 self.initialize_h2d(session, mark)
             else:
+                mark("init_begin")
                 session.initialize(DEVICE, name)
+                if self.pull:
+                    phases["pull_local_ready"] = startup.initialized_ns
             self.candidate = (group, session, startup, stream)
             if session.comm_args.data_ptr() == self.session.comm_args.data_ptr():
                 raise RuntimeError("Shared cancellation word")
@@ -455,6 +533,14 @@ class Probe:
                 raise RuntimeError("Reference cases are indistinguishable")
             torch.save(self.references, self.path / f"reference-{self.rank}.pt")
         elif action == "idle":
+            if self.pull:
+                self.pending.clear()
+                if (
+                    not self.pending.wait(remaining_seconds(deadline))
+                    or self.work != PRIMED
+                ):
+                    raise RuntimeError("No idle Pull return after priming")
+                return {"idle_returns": self.idle_returns, "completed": self.work}
             if (
                 not self.pending.wait(remaining_seconds(deadline))
                 or self.marker.query()
@@ -525,7 +611,7 @@ class Probe:
             return self.check_candidate(deadline)
         elif action in ("stop", "freeze"):
             self.stop.set()
-            if self.rank >= ATTENTION:
+            if self.rank >= ATTENTION and not self.pull:
                 self.session.stop_submitting()
                 self.session.issue_cancel_copy()
             if self.thread is not None:
@@ -538,7 +624,10 @@ class Probe:
                 # A exits at a complete DS/CR boundary, before F stops receiving.
                 self.session.stop_submitting()
                 self.session.issue_cancel_copy()
-            if self.rank >= ATTENTION or action == "freeze":
+            if self.pull:
+                torch.npu.synchronize()
+                self.session.check_pull_status()
+            elif self.rank >= ATTENTION or action == "freeze":
                 if not self.session.wait_submissions_stopped(deadline):
                     raise TimeoutError("Active CAM submissions")
                 torch.npu.synchronize()
@@ -565,9 +654,19 @@ class Probe:
         elif action == "close":
             if self.candidate is not None:
                 group, session, _, _stream = self.candidate
+                if self.pull:
+                    # The candidate only ran init and an isolated STOP write;
+                    # it never owned a receiver or published a transaction.
+                    if not session.wait_submissions_stopped(deadline):
+                        raise TimeoutError("Undrained candidate Pull session")
+                    session.check_pull_status()
+                    if session.pull_has_active_source():
+                        raise RuntimeError("Unexpected active candidate source")
                 dist.destroy_process_group(group)
                 session.release()
                 self.candidate = None
+            if self.pull and self.rank >= ATTENTION:
+                self.session.finish_receiver()
             self.cam.close()
             dist.destroy_process_group()
             return {"memory": memory()}

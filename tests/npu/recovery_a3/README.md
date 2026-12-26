@@ -1,4 +1,79 @@
-# A3 AsyncPush：P5 图模式异步建连与切换
+# A3 P6：已有执行能力在线切换和 MegaPull 建连探针
+
+使用当前测试提交完整构建，沿用 P5 的固定版本基础镜像、网卡及服务器目录。
+先核对空闲显存，按实际设备修改下方编号。服务用例每项独立容器，首个失败即停。
+保留失败目录，重跑使用新的 OUT。W8A8 需十张 DIE 和独立权重。
+
+```bash
+cd /home/cyz/afd-plugin-a3-step21/
+git log -3 --oneline
+export BASE=afd-a3:recovery-pinned IMAGE="afd-a3:recovery-$(git rev-parse --short=12 HEAD)"
+export MODEL=/home/cyz/DeepSeek-V4-Flash-w4a8-mtp IFACE=eth0
+export W8A8_MODEL=/new_data/weight/DeepSeek-V4-Flash-w8a8
+export TP1_DIES=8,9,10,11,12,13 TP2_DIES=8,9,10,11,12,13,14,15
+export W8A8_DIES=6,7,8,9,10,11,12,13,14,15
+export OUT="$PWD/afd-results/$(git rev-parse --short HEAD)-p6-$(date +%Y%m%d-%H%M%S)"
+A3=tests/npu/recovery_a3
+npu-smi info
+bash "$A3/build.sh" && bash "$A3/run.sh" p6-tp4
+bash "$A3/run.sh" preflight-w8a8 p6-w8a8
+bash "$A3/run.sh" p6-dbo p6-sp p6-async p6-dbo-async
+```
+
+## P6.1～P6.2 服务矩阵
+
+全部使用 AsyncPush、`pause=false`。A 图为 `FULL_DECODE_ONLY`，F 图为 `FULL`。
+除 W8A8 外使用 ModelSlim W4A8；F 均为 TP1。复用历史 Profile，不做全组合。
+
+| 用例 | 拓扑和执行条件 | 操作 |
+| --- | --- | --- |
+| p6-tp4 | A TP4、F EP4，双图 | 单 A 带载换组 |
+| p6-w8a8 | A TP2、F EP8，双图，先通过权重预检 | 单 A 带载换组 |
+| p6-dbo | A TP1 Eager 双微批、F 图 | 替换 A1 |
+| p6-sp | A0 本地 DP2 × TP2、FlashComm1，双图 | 单 A 带载换组 |
+| p6-async | A TP2 异步调度，双图 | 替换 A1 |
+| p6-dbo-async | A TP2 Eager 双微批和异步调度、F 图 | 替换 A1 |
+
+单 A 场景沿用 T4 的进展判据：所有 A rank 开始准备后观察到有效 SSE 和新发成功短请求
+才下发 F1。整轮包含该等待，不代表自然换组时间。A1 替换使用正常并发下发。
+检查 `exit-code=0`、`check/run.json` 的 `acceptance_passed=true` 和清理记录。
+沿用 P5 的时序、身份、旧流隔离、准入、图释放及基线输出比对。额外检查：
+
+- 冷启动与切换后的 `features.json`、`replays.json`：FFN 实际执行精度与 replay，
+  A 业务批次、图 replay、同批次两路 DBO hook 和 receive，或 SP 非空本地行数。
+  SP 要求至少同一个 DP 副本的两个 TP rank 命中；候选确认、排空及安装仍覆盖全部 rank。
+- 异步调度按 EngineCore PID 和本地代次匹配未完成 Future 涉及的多个请求，
+  不要求多个 batch 同时在途。DBO 和异步调度还检查健康 A 在在线准备期间的命中。
+  多长流场景以主流计时，额外长流也要在关闭准入后中止并收到 DONE。
+- `metrics.json` 和 `stages.json` 保存逐轮暂停和内存快照。FFN FULL 关停仍沿用历史
+  约束，外层清理通过不能证明每个 Worker 都优雅退出。
+
+## P6.3 MegaPull 算子探针
+
+同一镜像另开结果目录。四张 DIE 独立进程，顺序为 A0、A1、F0、F1。
+使用原生 MegaPull 和合成 W4A8 专家，不加载模型目录。先空闲、再带载。
+
+```bash
+tar -czf "$OUT.tar.gz" -C "$OUT" .
+export ONLINE_DIES=8,9,10,11
+export OUT="$PWD/afd-results/$(git rev-parse --short HEAD)-pull-$(date +%Y%m%d-%H%M%S)"
+bash "$A3/run.sh" p6-pull-idle p6-pull-busy
+tar -czf "$OUT.tar.gz" -C "$OUT" .
+```
+
+Pull 的旧 F 启用生产空闲扫描预算，允许无事务返回；不能套用 Push 的常驻 DR 事件。
+候选走原生 `afd_mega_pull_init`、设备同步、状态检查及 `pull-initialized`。
+仅复用 P1 的建连探针，不投旧组退役票，不激活候选，不改正式恢复能力。
+
+检查两项 `summary.json` 的 `passed=true`、四个退出码为 0。用 `events.jsonl`
+和 `rank-*.log` 定位建组、通信名、`init_begin`、`pull_local_ready`、全员确认。
+要求新旧窗口独立、设备 epoch 正确，仅候选 STOP 从 0 变为 1。空闲用例在准备前后
+都要观测到新的空闲返回；带载用例两 A 在实际构造窗口内都有正确输出。
+两项均在候选 STOP 后继续旧组推理，逐笔比对原输出，核对 F 完成计数、
+active source 排空及正常 quiet/stopped 退出。通过只证明构造与隔离，
+不证明故障后续服、切换或在线服务已通过。
+
+## P5 图模式异步建连与切换
 
 使用当前测试提交完整构建，不能复用 P4 镜像。沿用原 A3 服务器、固定基础镜像、
 DeepSeek-V4-Flash ModelSlim W4A8 权重。先检查所选 DIE 的空闲显存。

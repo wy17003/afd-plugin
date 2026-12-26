@@ -93,7 +93,7 @@ for op in (
     print(getattr(torch.ops.afd_ascend, op))
 family = sys.argv[1] if len(sys.argv) > 1 else ""
 if family == "online":
-    print("P0/P1 运行时预检通过，使用合成 W4A8 权重")
+    print("算子实验运行时预检通过，使用合成 W4A8 权重")
     sys.exit(0)
 precision = "W8A8" if family == "w8a8" else "W4A8"
 if not family:

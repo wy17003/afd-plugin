@@ -259,12 +259,7 @@ P5_EDITS = {
         self._capture_graph()
         evidence.captured(self)""",
         ),
-        (
-            "        self._graph_pending = False",
-            """        if self._graph_replay_count:
-            evidence.emit(self.connector, "ffn_replay")
-        self._graph_pending = False""",
-        ),
+        EDITS[WORKER + "async_ffn_model_runner.py"][-1],
     ],
     "connectors/npu/async_cam.py": [
         (
@@ -304,19 +299,33 @@ def main():
         ["--shutdown"],
         ["--p3"],
         ["--p5"],
+        ["--p6"],
     ):
-        sys.exit("需要 --check 或 --container，可选 --shutdown、--p3 或 --p5")
+        sys.exit("需要 --check 或 --container，可选 --shutdown、--p3、--p5 或 --p6")
     install = sys.argv[1] == "--container"
     if install and (
         Path.cwd() != Path("/opt/afd-plugin") or not Path("/.dockerenv").exists()
     ):
         sys.exit("仅容器内可注入")
     edits_by_file = SHUTDOWN_EDITS if "--shutdown" in sys.argv else EDITS
-    if "--p3" in sys.argv or "--p5" in sys.argv:
+    if sys.argv[2:] and sys.argv[2] in ("--p3", "--p5", "--p6"):
         edits_by_file = P3_EDITS.copy()
-        if "--p5" in sys.argv:
+        if "--p3" not in sys.argv:
             for file, edits in P5_EDITS.items():
                 edits_by_file[file] = [*edits_by_file.get(file, []), *edits]
+        if "--p6" in sys.argv:
+            for file in (
+                "model_executor/ffn/npu/remote.py",
+                "connectors/npu/async_cam_runtime/async_cam_dbo.py",
+                "v1/fault_tolerance/engine_core_sentinel.py",
+            ):
+                edits_by_file[file] = EDITS[file]
+            sentinel = "v1/fault_tolerance/engine_core_sentinel.py"
+            launch = "        return self.control.prepare_candidate("
+            edits_by_file[sentinel] = [
+                *edits_by_file[sentinel],
+                (launch, "        self._a3_attempt = change_id\n" + launch),
+            ]
     for file, edits in edits_by_file.items():
         path = Path("afd_plugin") / file
         source = path.read_text(encoding="utf-8")

@@ -41,6 +41,8 @@ CASES = (
     "p2-busy",
     "p2-a1",
     "p2-f1",
+    "p6-pull-idle",
+    "p6-pull-busy",
 )
 STARTUP_S = 180
 COMMAND_S = 30
@@ -198,8 +200,10 @@ class Experiment:
         if self.case.startswith("p2-"):
             self.switch(dies, ready)
             return
-        p1 = self.case.startswith("p1-")
-        scenario = self.case.removesuffix("-h2d")
+        # Repeat the P1 construction-only protocol with the native Pull transport.
+        pull = self.case.startswith("p6-pull-")
+        scenario = self.case.removesuffix("-h2d").replace("p6-pull-", "p1-")
+        p1 = scenario.startswith("p1-")
         inflight = self.case in ("p0-published", "p0-before-cs")
         victim = 0 if self.case == "p0-a0" else 1
         sources = A if p1 else (1 - victim,)
@@ -223,7 +227,7 @@ class Experiment:
                 new = {item["epoch"] for item in candidate.values()}
                 if len(new) != 1 or new & {0, self.result["epoch"]}:
                     raise RuntimeError("Candidate epoch mismatch")
-            if self.case.endswith("-h2d"):
+            if self.case.endswith("-h2d") or pull:
                 # Keep the readback and cancellation test outside build timings.
                 if scenario == "p1-idle":
                     self.call("idle", F)
@@ -389,7 +393,7 @@ class Experiment:
                 raise RuntimeError("Missing completion evidence")
             gaps = [b - a for a, b in pairwise(times)]
             metrics[rank]["max_gap_ms"] = max(gaps) / 1e6
-            if self.case.removesuffix("-h2d") == "p1-busy":
+            if self.case.removesuffix("-h2d") in ("p1-busy", "p6-pull-busy"):
                 marks = candidate[rank]["phases"]
                 self.comm_metrics(metrics[rank], times, marks)
                 phases = sorted(marks, key=marks.get)

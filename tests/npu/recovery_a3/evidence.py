@@ -234,7 +234,17 @@ def report(owner, epoch, rank, feature, detail=""):
 
 
 def emit(connector, feature, detail=""):
-    if os.environ.get("AFD_SWITCH_CASE", "").startswith("p5-"):
+    case = os.environ.get("AFD_SWITCH_CASE", "")
+    if case.startswith("p6-"):
+        change = vars(connector).get("_a3_attempt", connector.afd_config.change_id)
+        epoch = connector.graph_startup.session_epoch
+        seen = vars(connector).setdefault("_a3_seen", set())
+        key = (change, epoch, feature)
+        if key not in seen:
+            seen.add(key)
+            trace(change or "cold", feature, connector.world_rank, epoch, detail=detail)
+        return
+    if case.startswith("p5-"):
         if feature in ("target_replay", "ffn_replay"):
             change = vars(connector).get("_a3_attempt", connector.afd_config.change_id)
             rejected = vars(connector).get("_a3_rejected", False)
@@ -314,10 +324,24 @@ def queued(sentinel, queue):
         for rid in schedule.num_scheduled_tokens
     }
     if len(requests) > 1:
+        if os.environ.get("AFD_SWITCH_CASE", "").startswith("p6-"):
+            generation = sentinel._generation
+            change = vars(sentinel).get("_a3_attempt", "scheduler")
+            if vars(sentinel).get("_a3_queue") != (change, generation):
+                sentinel._a3_queue = (change, generation)
+                trace(
+                    change,
+                    "async",
+                    sentinel.engine.engine_index,
+                    generation=generation,
+                    batches=len(queue),
+                    requests=len(requests),
+                )
+            return
         report(
             sentinel,
             sentinel._generation,
-            sentinel.rank(),
+            sentinel.engine.engine_index,
             "async",
             f"batches={len(queue)} requests={len(requests)}",
         )

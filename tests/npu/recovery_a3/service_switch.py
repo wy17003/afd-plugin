@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""P3–P5: exercise the four-service API with client and per-rank timestamps."""
+"""P3–P6: exercise fixed-slot services with client and per-rank timestamps."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import time
+from dataclasses import replace
 from itertools import pairwise
 from pathlib import Path
 from unittest.mock import patch
@@ -26,6 +27,7 @@ from tests.e2e.recovery.recovery import (
     require,
     save,
 )
+from tests.npu.recovery_a3.scenarios import ADVANCED
 
 RESULTS = Path("/results")
 # Empty tuple means rotate the session without killing a process.
@@ -48,6 +50,12 @@ ROUNDS = {
     "p5-g4": (("F1",),),
     "p5-g5": ((),),
     "p5-g6": (),
+    "p6-tp4": ((),),
+    "p6-w8a8": ((),),
+    "p6-dbo": (("A1",),),
+    "p6-sp": ((),),
+    "p6-async": (("A1",),),
+    "p6-dbo-async": (("A1",),),
 }
 SAMPLE_INTERVAL = 0.05
 MS = 1_000_000
@@ -60,6 +68,16 @@ FAILURE_TIMEOUT = 60
 
 
 def switch_profile(name):
+    if name.startswith("p6-"):
+        historical = {
+            "p6-tp4": "tp4-graph",
+            "p6-w8a8": "w8a8-graph",
+            "p6-dbo": "push-dbo",
+            "p6-sp": "push-sp",
+            "p6-async": "async-graph",
+            "p6-dbo-async": "dbo-async",
+        }
+        return replace(ADVANCED[historical[name]][0].profile, name=name)
     if not name.startswith("p5-"):
         return Profile(name, tp=2 if name.startswith("p4-") else 1)
     return Profile(
@@ -70,8 +88,8 @@ def switch_profile(name):
     )
 
 
-async def wait_retry_progress(change, attention_ranks, events, tasks):
-    """Hold back F1 until both A services make progress on this retry."""
+async def wait_progress(change, attention_ranks, events, tasks):
+    """Hold back F1 on short rotations until the live A services progress."""
     deadline = time.monotonic() + GATE_TIMEOUT
     expected = set(range(attention_ranks))
     while True:
@@ -92,8 +110,7 @@ async def wait_retry_progress(change, attention_ranks, events, tasks):
         missing_ranks = sorted(expected - prepared.keys())
         missing = [f"rank {rank} prepare" for rank in missing_ranks]
         since = max(prepared.values(), default=0)
-        for name in ATTENTION:
-            traffic = events[name]
+        for name, traffic in events.items():
             if any(status != "ok" for _, _, status in traffic["samples"]):
                 raise AssertionError(f"{name}: early abort or rejection before F1")
             if missing_ranks:
@@ -103,7 +120,7 @@ async def wait_retry_progress(change, attention_ranks, events, tasks):
             if not traffic["samples"] or traffic["samples"][-1][0] <= since:
                 missing.append(f"{name} short completion")
         if not missing:
-            print(f"{change}: both A services progressed; submitting F1", flush=True)
+            print(f"{change}: Attention progressed; submitting F1", flush=True)
             return
         if time.monotonic() >= deadline:
             raise TimeoutError(f"{change}: waiting for {missing} before F1")
@@ -237,6 +254,57 @@ def graph_ranks(profile):
     return a, f
 
 
+def has_domain(profile, hits, expected):
+    # The local DP balancer can send a batch to either TP domain. Require
+    # all TP ranks in one replica, never a mixture of isolated ranks.
+    if profile.sp and expected:
+        return any(
+            set(range(start, start + profile.tp)) <= hits
+            for start in range(0, profile.attention_ranks, profile.tp)
+        )
+    return hits == expected
+
+
+def check_features(services, path, epoch):
+    profile = services.profile
+    cold = path.name == "cold"
+    records = traces()
+    rows = [r for r in records if r["epoch"] == epoch]
+    attention = set(range(profile.attention_ranks))
+    _, ffn = graph_ranks(profile)
+    required = ["model"]
+    if profile.dbo:
+        required.append("dbo")
+    if profile.sp:
+        required.append("sp")
+    precision = "W8A8" if profile.name == "p6-w8a8" else "W4A8"
+    if profile.async_scheduling:
+        current = services.identities()
+        for name, slot in services.slots.items():
+            if not slot.attention:
+                continue
+            generation = int(not cold and services.generations[name] == f"{name}-cold")
+            hits = [
+                r
+                for r in records
+                if r["stage"] == "async"
+                and r["service"] == name
+                and r["generation"] == generation
+                and r["requests"] > 1
+                and r["pid"] in current[name]["engines"]
+            ]
+            if not hits:
+                raise AssertionError(f"{name} missing outstanding multi-request Future")
+            rows.extend(hits)
+    save(path / "features.json", rows)
+    for feature in required:
+        ranks = {r["rank"] for r in rows if r["stage"] == feature}
+        if not has_domain(profile, ranks, attention):
+            raise AssertionError(f"{feature} not exercised: {ranks}")
+    if {r["rank"] for r in rows if r["stage"] == precision} != ffn:
+        raise AssertionError(f"Missing {precision} FFN execution")
+
+
 def check_replays(profile, path, epoch):
     # Attention markers come from request batches only. FULL FFN completion
     # includes startup traffic and cannot identify an individual request.
@@ -251,7 +319,10 @@ def check_replays(profile, path, epoch):
     if len({row["epoch"] for row in rows}) != 1:
         raise AssertionError("Expected a single active graph epoch")
     for stage, expected in (("target_replay", a), ("ffn_replay", f)):
-        if {row["rank"] for row in rows if row["stage"] == stage} != expected:
+        hits = {row["rank"] for row in rows if row["stage"] == stage}
+        if hits != expected and not (
+            stage == "target_replay" and has_domain(profile, hits, expected)
+        ):
             raise AssertionError(f"Missing or unexpected {stage}: {rows}")
     return rows[0]["epoch"]
 
@@ -291,8 +362,28 @@ def check_graph_switch(profile, rows, survivors, *, failed=False):
             and r["epoch"] in old
             and r["ns"] < closed[r["service"]]
         }
-        if live != survivors & a:
+        if not has_domain(profile, live, survivors & a):
             raise AssertionError(f"Missing online Attention graph replay: {live}")
+        if profile.dbo:
+            hooks = {
+                r["rank"]
+                for r in rows
+                if r["stage"] == "dbo"
+                and r["epoch"] in old
+                and r["ns"] < closed[r["service"]]
+            }
+            if hooks != survivors & set(range(profile.attention_ranks)):
+                raise AssertionError(f"Missing online DBO receives: {hooks}")
+        if profile.async_scheduling:
+            queued = {
+                r["service"]
+                for r in rows
+                if r["stage"] == "async"
+                and r["requests"] > 1
+                and r["ns"] < closed[r["service"]]
+            }
+            if queued != set(closed).intersection(ATTENTION):
+                raise AssertionError("Missing online multi-request Future")
     captured = stamps("f_captured", f)
     recaptured = stamps("a_recaptured", survivors & a)
     verified = stamps("a_verified", a)
@@ -487,6 +578,8 @@ class SwitchServices(Services):
             raise AssertionError("; ".join(self.timing_errors))
         elif graph:
             check_replays(self.profile, path, self.epoch)
+        if self.profile.name.startswith("p6-"):
+            check_features(self, path, self.epoch)
         return answers
 
     async def submit(self, client, targets, change, pause):
@@ -535,7 +628,7 @@ class SwitchServices(Services):
         if skew:
             (RESULTS / "skew").mkdir()
         survivors = {n: ident for n, ident in before.items() if n not in victims}
-        traffic = () if case == "p5-g1" else ATTENTION
+        traffic = () if case == "p5-g1" else tuple(n for n in ATTENTION if n in before)
         events: dict[str, dict] = {
             name: dict(tokens=[], samples=[]) for name in traffic
         }
@@ -553,6 +646,34 @@ class SwitchServices(Services):
             for name in traffic
         }
         tasks = list(streams.values())
+        # Exercise both microbatches / local DP replicas under sustained load.
+        # Keep one primary stream per service for the P3 timing definition.
+        extra: dict[str, dict] = {}
+        concurrency = (
+            4
+            if self.profile.sp
+            else 2
+            if self.profile.dbo or self.profile.async_scheduling
+            else 1
+        )
+        for name in traffic:
+            if name not in survivors:
+                continue
+            for index in range(1, concurrency):
+                key = f"{name}-{index}"
+                extra[key] = dict(tokens=[])
+                first[key] = asyncio.Event()
+                tasks.append(
+                    asyncio.create_task(
+                        stream(
+                            client,
+                            self.url(name, "/v1/completions"),
+                            first[key],
+                            path / f"{key}.sse",
+                            extra[key],
+                        )
+                    )
+                )
         attempts = {}
         try:
             async with asyncio.timeout(self.profile.timeout):
@@ -591,14 +712,12 @@ class SwitchServices(Services):
                     save(path / "attempts.json", attempts)
                     if reject and attempt == 0:
                         (RESULTS / f"reject-{change}").touch()
-                    if case in ("p4-t4", "p5-g5") and attempt == 1:
-                        # The retry can otherwise finish inside one sampling cycle.
+                    hold = (reject and attempt == 1 and not case.startswith("p3-")) or (
+                        case.startswith("p6-") and not victims
+                    )
+                    if hold:
                         early = {k: v for k, v in targets.items() if k != "F1"}
                         await self.submit(client, early, change, pause)
-                        await wait_retry_progress(
-                            change, self.profile.attention_ranks, events, tasks
-                        )
-                        await self.submit(client, {"F1": targets["F1"]}, change, pause)
                     else:
                         await self.submit(client, targets, change, pause)
                     if attempt == 0:
@@ -614,6 +733,11 @@ class SwitchServices(Services):
                                         )
                                     )
                                 )
+                    if hold:
+                        await wait_progress(
+                            change, self.profile.attention_ranks, events, tasks
+                        )
+                        await self.submit(client, {"F1": targets["F1"]}, change, pause)
                     if reject and attempt == 0:
                         await self.wait_failed(
                             client, targets, change, expect_paused=pause
@@ -627,6 +751,15 @@ class SwitchServices(Services):
                         # SIGKILL of this process group is already verified by inject().
                         continue
                     await asyncio.wait_for(task, STREAM_TIMEOUT)
+                if extra:
+                    closed = {
+                        r["service"]: r["ns"]
+                        for r in traces()
+                        if r["stage"] == "closed" and r["change"] == change
+                    }
+                    for key, event in extra.items():
+                        if event["abort"] < closed[key.split("-")[0]]:
+                            raise AssertionError(f"{key}: early abort")
                 for uid, assignments in attempts.items():
                     for name, body in assignments.items():
                         reply = await client.post(
@@ -671,6 +804,8 @@ class SwitchServices(Services):
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             save(path / "traffic.json", events)
+            if extra:
+                save(path / "extra-streams.json", extra)
 
 
 async def isolate(stage, services, record):

@@ -47,7 +47,7 @@ out=$(realpath "$OUT")
 echo "结果目录：$out"
 echo "验证提交 $REV，镜像提交 $image_rev，镜像 ID $image_id"
 inputs=$(printf '%s\n' "$REV" "$image_id" "$image_rev" "$TP1_DIES" "$TP2_DIES" "$MODEL" "$DSPARK_MODEL" "$W8A8_MODEL" "$W8A8_DIES" "$IFACE" "$CANN")
-if [[ "${1:-}" == p[012]-* ]]; then
+if [[ "${1:-}" == p[012]-* || "${1:-}" == p6-pull-* ]]; then
     ONLINE_DIES=${ONLINE_DIES:-8,9,10,11}
     [[ "$ONLINE_DIES" =~ ^[0-9]+(,[0-9]+){3}$ ]] || { echo "在线实验需要四张 DIE"; exit 2; }
     inputs+=$'\n'"ONLINE_DIES=$ONLINE_DIES"
@@ -64,8 +64,8 @@ run_case() {
     local name=$1 dies id status gate="" checkpoint=$MODEL folder="$out/$1"
     local -a args=() ids=()
     case "$name" in
-        p3-s[1-6]|p5-g[12]) dies=$TP1_DIES ;;
-        p[012]-*)
+        p3-s[1-6]|p5-g[12]|p6-dbo) dies=$TP1_DIES ;;
+        p[012]-*|p6-pull-*)
             dies=${ONLINE_DIES:?请单独运行在线实验}
             checkpoint=""
             ;;
@@ -74,7 +74,7 @@ run_case() {
             checkpoint=$DSPARK_MODEL
             gate=preflight-dspark
             ;;
-        preflight-w8a8|w8a8-graph)
+        preflight-w8a8|w8a8-graph|p6-w8a8)
             gate=preflight-w8a8
             dies=$W8A8_DIES
             checkpoint=$W8A8_MODEL
@@ -142,6 +142,7 @@ for case_id in "$@"; do
     fi
     case "$case_id" in
         p3-s[1-6]|p4-t[1-5]|p4-seq|p5-g[1-6]) ;;
+        p6-tp4|p6-w8a8|p6-dbo|p6-sp|p6-async|p6-dbo-async|p6-pull-idle|p6-pull-busy) ;;
         p2-idle|p2-busy|p2-a1|p2-f1) ;;
         p0-control|p0-a1|p0-a0|p0-published|p0-before-cs|p1-busy|p1-idle|p1-fail) ;;
         p1-idle-h2d|p1-busy-h2d) ;;
