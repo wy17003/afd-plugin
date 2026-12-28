@@ -472,18 +472,21 @@ def validate_recovery_runtime(
     pull = _coerce_bool(extra.get("ffn_mega_moe", False), field_name="ffn_mega_moe")
     if afd.num_attention_ranks % width:
         raise ValueError("AFD recovery requires complete Attention TP domains")
-    if pull and (
-        width != 1
-        or graph_world
-        or spec is None
-        or spec.method != "dspark"
-        or recovery_attention_features(config) != ("draft",)
-        or parallel.distributed_executor_backend != "uni"
-    ):
-        raise ValueError(
-            "MegaPull DSpark recovery requires synchronous eager TP1 uni on both roles"
-        )
-    if graph_world or advanced:
+    if pull:
+        features = recovery_attention_features(config)
+        backend = "mp" if attention and width > 1 else "uni"
+        if (
+            graph_world
+            or parallel.distributed_executor_backend != backend
+            or not (
+                (width == 1 and features == ("draft",)) or (width == 2 and not features)
+            )
+        ):
+            raise ValueError(
+                "MegaPull recovery requires synchronous eager execution: "
+                "Attention TP1 uni or plain TP2 mp, FFN TP1 uni"
+            )
+    if graph_world or advanced or pull:
         modes = {"FULL", "FULL_DECODE_ONLY"} if attention else {"FULL"}
         if (
             width not in (1, 2, 4)

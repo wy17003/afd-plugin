@@ -365,6 +365,10 @@ def test_fixed_slot_graph_recovery_admission(width, mode, pull, allowed, eager_p
         ("pull-dspark", 1, True, False),
         ("pull-draft-graph", 1, False, False),
         ("pull-async", 1, False, False),
+        ("pull", 2, False, True),
+        ("pull", 2, True, False),
+        ("pull", 4, False, False),
+        ("pull-async-only", 2, False, False),
         ("draft-graph", 1, False, False),
         ("draft-graph", 1, True, True),
         ("mtp", 1, False, False),
@@ -388,11 +392,21 @@ def test_recovery_attention_execution_modes(feature, width, graph, allowed):
     config.lora_config = None
     config.cache_config = SimpleNamespace(enable_prefix_caching=False)
     config.model_config.enforce_eager = not graph
-    config.scheduler_config.async_scheduling = feature in ("async", "pull-async")
-    if feature.startswith("pull-"):
+    config.scheduler_config.async_scheduling = feature in (
+        "async",
+        "pull-async",
+        "pull-async-only",
+    )
+    if feature.startswith("pull"):
         config.additional_config["afd"]["connector_extra_config"]["ffn_mega_moe"] = True
-    if feature in ("dspark", "draft-graph", "mtp", "dbo-draft") or feature.startswith(
-        "pull-"
+    if feature in (
+        "dspark",
+        "draft-graph",
+        "mtp",
+        "dbo-draft",
+        "pull-dspark",
+        "pull-draft-graph",
+        "pull-async",
     ):
         config.speculative_config = SimpleNamespace(
             method="mtp" if feature == "mtp" else "dspark",

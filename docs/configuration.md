@@ -77,7 +77,7 @@ one or two Attention and two FFN services, with native vLLM fault
 tolerance disabled. TP1 supports local `uni` or
 `mp` executors. FFN remains TP1 with EP.
 
-For experimental multi-TP Attention use AsyncPush, a complete local TP
+For experimental multi-TP Attention use AsyncPush or plain W4A8 MegaPull TP2, a complete local TP
 domain per EngineCore and `--distributed-executor-backend mp`.
 Disable PP, CP and KV transfer.
 Set `connector_extra_config.attn_ranks_per_dp` to the Attention TP width on
@@ -165,7 +165,8 @@ are identical, including on retries. Use one value for all survivors:
   Use this when required experts are unavailable.
 - `false`: continue serving while the new group is prepared. Use AsyncPush
   with FFN TP1 (uni) and Attention TP1 (uni) or local TP2/TP4 (mp), or
-  experimental W4A8 MegaPull with synchronous eager TP1 (uni) on both roles.
+  experimental W4A8 MegaPull with synchronous eager Attention TP1 (uni)
+  or TP2 (mp) and FFN TP1 (uni).
   Unsupported groups return 409. The final switch can abort requests.
   No commit POST is needed.
 
@@ -185,8 +186,10 @@ accepted combinations. These are admission rules, not hardware results.
 
 For online MegaPull rebuild both native kernels and the binding on every
 rank. Each FFN window needs one [publication slot per Attention rank](design/npu/async_ffn_runtime.md#opt-in-pull-execution-session).
-If the configured window cannot hold all slots, the group retains legacy
-immediate recovery. For a missing expert use immediate pause. See the
+If the configured window cannot hold all slots, TP1 retains legacy
+immediate recovery. TP2 requires inboxes for both pause policies and
+rejects insufficient capacity. Use TP2 without DBO, SP, graphs, async
+scheduling or speculation. For a missing expert use immediate pause. See the
 [A3 evidence and loss boundaries](support.md) before deferring pause:
 an in-flight result can still target the lost rank.
 

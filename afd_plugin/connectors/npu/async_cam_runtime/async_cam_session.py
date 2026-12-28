@@ -292,6 +292,8 @@ class PullCAMSession(_RecoverableCAMSession):
             tp_size,
         ]
         self._pending: tuple[AFDTransferContext, Tensor, Tensor] | None = None
+        self._ordered_tp = self.recovery and tp_size > 1
+        self._fenced_payload: tuple[AFDTransferContext, Tensor, Tensor] | None = None
         self._defer_status = False
         self.receiver_finished = False
         self._idle_enabled = False
@@ -345,17 +347,28 @@ class PullCAMSession(_RecoverableCAMSession):
             raise RuntimeError("Pull window is pending; finish Combine before Dispatch")
         # A launch can enqueue work before raising; retain ownership on failure.
         with self.submission() as admitted:
-            if not admitted:
+            if not admitted and not self._ordered_tp:
                 raise CAMReceiverStoppedError(self)
             self._pending = payload
-            torch.ops.afd_ascend.afd_mega_dispatch_send(**args)
+            if admitted:
+                torch.ops.afd_ascend.afd_mega_dispatch_send(**args)
 
     def combine(self, stage: int, **args: Tensor | int | str | None) -> Tensor:
         import torch
 
         with self.submission() as admitted:
             if not admitted:
-                raise CAMReceiverStoppedError(self)
+                if not self._ordered_tp:
+                    raise CAMReceiverStoppedError(self)
+                # Only the first refused Combine can own a published shard.
+                # Keep its references through the device fence and retirement.
+                # Later pairs are host-only, but still feed the real TP gather.
+                if self._fenced_payload is None:
+                    self._fenced_payload = self._pending
+                self._pending = None
+                return cast("Tensor", args["expand_x"]).new_zeros(
+                    (cast(int, args["batch_size"]), cast(int, args["hidden_size"]))
+                )
             output = torch.ops.afd_ascend.afd_mega_combine_recv(
                 **args, max_seq_len=self.max_num_batched_tokens, tp_size=self.tp_size
             )
@@ -382,6 +395,10 @@ class PullCAMSession(_RecoverableCAMSession):
         # The model runner batches this fence outside the DBO receive hook.
         status = int(self.comm_args.view(torch.int64)[PULL_FAILURE_INDEX].item())
         if status == PULL_CANCELLED and self._stopped:
+            if self._ordered_tp and self.startup.world_rank < self.startup.attn_size:
+                # Native STOP produced a zero shard. Finish execute/sample
+                # on every TP rank; the Worker isolates this step's output.
+                return
             raise CAMReceiverStoppedError(self)
         if status:
             raise RuntimeError(f"AFD pull transaction failed with status {status}")
@@ -430,6 +447,7 @@ class PullCAMSession(_RecoverableCAMSession):
     def release(self) -> None:
         super().release()
         self._pending = None
+        self._fenced_payload = None
 
     def keep_serving(self, shutdown_requested: bool) -> bool:
         # Rank zero may have died. Only normal shutdown still needs pull_quiet.

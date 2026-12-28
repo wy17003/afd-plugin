@@ -58,6 +58,12 @@ AFD_PULL_DEVICE constexpr uint64_t InboxStride(const Layout &layout) {
     return layout.bytes - layout.header;
 }
 
+AFD_PULL_DEVICE constexpr bool FitsInbox(const Shape &shape, const Layout &layout,
+                                        uint64_t stride, uint64_t bytes) {
+    return (shape.tp == 1 || shape.tp == 2) && stride == InboxStride(layout) &&
+           shape.attnRanks * stride <= bytes;
+}
+
 AFD_PULL_DEVICE constexpr uint64_t PublicationOffset(const Layout &layout, uint64_t stride, uint32_t source) {
     return stride ? source * stride : layout.header;
 }
