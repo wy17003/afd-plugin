@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Device work for the isolated, four-process Async CAM probes."""
+"""Device work for the isolated Async CAM probes."""
 
 from __future__ import annotations
 
@@ -31,6 +31,8 @@ from afd_plugin.connectors.npu.async_cam_runtime.async_cam_mega import (
     AsyncCAMMegaExecutor,
 )
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_session import (
+    PULL_CANCELLED,
+    PULL_FAILURE_INDEX,
     PULL_INBOX_STRIDE_INDEX,
     PULL_STOP_INDEX,
     PUSH_CANCEL_FP16_ELEMENTS,
@@ -63,10 +65,12 @@ INJECTED = "P1 injected F1 candidate plan failure"
 PRIMED = ATTENTION * (1 + len(LAYERS))
 # Cam::Pull::State word offsets in afd_pull_layout.h.
 PULL_EPOCH = 0
+PULL_ACTIVE_SEQUENCE = 40
 PULL_COMPLETED = 96
 PULL_LAST_SEQUENCE = 112
 PULL_WORDS_PER_LINE = 8
-PULL_SWITCH_CASES = ("p7-pull-", "p8-pull-")
+PULL_SWITCH_CASES = ("p7-pull-", "p8-pull-", "p10-")
+TP2_REFERENCE = "p10-reference"
 # 2d175f60 p7-pull-switch: SHA-256 of the two raw BF16 storages per A,
 # ordered exactly as reference-{rank}.pt (both F, then empty F1).
 P7_DIGESTS = (
@@ -120,8 +124,10 @@ class SwitchConnector(CAMAsyncAFDConnector):
 def connector_for(
     rank: int, case: str, replacement: str | None
 ) -> CAMAsyncAFDConnector:
-    attention = rank < ATTENTION
-    offset = rank if attention else rank - ATTENTION
+    tp = 2 if case.startswith("p10-") else 1
+    attention = rank < ATTENTION * tp
+    offset = rank if attention else rank - ATTENTION * tp
+    local_tp = tp if attention else 1
     config = SimpleNamespace(
         additional_config={
             "afd": {
@@ -129,9 +135,9 @@ def connector_for(
                 "role": "attention" if attention else "ffn",
                 "async_dp": True,
                 "compute_gate_on_attention": True,
-                "num_attention_ranks": ATTENTION,
+                "num_attention_ranks": ATTENTION * tp,
                 "num_ffn_ranks": WORLD - ATTENTION,
-                "dp_rank_offset" if attention else "ep_rank_offset": offset,
+                "dp_rank_offset" if attention else "ep_rank_offset": offset // local_tp,
                 "host": os.environ["HCCL_IF_IP"],
                 "port": TARGET_PORT
                 if replacement
@@ -140,7 +146,7 @@ def connector_for(
                 "connector_extra_config": {
                     "dynamicQuant": 1,
                     "ffn_mega_moe": case.startswith(("p6-pull-", *PULL_SWITCH_CASES)),
-                    "attn_ranks_per_dp": 1,
+                    "attn_ranks_per_dp": tp,
                     "hccl_buffer_size": int(os.environ["HCCL_BUFFSIZE"]),
                 },
             }
@@ -148,6 +154,7 @@ def connector_for(
         model_config=SimpleNamespace(
             dtype=torch.bfloat16,
             enforce_eager=True,
+            hf_text_config=SimpleNamespace(model_type="deepseek_v4"),
             hf_config=SimpleNamespace(
                 hidden_size=HIDDEN,
                 num_experts_per_tok=TOP_K,
@@ -155,11 +162,16 @@ def connector_for(
             ),
         ),
         parallel_config=SimpleNamespace(
-            distributed_executor_backend="uni",
+            distributed_executor_backend="mp" if local_tp > 1 else "uni",
+            nnodes_within_dp=1,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            enable_eplb=False,
             enable_dbo=False,
             use_ubatching=False,
             use_sequence_parallel_moe=False,
-            tensor_parallel_size=1,
+            tensor_parallel_size=local_tp,
             data_parallel_size=1,
             data_parallel_size_local=1,
             _api_process_count=1,
@@ -168,6 +180,9 @@ def connector_for(
             max_num_batched_tokens=MAX_TOKENS, async_scheduling=False
         ),
         speculative_config=None,
+        cache_config=SimpleNamespace(enable_prefix_caching=False),
+        lora_config=None,
+        kv_transfer_config=None,
     )
     factory = (
         SwitchConnector
@@ -211,8 +226,16 @@ class Candidate(AsyncCAMGraphStartup):
 
 
 class Probe:
-    def __init__(self, rank: int, case: str, path: Path, replacement: str | None):
+    def __init__(
+        self,
+        rank: int,
+        case: str,
+        path: Path,
+        replacement: str | None,
+        turns: Connection | None,
+    ):
         self.rank, self.case, self.path = rank, case, path
+        self.turns = turns
         self.gate = threading.Event()
         self.stop = threading.Event()
         self.pending = threading.Event()
@@ -246,12 +269,15 @@ class Probe:
         # No shared native rendezvous, launcher or watchdog can kill survivors.
         dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
         self.cam = cam = connector_for(rank, case, replacement)
+        self.ffn = rank >= cam.attn_size
         self.session = cam.ffn_session()
         self.pull = case.startswith(("p6-pull-", *PULL_SWITCH_CASES))
         expected = PullCAMSession if self.pull else PushCAMSession
-        if not isinstance(self.session, expected) or not self.session.recovery:
-            raise RuntimeError("Unexpected CAM transport or recovery disabled")
-        if rank >= ATTENTION:
+        if not isinstance(self.session, expected) or self.session.recovery != (
+            case != TP2_REFERENCE
+        ):
+            raise RuntimeError("Unexpected CAM transport or recovery mode")
+        if self.ffn:
             layers = SyntheticModel(DEVICE, True, weight_seed=rank).layers
             signature = expert_weight_signature(layers, cam_receive_capacity())
             if self.pull:
@@ -260,7 +286,7 @@ class Probe:
                     topology=cam.topology,
                     max_num_batched_tokens=MAX_TOKENS,
                     topk=TOP_K,
-                    tp_size=1,
+                    tp_size=cam.tp_size,
                     capacity=cam_receive_capacity(),
                 )
                 signature = "native_mc2:" + signature
@@ -286,7 +312,7 @@ class Probe:
             )
             if not self.host_zero.is_pinned():
                 raise RuntimeError("H2D zero source is not pinned")
-        if rank >= ATTENTION:
+        if self.ffn:
             if not replacement:
                 self.start_receiver()
         else:
@@ -309,6 +335,11 @@ class Probe:
     def check_inbox(self):
         state = self.session.comm_args.view(torch.int64)
         stride = int(state[PULL_INBOX_STRIDE_INDEX].item())
+        if self.case == TP2_REFERENCE:
+            if stride != 0:
+                raise RuntimeError("Reference must use the original Attention window")
+            print("legacy TP2 window", flush=True)
+            return
         if stride <= 0 or stride != self.session.inbox_stride:
             raise RuntimeError("Missing FFN-local publication slots")
         print("inbox_stride", stride, flush=True)
@@ -343,7 +374,10 @@ class Probe:
             if previous == self.work == PRIMED and not session.pull_has_active_source():
                 self.idle_returns += 1
                 self.pending.set()
-                if self.case == "p8-pull-published" and not self.gate.is_set():
+                if (
+                    self.case in ("p8-pull-published", "p10-published")
+                    and not self.gate.is_set()
+                ):
                     self.held.set()
                     self.gate.wait()
                     receive()
@@ -425,8 +459,20 @@ class Probe:
         self.stream = torch.npu.current_stream().npu_stream
         if isinstance(self.cam, SwitchConnector) and not self.pull:
             self.cam.data_stream = torch.npu.current_stream()
-        while not self.stop.is_set():
+        while True:
             slot = len(self.traffic) % len(LAYERS)
+            if self.turns is not None and self.turns.readable:
+                turn = self.turns.recv()
+                if turn is None:
+                    break
+                if turn != slot:
+                    raise RuntimeError("TP peers requested different model layers")
+            else:
+                turn = None if self.stop.is_set() else slot
+                if self.turns is not None:
+                    self.turns.send(turn)
+                if turn is None:
+                    break
             actual = self.exchange(slot)
             if not torch.equal(actual, self.references[slot]):
                 torch.save(
@@ -588,6 +634,21 @@ class Probe:
                     hashlib.sha256(t.contiguous().view(torch.uint8).numpy()).hexdigest()
                     for t in self.references
                 )
+                if self.cam.tp_size == 2:
+                    if self.case != TP2_REFERENCE:
+                        original = torch.load(
+                            Path("/reference") / f"reference-{self.rank}.pt",
+                            weights_only=True,
+                        )
+                        if not all(
+                            torch.equal(x, y) and x.dtype == y.dtype == torch.bfloat16
+                            for x, y in zip(self.references, original, strict=True)
+                        ):
+                            raise RuntimeError(
+                                "TP2 result differs from legacy MegaPull"
+                            )
+                        self.references = original
+                    return {"tp2_bf16": digests, "recovery": self.session.recovery}
                 if digests != P7_DIGESTS[self.rank]:
                     raise RuntimeError(f"Different BF16 outputs from P7: {digests}")
                 return {"p7_bf16": digests}
@@ -610,6 +671,35 @@ class Probe:
             if not self.held.wait(remaining_seconds(deadline)):
                 raise TimeoutError("F did not reach injection point")
             return {"completed": self.work}
+        elif action == "partial":
+            # Only the first A1 shard publishes. With no sibling COMMIT, the
+            # enqueued native Combine cannot finish until the real STOP copy.
+            self.exchange(0, publish_only=True)
+            with self.cam.attention_step():
+                output = self.cam.recv_ffn_output(self.inputs[0][0])
+                done = torch.npu.Event()
+                done.record()
+                if done.query():
+                    raise RuntimeError("Combine returned on a partial TP publication")
+                self.session.stop_submitting()
+                self.session.issue_cancel_copy()
+            status = int(
+                self.session.comm_args.view(torch.int64)[PULL_FAILURE_INDEX].item()
+            )
+            sequence = int(
+                self.session.comm_args.view(torch.int64)[PULL_ACTIVE_SEQUENCE].item()
+            )
+            if (
+                status != PULL_CANCELLED
+                or sequence != PRIMED // ATTENTION + 1
+                or output.dtype != torch.bfloat16
+                or output.shape != self.inputs[0][0].shape
+                or output.count_nonzero().item()
+            ):
+                raise RuntimeError("Native TP STOP did not return a zero shard")
+            return dict(
+                status=status, sequence=sequence, cancelled_rows=output.shape[0]
+            )
         elif action == "publish":
             self.exchange(0, publish_only=True)
             if self.pull:
@@ -659,7 +749,7 @@ class Probe:
             self.old_count = len(self.traffic)
             # Each A sends exactly one striped verification transfer before load.
             self.warmups = ATTENTION
-            if self.rank >= ATTENTION:
+            if self.ffn:
                 self.start_receiver()
             self.cam.verify_session(change, deadline)
             if self.pull:
@@ -681,7 +771,7 @@ class Probe:
         elif action in ("stop", "freeze"):
             self.retiring = action == "freeze"
             self.stop.set()
-            if self.rank >= ATTENTION and (not self.pull or self.retiring):
+            if self.ffn and (not self.pull or self.retiring):
                 self.session.stop_submitting()
                 self.session.issue_cancel_copy()
             if self.thread is not None:
@@ -690,26 +780,32 @@ class Probe:
                     raise RuntimeError("Data thread did not stop")
             if self.cam.has_pending_attention:
                 raise RuntimeError("Old execution did not stop cleanly")
-            if action == "freeze" and self.rank < ATTENTION:
+            if action == "freeze" and not self.ffn:
                 # A exits at a complete DS/CR boundary, before F stops receiving.
                 self.session.stop_submitting()
                 self.session.issue_cancel_copy()
             if self.pull and not self.retiring:
                 torch.npu.synchronize()
                 self.session.check_pull_status()
-            elif self.rank >= ATTENTION or action == "freeze":
+            elif self.ffn or action == "freeze":
                 if not self.session.wait_submissions_stopped(deadline):
                     raise TimeoutError("Active CAM submissions")
                 torch.npu.synchronize()
-                if self.rank >= ATTENTION and not self.pull:
+                if self.ffn and not self.pull:
                     self.session.confirm_shutdown()
-            if self.rank < ATTENTION and action == "stop":
+            if self.ffn and self.retiring and self.case == "p10-partial":
+                last = PULL_LAST_SEQUENCE + PULL_WORDS_PER_LINE
+                seq = int(self.session.comm_args.view(torch.int64)[last].item())
+                if seq != PRIMED // ATTENTION or self.session.pull_has_active_source():
+                    raise RuntimeError("F consumed an incomplete TP transaction")
+                print("partial A1 skipped", seq, flush=True)
+            if not self.ffn and action == "stop":
                 (self.path / f"times-{self.rank}.json").write_text(
                     json.dumps(self.traffic)
                 )
             return {
                 "completed": len(self.traffic) - self.old_count,
-                "measured": self.work - self.warmups if self.rank >= ATTENTION else 0,
+                "measured": self.work - self.warmups if self.ffn else 0,
                 "fenced": time.monotonic_ns(),
             }
         elif action == "drained":
@@ -735,7 +831,7 @@ class Probe:
                 dist.destroy_process_group(group)
                 session.release()
                 self.candidate = None
-            if self.pull and self.rank >= ATTENTION:
+            if self.pull and self.ffn:
                 self.session.finish_receiver()
             self.cam.close()
             dist.destroy_process_group()
@@ -746,8 +842,15 @@ class Probe:
 
 
 @torch.inference_mode()
-def run(rank: int, case: str, path: Path, pipe: Connection, replacement: str | None):
-    probe = Probe(rank, case, path, replacement)
+def run(
+    rank: int,
+    case: str,
+    path: Path,
+    pipe: Connection,
+    replacement: str | None,
+    turns: Connection | None,
+):
+    probe = Probe(rank, case, path, replacement, turns)
     pipe.send(
         (
             "ready",

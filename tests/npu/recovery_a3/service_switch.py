@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""P3–P9: exercise fixed-slot services with client and per-rank timestamps."""
+"""P3–P10: exercise fixed-slot services with client and per-rank timestamps."""
 
 from __future__ import annotations
 
@@ -65,6 +65,7 @@ ROUNDS = {
     "p9-pull": (("A1",), ("F1",)),
     "p9-target": ((),),
     "p9-graphs": (("A1",), ("F1",)),
+    "p10-seq": ((), ("A1",), ("F1",)),
 }
 SAMPLE_INTERVAL = 0.05
 MS = 1_000_000
@@ -74,11 +75,13 @@ ATTENTION = ("A0", "A1")
 SKEW = RESULTS / "skew"
 GATE_TIMEOUT = 45
 FAILURE_TIMEOUT = 60
-# 2d175f60 p7-rotate and p7-f1, both A services, before and after cutover.
+# 2d175f60 P7 and 002f2f3 p4-seq TP2 share the same fixed completion.
 P7_ANSWER = "87c6d4aecdac6094c6f467a608fb9d4b6fb0d3a2a6f97a95a7b54473403a9a04"
 
 
 def switch_profile(name):
+    if name == "p10-seq":
+        return Profile(name, tp=2, pull=True)
     if name.startswith("p9-"):
         graphs = name == "p9-graphs"
         return Profile(
@@ -183,7 +186,7 @@ async def wait_skew(before):
         raise AssertionError("Expected the same A0 decode with only TP0 submitted")
 
 
-def verify_skew(path, change, start, epoch):
+def verify_skew(path, change, start, epoch, *, pull):
     evidence = {p.stem: json.loads(p.read_text()) for p in SKEW.glob("*.json")}
     save(path / "skew.json", evidence)
     for rank in (0, 1):
@@ -208,6 +211,16 @@ def verify_skew(path, change, start, epoch):
             raise AssertionError(f"TP{rank} did not drain the held AllGather")
     if not evidence["0-submit"]["ns"] < evidence["0-pending"]["ns"] < start:
         raise AssertionError("Missing pending TP0 AllGather before F1 failure")
+    if pull:
+        neutral = evidence["1-neutral"]
+        if (
+            any(
+                neutral[k] != evidence["1-before"][k]
+                for k in ("pid", "shape", "dtype", "dim")
+            )
+            or not evidence["0-held"]["ns"] < neutral["ns"] < evidence["1-submit"]["ns"]
+        ):
+            raise AssertionError("TP1 did not gather the cancelled Pull shard")
 
 
 async def stream(client, url, first, log, events):
@@ -542,7 +555,7 @@ def summarize(path, changes, events, before, start, ready, pause, profile):
             if item["device_epoch"] != summary["epoch"] or item["stop"] != 0:
                 raise AssertionError(f"Stale Pull device state: {item}")
             if item["rank"] >= profile.attention_ranks and (
-                item["completed"] < profile.attention_ranks
+                item["completed"] < profile.attention_ranks // profile.tp
             ):
                 raise AssertionError(f"Missing native FFN probe transactions: {item}")
         if len(changes) == 2:
@@ -769,7 +782,7 @@ class SwitchServices(Services):
         case = self.profile.name
         pause = case == "p3-s5" or "F1" in victims
         reject = case in ("p3-s4", "p3-s5", "p4-t4", "p5-g5", "p7-rotate", "p9-target")
-        skew = case in ("p4-t3", "p4-seq") and "F1" in victims
+        skew = case in ("p4-t3", "p4-seq", "p10-seq") and "F1" in victims
         if skew:
             (RESULTS / "skew").mkdir()
         survivors = {n: ident for n, ident in before.items() if n not in victims}
@@ -861,7 +874,7 @@ class SwitchServices(Services):
                     if reject and attempt == 0:
                         (RESULTS / f"reject-{change}").touch()
                     hold = (reject and attempt == 1 and not case.startswith("p3-")) or (
-                        case.startswith("p6-") and not victims
+                        case.startswith(("p6-", "p10-")) and not victims
                     )
                     if hold:
                         early = {k: v for k, v in targets.items() if k != "F1"}
@@ -939,7 +952,13 @@ class SwitchServices(Services):
                     self.profile,
                 )
                 if skew:
-                    verify_skew(path, change, start, metrics["old_epoch"])
+                    verify_skew(
+                        path,
+                        change,
+                        start,
+                        metrics["old_epoch"],
+                        pull=self.profile.pull,
+                    )
                 self.timing_errors = metrics["timing_errors"]
                 if self.epoch is not None and self.epoch != metrics["old_epoch"]:
                     raise AssertionError("Lost previous generation")

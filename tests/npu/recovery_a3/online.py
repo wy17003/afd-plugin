@@ -25,7 +25,8 @@ from uuid import uuid4
 
 A = (0, 1)
 F = (2, 3)
-ALL = A + F
+TP2_ATTENTION = (0, 1, 2, 3)
+TP2_FFN = (4, 5)
 CASES = (
     "p0-control",
     "p0-a1",
@@ -46,6 +47,10 @@ CASES = (
     "p7-pull-switch",
     "p7-pull-a1",
     "p8-pull-published",
+    "p10-reference",
+    "p10-switch",
+    "p10-partial",
+    "p10-published",
 )
 STARTUP_S = 180
 COMMAND_S = 30
@@ -63,6 +68,7 @@ def worker(
     path: Path,
     pipe: Connection,
     replacement: str | None,
+    turns: Connection | None,
 ):
     os.environ["ASCEND_RT_VISIBLE_DEVICES"] = die
     suffix = "-replacement" if replacement else ""
@@ -82,7 +88,7 @@ def worker(
     threading.excepthook = fatal
     from tests.npu.recovery_a3.online_worker import run
 
-    run(rank, case, path, pipe, replacement)
+    run(rank, case, path, pipe, replacement, turns)
 
 
 def stats(times: list[int], start: int, end: int) -> dict:
@@ -101,6 +107,10 @@ class Experiment:
         self.change = str(uuid4())
         self.children: dict[int, BaseProcess] = {}
         self.pipes: dict[int, Connection] = {}
+        self.tp = 2 if case.startswith("p10-") else 1
+        self.attention = TP2_ATTENTION if self.tp == 2 else A
+        self.ffn = TP2_FFN if self.tp == 2 else F
+        self.turns: dict[int, Connection] = {}
         self.round_deadline: float | None = None
         self.result = dict(case=case, change_id=self.change, passed=False)
 
@@ -184,11 +194,20 @@ class Experiment:
         # This harness runs in Linux containers; Windows stubs give
         # PipeConnection instead of the POSIX Connection type.
         parent, endpoint = cast(tuple[Connection, Connection], ctx.Pipe())
+        # Synthetic ranks have no scheduler. Send only the leader's next
+        # workload slot (or end of load) so neither shard stops one step early.
+        if self.tp == 2 and rank in self.attention and rank % self.tp == 0:
+            reader, writer = cast(tuple[Connection, Connection], ctx.Pipe(False))
+            self.turns[rank], self.turns[rank + 1] = writer, reader
+        turns = self.turns.pop(rank, None)
         proc = ctx.Process(
-            target=worker, args=(rank, die, self.case, self.path, endpoint, replacement)
+            target=worker,
+            args=(rank, die, self.case, self.path, endpoint, replacement, turns),
         )
         proc.start()
         endpoint.close()
+        if turns is not None:
+            turns.close()
         self.children[rank], self.pipes[rank] = proc, parent
 
     def run(self, dies):
@@ -199,8 +218,13 @@ class Experiment:
         if len(epochs) != 1 or 0 in epochs:
             raise RuntimeError("Initial epoch mismatch")
         self.result["epoch"] = epochs.pop()
-        self.call("prime", A)
-        if self.case.startswith(("p2-", "p7-pull-", "p8-pull-")):
+        self.call("prime", self.attention)
+        if self.case == "p10-reference":
+            self.call("idle", self.ffn)
+            self.stop(self.attention)
+            self.result["passed"] = True
+            return
+        if self.case.startswith(("p2-", "p7-pull-", "p8-pull-", "p10-")):
             self.switch(dies, ready)
             return
         # Repeat the P1 construction-only protocol with the native Pull transport.
@@ -262,21 +286,20 @@ class Experiment:
         self.finish_metrics(sources, spans, completed, candidate if p1 else {})
 
     def switch(self, dies, ready):
-        published = self.case == "p8-pull-published"
-        self.call("hold" if published else "idle", F)
-        victim = {
-            "p2-a1": A[1],
-            "p7-pull-a1": A[1],
-            "p8-pull-published": A[1],
-            "p2-f1": F[1],
-        }.get(self.case)
-        live = tuple(rank for rank in A if rank != victim)
+        published = self.case in ("p8-pull-published", "p10-published")
+        self.call("hold" if published else "idle", self.ffn)
+        victims: tuple[int, ...] = ()
+        if published or self.case in ("p2-a1", "p7-pull-a1", "p10-partial"):
+            victims = self.attention[self.tp :]
+        elif self.case == "p2-f1":
+            victims = (F[1],)
+        live = tuple(rank for rank in self.attention if rank not in victims)
         sources = live if self.case not in ("p2-idle", "p2-f1") else ()
         baseline = None
         if published:
             # Both receivers are between fused launches. Prove completion of
             # A1's orphaned publication before any healthy source can race it.
-            self.call("publish", (A[1],))
+            self.call("publish", victims)
         elif sources:
             self.call("load", sources)
             baseline = self.observe(sources, BASELINE_S)
@@ -285,29 +308,38 @@ class Experiment:
         self.round_deadline = time.monotonic() + SWITCH_S
         start = self.record("round_begin")
         restart = start
-        if victim is not None:
-            self.kill_victim(victim)
+        if victims:
+            if self.case == "p10-partial":
+                self.result["partial"] = self.call("partial", victims[:1])
+            for victim in victims:
+                self.kill_victim(victim)
             if published:
-                self.result["orphan"] = self.call("release", F)
+                self.result["orphan"] = self.call("release", self.ffn)
                 self.call("load", sources)
                 baseline = self.observe(sources, BASELINE_S)
                 self.result["post_orphan"] = baseline
             restart = time.monotonic_ns()
         # Missing experts cannot serve. Fence the survivors before bringing
         # back the failed F; for A loss the old data plane stays live.
-        paused = victim in F
+        paused = self.case == "p2-f1"
         if paused:
             pause = start
-            frozen = self.freeze(live, tuple(r for r in F if r != victim))
-        if victim is not None:
-            self.launch(victim, dies[victim], self.change)
-            replacement = self.call("ready", (victim,))[victim]
-            if replacement["epoch"] or replacement["pid"] == ready[victim]["pid"]:
-                raise RuntimeError("Expected fresh process without an active CAM group")
-            self.result["replaced"] = dict(
-                rank=victim, old=ready[victim]["pid"], new=replacement["pid"]
-            )
-            ready[victim] = replacement
+            frozen = self.freeze(live, tuple(r for r in self.ffn if r not in victims))
+        if victims:
+            for victim in victims:
+                self.launch(victim, dies[victim], self.change)
+            replacements = self.call("ready", victims)
+            replaced = []
+            for victim, replacement in replacements.items():
+                if replacement["epoch"] or replacement["pid"] == ready[victim]["pid"]:
+                    raise RuntimeError(
+                        "Expected fresh process without an active CAM group"
+                    )
+                replaced.append(
+                    dict(rank=victim, old=ready[victim]["pid"], new=replacement["pid"])
+                )
+                ready[victim] = replacement
+            self.result["replaced"] = replaced if self.tp > 1 else replaced[0]
         prepared = self.call("prepare")
         self.result["candidate"] = prepared
         epochs = {item["epoch"] for item in prepared.values()}
@@ -316,9 +348,9 @@ class Experiment:
         target = epochs.pop()
         if not paused:
             if not sources:
-                self.call("idle", F)
+                self.call("idle", self.ffn)
             pause = self.record("pause_begin")
-            frozen = self.freeze(live, F)
+            frozen = self.freeze(live, self.ffn)
 
         switched = self.call("activate")
         if any(
@@ -327,7 +359,7 @@ class Experiment:
         ):
             raise RuntimeError("Switch did not preserve target membership")
         resume = self.record("resume")
-        self.call("load", A)
+        self.call("load", self.attention)
         self.round_deadline = None
         self.result.update(
             switched=switched,
@@ -335,11 +367,11 @@ class Experiment:
             round_ms=(resume - start) / 1e6,
             frozen=frozen,
         )
-        after = self.observe(A, BASELINE_S)
-        completed = self.stop(A)
+        after = self.observe(self.attention, BASELINE_S)
+        completed = self.stop(self.attention)
         metrics: dict[int, dict] = {}
         self.result["metrics"] = metrics
-        for rank in A:
+        for rank in self.attention:
             times = json.loads((self.path / f"times-{rank}.json").read_text())
             split = frozen[rank]["completed"] if rank in live else 0
             old, new = times[:split], times[split:]
@@ -366,7 +398,9 @@ class Experiment:
                     construct=stats(old, phases["pg"], end),
                     cutover_gap_ms=(new[0] - old[-1]) / 1e6,
                 )
-                if victim is not None:
+                if victims:
+                    if self.case == "p10-partial":
+                        entry["partial_to_exit"] = stats(old, start, restart)
                     entry["restart"] = stats(old, restart, begin)
                     if not entry["restart"]["count"]:
                         raise RuntimeError("Stalled during replacement startup")
@@ -381,11 +415,22 @@ class Experiment:
                 raise RuntimeError(f"A{rank} stalled outside cutover")
         self.result["passed"] = True
 
+    def transactions(self, senders):
+        total = 0
+        for start in self.attention[:: self.tp]:
+            ranks = range(start, start + self.tp)
+            counts = [senders[r]["completed"] for r in ranks if r in senders]
+            if counts:
+                if len(counts) != self.tp or len(set(counts)) != 1:
+                    raise RuntimeError(f"Unequal TP shard completions: {counts}")
+                total += counts[0]
+        return total
+
     def freeze(self, attention, ffn):
         senders = self.call("freeze", attention)
         receivers = self.call("freeze", ffn)
-        expected = sum(item["completed"] for item in senders.values())
-        if self.case == "p8-pull-published":
+        expected = self.transactions(senders)
+        if self.case in ("p8-pull-published", "p10-published"):
             expected += 1
         if any(item["measured"] != expected for item in receivers.values()):
             raise RuntimeError("Old FFN transaction count mismatch")
@@ -393,8 +438,8 @@ class Experiment:
 
     def stop(self, sources, extra=0):
         completed = self.call("stop", sources)
-        receivers = self.call("stop", F)
-        expected = sum(r["completed"] for r in completed.values()) + extra
+        receivers = self.call("stop", self.ffn)
+        expected = self.transactions(completed) + extra
         for rank, reply in receivers.items():
             if reply["measured"] != expected:
                 raise RuntimeError(f"F rank {rank}: {reply}, expected {expected}")
@@ -462,9 +507,10 @@ def main():
     parser.add_argument("case", choices=CASES)
     args = parser.parse_args()
     dies = os.environ["AFD_E2E_DEVICES"].split(",")
-    if len(dies) != len(ALL) or len(set(dies)) != len(ALL):
-        parser.error("Expected four distinct devices in AFD_E2E_DEVICES")
     experiment = Experiment(args.case, Path("/results"))
+    count = len(experiment.attention) + len(experiment.ffn)
+    if len(dies) != count or len(set(dies)) != count:
+        parser.error(f"Expected {count} distinct devices in AFD_E2E_DEVICES")
     try:
         experiment.run(dies)
     except BaseException as exc:

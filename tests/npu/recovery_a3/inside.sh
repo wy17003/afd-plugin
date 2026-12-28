@@ -39,7 +39,7 @@ if len(cases) != 8 or any(case.find("skipped") is not None for case in cases):
 PY
 fi
 case "$1" in
-  p3-s[1-6]|p4-t[1-5]|p4-seq|p5-g[1-6]|p6-tp4|p6-w8a8|p6-dbo|p6-sp|p6-async|p6-dbo-async|p7-rotate|p7-seq|p7-a1|p7-f1|p9-*)
+  p3-s[1-6]|p4-t[1-5]|p4-seq|p5-g[1-6]|p6-tp4|p6-w8a8|p6-dbo|p6-sp|p6-async|p6-dbo-async|p7-rotate|p7-seq|p7-a1|p7-f1|p9-*|p10-seq)
     python tests/npu/recovery_a3/preflight.py "$family"
     probes=--p3
     if [[ "$1" == p5-* ]]; then probes=--p5; fi
@@ -51,22 +51,26 @@ case "$1" in
       --device-backend npu --devices "$AFD_E2E_DEVICES" --afd-host "$HCCL_IF_IP" \
       --startup-timeout 1800 --output-path /results/check
     ;;
-  p[012]-*|p[678]-pull-*)
+  p[012]-*|p[678]-pull-*|p10-*)
     if [[ "$1" == p2-* ]]; then
         sha256sum afd_plugin/connectors/npu/async_cam.py afd_plugin/connectors/npu/async_cam_runtime/async_cam_session.py
     fi
     export HCCL_BUFFSIZE=256 BATCH_SIZE_FACTOR=0.00006103515625 OMP_NUM_THREADS=4
     export VLLM_PLUGINS=ascend,afd,afd_recovery VLLM_USE_V2_MODEL_RUNNER=1
+    if [[ "$1" == p10-reference ]]; then
+        export VLLM_PLUGINS=ascend,afd
+        python tests/npu/recovery_a3/instrument.py --check --p3
+    fi
     export TORCHELASTIC_USE_AGENT_STORE=False
     python tests/npu/recovery_a3/preflight.py online
-    if [[ "$1" == p7-pull-switch ]]; then
+    if [[ "$1" == p7-pull-switch || "$1" == p10-reference ]]; then
         python -m pytest -q tests/npu/test_afd_async_ops.py \
-            -k 'mega_dispatch_meta_publishes_completion or pull_init_rejects_overlapping_inbox_slots' \
+            -k 'mega_dispatch_meta_publishes_completion or pull_init_rejects_overlapping_inbox_slots or pull_inboxes_validate_physical_shards' \
             --junitxml=/results/inbox.xml
         python - <<'PY'
 from xml.etree import ElementTree
 cases = ElementTree.parse("/results/inbox.xml").findall(".//testcase")
-if len(cases) != 3 or any(case.find("skipped") is not None for case in cases):
+if len(cases) != 5 or any(case.find("skipped") is not None for case in cases):
     raise SystemExit("MegaPull inbox Meta 检查缺项或跳过")
 PY
     fi

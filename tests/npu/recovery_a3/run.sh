@@ -76,6 +76,25 @@ run_case() {
     local name=$1 dies id status gate="" checkpoint=$MODEL folder="$out/$1"
     local -a args=() ids=()
     case "$name" in
+        p10-*)
+            local prerequisite
+            for prerequisite in p10-reference p10-switch p10-partial p10-published; do
+                if [[ "$name" == "$prerequisite" ]]; then break; fi
+                if [[ ! -f "$out/$prerequisite/exit-code" || $(< "$out/$prerequisite/exit-code") != 0 ]]; then
+                    echo "请在同一 OUT 先通过 $prerequisite" >&2
+                    return 2
+                fi
+            done
+            if [[ "$name" == p10-seq ]]; then
+                dies=$TP2_DIES
+            else
+                dies=$TP1_DIES
+                checkpoint=""
+                if [[ "$name" != p10-reference ]]; then
+                    args+=(-v "$out/p10-reference:/reference:ro")
+                fi
+            fi
+            ;;
         p3-s[1-6]|p5-g[12]|p6-dbo|p7-rotate|p7-seq|p7-a1|p7-f1) dies=$TP1_DIES ;;
         p[012]-*|p[678]-pull-*)
             dies=${ONLINE_DIES:?请单独运行在线实验}
@@ -166,6 +185,7 @@ for case_id in "$@"; do
         p6-tp4|p6-w8a8|p6-dbo|p6-sp|p6-async|p6-dbo-async|p6-pull-idle|p6-pull-busy) ;;
         p7-pull-switch|p7-pull-a1|p8-pull-published|p7-rotate|p7-seq|p7-a1|p7-f1) ;;
         p9-push|p9-pull|p9-target|p9-graphs) ;;
+        p10-reference|p10-switch|p10-partial|p10-published|p10-seq) ;;
         p2-idle|p2-busy|p2-a1|p2-f1) ;;
         p0-control|p0-a1|p0-a0|p0-published|p0-before-cs|p1-busy|p1-idle|p1-fail) ;;
         p1-idle-h2d|p1-busy-h2d) ;;

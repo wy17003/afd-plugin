@@ -1,4 +1,53 @@
-# A3 P9：DSpark 服务恢复
+# A3 P10：MegaPull TP2 Eager 恢复
+
+一次构建，按顺序在同一 OUT 内执行四个六 DIE 算子用例和一个八 DIE 服务用例。
+沿用普通 ModelSlim W4A8 权重，不启用投机解码。先核对设备编号及空闲显存。
+脚本检查同一版本、镜像及前置用例退出码。失败即停止，保留全部日志，不覆盖旧目录。
+
+```bash
+cd /home/cyz/afd-plugin-a3-step21/
+git log -2 --oneline
+export BASE=afd-a3:recovery-pinned IMAGE="afd-a3:recovery-$(git rev-parse --short=12 HEAD)"
+export MODEL=/home/cyz/DeepSeek-V4-Flash-w4a8-mtp IFACE=eth0
+export TP1_DIES=8,9,10,11,12,13 TP2_DIES=8,9,10,11,12,13,14,15
+export OUT="$PWD/afd-results/$(git rev-parse --short HEAD)-p10-$(date +%Y%m%d-%H%M%S)"
+A3=tests/npu/recovery_a3
+npu-smi info
+bash "$A3/build.sh" && bash "$A3/run.sh" \
+  p10-reference p10-switch p10-partial p10-published p10-seq
+tar -czf "$OUT.tar.gz" -C "$OUT" .
+```
+
+算子沿用六卡变量 `TP1_DIES`，实际为 A0=(0,1)、A1=(2,3) 两个 TP2 域，
+F=(4,5)。每个 A rank 用独立输入，第一层路由至两个 F，第二层 F1 空路由、
+F0 多轮接收。合成负载只由域内首 rank 通知下一层或停止，真实 TP AllGather
+由服务用例验证。每个 F 按域而非物理分片计数。
+
+| 顺序 | 用例 | 必须取得的证据 |
+| --- | --- | --- |
+| 1 | p10-reference | 五项扩展 Meta 检查；禁用恢复插件、设备接收槽步长为零，保存四个 A rank 的原始 BF16 结果 |
+| 2 | p10-switch | 双 A 带载换组，每个 rank 对照第一项两份结果，建组期间旧组有进展 |
+| 3 | p10-partial | 仅 A1 首 rank 发布序号 4，原生 Combine 遇 STOP 返回 -10 和同形全零分片；杀掉两 rank，F 的 A1 完成序号保持 3，A0 继续推理并完成换组 |
+| 4 | p10-published | 两 F 暂停接收，A1 两 rank 均发布并确认退出后放行；每个 F 恰好额外完成一笔，序号 4、计数 7，随后 A0 带载并完成替换 |
+| 5 | p10-seq | 同一组服务依次健康换组、带载替换 A1（均 false）、替换 F1（显式 true） |
+
+算子每项检查 `exit-code=0`、`summary.json` 的 `passed=true` 和最终六进程正常退出。
+检查 `events.jsonl`、`times-*.json` 和 `rank-*.log`：两代域内分片数一致、F 计数
+匹配、每笔有效输出严格 `torch.equal`，旧组释放、新 epoch 一致且仅故障槽位换 PID。
+第三项检查 `partial`、`partial_to_exit`、`restart` 与 `prepare`，第四项不推断
+退出时 A0 无停顿或已退出端收到正确结果。不覆盖发布中途、回写中途或地址复用竞态。
+
+服务每端 FFN TP1、共 EP4，Attention TP2 mp。要求 `check/run.json` 中
+`acceptance_passed=true`、三轮完成、退出码 0、外层清理无强杀或错误。逐轮查看
+`check/p10-seq/` 下的 `metrics.json`、`stages.json`、`traffic.json`：
+核对身份、权重、原生 TP 组及 Mega 工作区复用，通信重绑、每域 probe、输出隔离，
+完整 token ID、文本、结束原因与冷启动和 P4/P7 固定样例相同。记录整轮、准入暂停、
+客户端间隔、准备期有效短请求和 SSE、空闲显存差值（非峰值）。首轮等业务进展后才
+下发 F1，整轮包含该等待。末轮另查 `skew.json`：同一 A0 decode，rank 0 的原始
+AllGather 挂起，rank 1 已 Dispatch 但未 Combine；两 rank 均提交取消后 rank 1
+返回同形零分片并执行原始匹配调用，双方完成设备同步。没有补发 collective。
+
+## P9：DSpark 服务恢复
 
 使用匹配固定版本的 DeepSeek-V4-Flash ModelSlim **三层 DSpark、五 token 块、
 per-channel W4A8** 权重。普通单层 MTP 目录不能替代，不要补写 token ID。
@@ -73,7 +122,7 @@ bash "$A3/build.sh" && bash "$A3/run.sh" p7-pull-switch p7-pull-a1 p8-pull-publi
 
 四 DIE、两 A 两 F、合成 W4A8。只新增一项故障注入，其余沿用原入口：
 
-1. `p7-pull-switch`：三项编译扩展 Meta 检查后，双 A 带载换组。
+1. `p7-pull-switch`：编译扩展 Meta 检查后，双 A 带载换组。
 2. `p7-pull-a1`：复现 P7 的空闲 A1 退出，A0 横跨故障持续带载，检查确认退出至准备
    开始、建组期间及切换后均能推进。
 3. `p8-pull-published`：两个 F 都停在预热后的融合调用之间。A1 向两个 F 发布并同步，

@@ -36,7 +36,7 @@ def trace(change, stage, rank=None, epoch=None, **fields):
 def cam_stage(cam, change, stage, startup=None):
     fields = {}
     if stage == "probe" and os.environ["AFD_SWITCH_CASE"].startswith(
-        ("p7-", "p9-pull")
+        ("p7-", "p9-pull", "p10-seq")
     ):
         import torch
 
@@ -101,7 +101,7 @@ def resources(worker, command, stage):
             native.append(id(executor))
             addresses.extend(w.data_ptr() for w in (*executor.w13, *executor.w2))
         pull["draft_layers"] = layers
-    if case.startswith(("p7-", "p9-pull")):
+    if case.startswith(("p7-", "p9-pull", "p10-seq")):
         cam = runner.connector
         pull.update(state=cam.comm_args.data_ptr(), group=cam.group_name)
         if worker.afd_expected_role == "ffn":
@@ -212,7 +212,7 @@ def skew_mark(rank, stage, **details):
 def arm_gather(worker, schedule):
     # As in the Step 2.1 D+ probe, hold the original call, never add a collective.
     if (
-        os.environ["AFD_SWITCH_CASE"] not in ("p4-t3", "p4-seq")
+        os.environ["AFD_SWITCH_CASE"] not in ("p4-t3", "p4-seq", "p10-seq")
         or os.environ["AFD_E2E_PROCESS_ROLE"] != "A0-cold"
         or list(schedule.num_scheduled_tokens.values()) != [1]
         or "_a3_gather" in vars(worker)
@@ -228,29 +228,63 @@ def arm_gather(worker, schedule):
     done = worker._a3_gather = torch.npu.Event()
     cam = worker.model_runner.connector
 
+    def wait_until(ready):
+        deadline = time.monotonic() + GATE_TIMEOUT
+        while not ready():
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Missing TP{rank} skew gate")
+            time.sleep(POLL_INTERVAL)
+
+    hold_combine = rank == 1 and os.environ["AFD_SWITCH_CASE"] == "p10-seq"
+    if hold_combine:
+        session = cam.ffn_session()
+        combine = session.combine
+
+        def delayed_combine(stage, **args):
+            del session.combine
+            torch.npu.current_stream().synchronize()
+            if not cam.has_pending_attention:
+                raise RuntimeError("Missing published TP1 shard")
+            skew_mark(
+                rank,
+                "before",
+                request=next(iter(schedule.num_scheduled_tokens)),
+                epoch=cam.graph_startup.session_epoch,
+                shape=[args["batch_size"], args["hidden_size"]],
+                dtype=str(args["expand_x"].dtype),
+                dim=0,
+            )
+            wait_until((SKEW / "0-held.json").is_file)
+            return combine(stage, **args)
+
+        session.combine = delayed_combine
+
     def gather_once(tensor, dim):
         async_cam_layout.tensor_model_parallel_all_gather = gather
-        deadline = time.monotonic() + GATE_TIMEOUT
-
-        def wait_until(ready):
-            while not ready():
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(f"Missing TP{rank} skew gate")
-                time.sleep(POLL_INTERVAL)
-
         prior = torch.npu.Event()
         prior.record()
-        skew_mark(
-            rank,
-            "before",
-            request=next(iter(schedule.num_scheduled_tokens)),
-            epoch=cam.graph_startup.session_epoch,
-            shape=list(tensor.shape),
-            dtype=str(tensor.dtype),
-            dim=dim,
-        )
-        if rank == 1:
-            wait_until((SKEW / "0-held.json").is_file)
+        if hold_combine:
+            if cam.has_pending_attention or tensor.count_nonzero().item():
+                raise RuntimeError("Cancelled Pull shard was not neutral")
+            skew_mark(
+                rank,
+                "neutral",
+                shape=list(tensor.shape),
+                dtype=str(tensor.dtype),
+                dim=dim,
+            )
+        else:
+            skew_mark(
+                rank,
+                "before",
+                request=next(iter(schedule.num_scheduled_tokens)),
+                epoch=cam.graph_startup.session_epoch,
+                shape=list(tensor.shape),
+                dtype=str(tensor.dtype),
+                dim=dim,
+            )
+            if rank == 1:
+                wait_until((SKEW / "0-held.json").is_file)
         skew_mark(rank, "submit")
         output = gather(tensor, dim)
         done.record()
