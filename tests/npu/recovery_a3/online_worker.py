@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import threading
@@ -30,6 +31,7 @@ from afd_plugin.connectors.npu.async_cam_runtime.async_cam_mega import (
     AsyncCAMMegaExecutor,
 )
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_session import (
+    PULL_INBOX_STRIDE_INDEX,
     PULL_STOP_INDEX,
     PUSH_CANCEL_FP16_ELEMENTS,
     CAMReceiverStoppedError,
@@ -62,6 +64,21 @@ PRIMED = ATTENTION * (1 + len(LAYERS))
 # Cam::Pull::State word offsets in afd_pull_layout.h.
 PULL_EPOCH = 0
 PULL_COMPLETED = 96
+PULL_LAST_SEQUENCE = 112
+PULL_WORDS_PER_LINE = 8
+PULL_SWITCH_CASES = ("p7-pull-", "p8-pull-")
+# 2d175f60 p7-pull-switch: SHA-256 of the two raw BF16 storages per A,
+# ordered exactly as reference-{rank}.pt (both F, then empty F1).
+P7_DIGESTS = (
+    (
+        "faddb28b4393dbba9a80ef62476fee3c2ea79ef68a21e81f54fb2b97e442c2f6",
+        "230d68577bbc4c759c12f3068a83bf116a001bdd890298d81e9ca4ab0986303c",
+    ),
+    (
+        "828f37c576724975919a1303d737527ebc166095af80ed5b326e9f74d37e8011",
+        "ded772f3ba27e4cf71ff717a7491524d357a7a26c33c182ef070979de4192cb5",
+    ),
+)
 TARGET_PORT = int(os.environ["AFD_E2E_AFD_PORT"]) + 1
 COMM_SAMPLE_S = 0.1  # Sample inside the ~240 ms interval seen in debug1.
 
@@ -122,7 +139,7 @@ def connector_for(
                 "change_id": replacement,
                 "connector_extra_config": {
                     "dynamicQuant": 1,
-                    "ffn_mega_moe": case.startswith(("p6-pull-", "p7-pull-")),
+                    "ffn_mega_moe": case.startswith(("p6-pull-", *PULL_SWITCH_CASES)),
                     "attn_ranks_per_dp": 1,
                     "hccl_buffer_size": int(os.environ["HCCL_BUFFSIZE"]),
                 },
@@ -154,7 +171,7 @@ def connector_for(
     )
     factory = (
         SwitchConnector
-        if case.startswith(("p2-", "p7-pull-"))
+        if case.startswith(("p2-", *PULL_SWITCH_CASES))
         else CAMAsyncAFDConnector
     )
     return factory(rank, 0, config, parse_afd_config(config), offset)
@@ -230,7 +247,7 @@ class Probe:
         dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
         self.cam = cam = connector_for(rank, case, replacement)
         self.session = cam.ffn_session()
-        self.pull = case.startswith(("p6-pull-", "p7-pull-"))
+        self.pull = case.startswith(("p6-pull-", *PULL_SWITCH_CASES))
         expected = PullCAMSession if self.pull else PushCAMSession
         if not isinstance(self.session, expected) or not self.session.recovery:
             raise RuntimeError("Unexpected CAM transport or recovery disabled")
@@ -258,6 +275,8 @@ class Probe:
             )
         if not replacement:
             cam.init_afd_connector()
+            if case.startswith(PULL_SWITCH_CASES):
+                self.check_inbox()
         self.epoch = cam.graph_startup.session_epoch
         self.old = None if replacement else query_hccl_window(cam.group_name, rank)
         if case.endswith("-h2d"):
@@ -286,6 +305,13 @@ class Probe:
                 self.references = torch.load(
                     path / f"reference-{rank}.pt", weights_only=True
                 )
+
+    def check_inbox(self):
+        state = self.session.comm_args.view(torch.int64)
+        stride = int(state[PULL_INBOX_STRIDE_INDEX].item())
+        if stride <= 0 or stride != self.session.inbox_stride:
+            raise RuntimeError("Missing FFN-local publication slots")
+        print("inbox_stride", stride, flush=True)
 
     def start_receiver(self):
         self.retiring = False
@@ -317,6 +343,20 @@ class Probe:
             if previous == self.work == PRIMED and not session.pull_has_active_source():
                 self.idle_returns += 1
                 self.pending.set()
+                if self.case == "p8-pull-published" and not self.gate.is_set():
+                    self.held.set()
+                    self.gate.wait()
+                    receive()
+                    state = session.comm_args.view(torch.int64)
+                    last = PULL_LAST_SEQUENCE + PULL_WORDS_PER_LINE
+                    self.orphan_sequence = int(state[last].item())
+                    if (
+                        self.orphan_sequence != PRIMED // ATTENTION + 1
+                        or self.work != PRIMED + 1
+                        or session.pull_has_active_source()
+                    ):
+                        raise RuntimeError("A1 publication did not finish after exit")
+                    self.victim_selected.set()
         # The supervisor has joined both Attention senders. Finish an active
         # source on its original executor before the quiet/stopped handshake.
         if not self.retiring:
@@ -543,6 +583,14 @@ class Probe:
             if torch.equal(*self.references):
                 raise RuntimeError("Reference cases are indistinguishable")
             torch.save(self.references, self.path / f"reference-{self.rank}.pt")
+            if self.case.startswith(PULL_SWITCH_CASES):
+                digests = tuple(
+                    hashlib.sha256(t.contiguous().view(torch.uint8).numpy()).hexdigest()
+                    for t in self.references
+                )
+                if digests != P7_DIGESTS[self.rank]:
+                    raise RuntimeError(f"Different BF16 outputs from P7: {digests}")
+                return {"p7_bf16": digests}
         elif action == "idle":
             if self.pull:
                 self.pending.clear()
@@ -564,10 +612,14 @@ class Probe:
             return {"completed": self.work}
         elif action == "publish":
             self.exchange(0, publish_only=True)
+            if self.pull:
+                self.session.check_pull_status()
         elif action == "release":
             self.gate.set()
             if not self.victim_selected.wait(remaining_seconds(deadline)):
                 raise TimeoutError("Missing A1 transaction after release")
+            if self.pull:
+                return {"a1_sequence": self.orphan_sequence, "completed": self.work}
         elif action == "load":
             self.thread = threading.Thread(target=self.load, daemon=True)
             self.thread.start()
@@ -611,6 +663,7 @@ class Probe:
                 self.start_receiver()
             self.cam.verify_session(change, deadline)
             if self.pull:
+                self.check_inbox()
                 state = current.comm_args.view(torch.int64)
                 if int(state[PULL_EPOCH].item()) != self.epoch or int(
                     state[PULL_STOP_INDEX].item()

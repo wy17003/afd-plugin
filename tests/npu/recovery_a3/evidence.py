@@ -13,6 +13,7 @@ from threading import Event
 
 # int64 word offsets in afd_pull_layout.h. Read only at the completed probe.
 PULL_EPOCH = 0
+PULL_INBOX_STRIDE = 10
 PULL_COMPLETED = 96
 PULL_STOP = 104
 
@@ -39,6 +40,7 @@ def cam_stage(cam, change, stage, startup=None):
 
         state = cam.comm_args.view(torch.int64)
         fields["device_epoch"] = int(state[PULL_EPOCH].item())
+        fields["inbox_stride"] = int(state[PULL_INBOX_STRIDE].item())
         fields["stop"] = int(state[PULL_STOP].item())
         if cam.world_rank >= cam.attn_size:
             fields["completed"] = int(state[PULL_COMPLETED].item())

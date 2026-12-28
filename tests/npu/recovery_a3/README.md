@@ -1,6 +1,7 @@
-# A3 P7：MegaPull 在线准备、切换与故障替换
+# A3 P8：MegaPull 本地接收槽与 A 退出
 
-使用本轮测试提交重新构建，不复用 P6 镜像。先核对空闲 DIE。算子和服务分开设置
+必须使用本轮测试提交完整重建原生算子和绑定，不复用 P7 镜像。沿用 P7 的输入、
+权重和服务参数。先核对空闲 DIE。算子和服务分开设置
 `OUT`；同批首个失败即停，保留失败目录，重跑使用新目录。
 
 ```bash
@@ -11,35 +12,46 @@ export MODEL=/home/cyz/DeepSeek-V4-Flash-w4a8-mtp IFACE=eth0
 export ONLINE_DIES=8,9,10,11 TP1_DIES=8,9,10,11,12,13
 A3=tests/npu/recovery_a3
 npu-smi info
-export OUT="$PWD/afd-results/$(git rev-parse --short HEAD)-p7-op-$(date +%Y%m%d-%H%M%S)"
-bash "$A3/build.sh" && bash "$A3/run.sh" p7-pull-switch p7-pull-a1
+export OUT="$PWD/afd-results/$(git rev-parse --short HEAD)-p8-op-$(date +%Y%m%d-%H%M%S)"
+bash "$A3/build.sh" && bash "$A3/run.sh" p7-pull-switch p7-pull-a1 p8-pull-published
 ```
 
-四 DIE、两 A 两 F、合成 W4A8。先双 A 带载换组，再在 A0 带载时杀掉已完成预热且
-空闲的 A1，复用其槽位启动替代进程。后者单独检查确认退出到开始准备之间 A0 的进展。
-两项均要求 `exit-code=0`、`summary.json` 中 `passed=true`、最终四进程退出码为 0。
-核对 `metrics` 的建组重叠、切换间隔及新组进展；两代均逐笔对照原输出、核对每个 F
-的事务数。算子工具在 A 事务边界停发再停 F，不能证明服务并行取消或已发布事务中途丢失安全。
+四 DIE、两 A 两 F、合成 W4A8。只新增一项故障注入，其余沿用原入口：
 
-两项通过后，在同一终端运行六 DIE 服务验证（A0/A1 各 TP1、F0/F1 各 EP2，
+1. `p7-pull-switch`：三项编译扩展 Meta 检查后，双 A 带载换组。
+2. `p7-pull-a1`：复现 P7 的空闲 A1 退出，A0 横跨故障持续带载，检查确认退出至准备
+   开始、建组期间及切换后均能推进。
+3. `p8-pull-published`：两个 F 都停在预热后的融合调用之间。A1 向两个 F 发布并同步，
+   不调用 Combine。确认 SIGKILL 退出后才放开 F，要求 `summary.json` 的 `orphan`
+   中两个 F 的 `a1_sequence=4`、`completed=7`，无 active source。随后 A0 带载，
+   替换 A1 并切换。旧组每个 F 的计数额外包含该笔事务。此项检验退出后取数、计算和
+   回写能否返回，不证明失效窗口收到结果，也不声称注入期间 A0 无停顿。
+
+三项均要求 `exit-code=0`、`summary.json` 中 `passed=true`、最终四进程退出码为 0。
+查看 `rank-*.log` 的 `inbox_stride` 和 `events.jsonl` 的 `p7_bf16`。冷启动按
+`2d175f60` 的 `p7-pull-switch/reference-{0,1}.pt` 各两份 BF16 原始存储逐字节校验
+SHA-256；新旧组每笔仍用 `torch.equal`，检查每个 F 的计数和建组期进展。
+算子换组先停 A 再停 F；真实并行取消在服务验证。
+
+三项通过后，在同一终端运行六 DIE 服务验证（A0/A1 各 TP1、F0/F1 各 EP2，
 同步 Eager、ModelSlim W4A8）：
 
 ```bash
-export OUT="$PWD/afd-results/$(git rev-parse --short HEAD)-p7-svc-$(date +%Y%m%d-%H%M%S)"
-bash "$A3/run.sh" p7-rotate p7-seq
+export OUT="$PWD/afd-results/$(git rev-parse --short HEAD)-p8-svc-$(date +%Y%m%d-%H%M%S)"
+bash "$A3/run.sh" p7-seq
 ```
 
-- `p7-rotate`：带载、`pause=false`。F1 在建组前拒绝计划，检查旧绑定和输出不变；
-  新 UUID 和 Store 重发。观察到旧流和新短请求进展后才下发 F1，整轮含该等待。
+- `p7-rotate`：仅按需定位健康组计划拒绝与重试，默认不重复。
 - `p7-seq`：同一组服务带载替换 A1（`pause=false`），再替换 F1（省略 `pause`）。
-  `p7-a1`、`p7-f1` 仅供独立定位，后者显式立即暂停。若 A1 退出探针失败，停止
-  `p7-seq` 和 `p7-a1`，可在健康换组通过后单跑 `p7-rotate`、`p7-f1`。
+  `p7-a1`、`p7-f1` 仅供独立定位，后者显式立即暂停。若任一 A1 退出探针失败，
+  停止 `p7-seq` 和 `p7-a1`，可在健康换组通过后单跑 `p7-f1` 回归 A 向 F 写入。
 
 服务要求 `exit-code=0`、`check/run.json` 中 `acceptance_passed=true`、清理无异常。
 核对各轮 `stages.json` 和 `metrics.json`：真实并行取消、排空、准入暂停、旧流隔离和
 恢复输出；存活进程、权重、Mega 执行器及工作区复用，通信组和状态地址更新，probe 后
-设备 epoch 一致、STOP 为 0、每个 F 已处理两端探测。带载注入不保证命中某条原生指令；
-未验证远端窗口在所有故障时点均可读，不能据此对任意 A 故障启用延迟暂停。
+设备 epoch 一致、接收槽步长相同且为正、STOP 为 0、每个 F 已处理两端探测。
+冷启动和各轮恢复后的文本、token ID、结束原因同时对照 P7 两项服务归档的共同基线。
+带载注入不保证命中某条原生指令；留存完整日志，不将一次通过外推到全部 DMA 时序。
 
 ## P6：已有执行能力在线切换和 MegaPull 建连探针
 

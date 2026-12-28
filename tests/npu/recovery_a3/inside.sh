@@ -50,7 +50,7 @@ case "$1" in
       --device-backend npu --devices "$AFD_E2E_DEVICES" --afd-host "$HCCL_IF_IP" \
       --startup-timeout 1800 --output-path /results/check
     ;;
-  p[012]-*|p[67]-pull-*)
+  p[012]-*|p[678]-pull-*)
     if [[ "$1" == p2-* ]]; then
         sha256sum afd_plugin/connectors/npu/async_cam.py afd_plugin/connectors/npu/async_cam_runtime/async_cam_session.py
     fi
@@ -58,6 +58,17 @@ case "$1" in
     export VLLM_PLUGINS=ascend,afd,afd_recovery VLLM_USE_V2_MODEL_RUNNER=1
     export TORCHELASTIC_USE_AGENT_STORE=False
     python tests/npu/recovery_a3/preflight.py online
+    if [[ "$1" == p7-pull-switch ]]; then
+        python -m pytest -q tests/npu/test_afd_async_ops.py \
+            -k 'mega_dispatch_meta_publishes_completion or pull_init_rejects_overlapping_inbox_slots' \
+            --junitxml=/results/inbox.xml
+        python - <<'PY'
+from xml.etree import ElementTree
+cases = ElementTree.parse("/results/inbox.xml").findall(".//testcase")
+if len(cases) != 3 or any(case.find("skipped") is not None for case in cases):
+    raise SystemExit("MegaPull inbox Meta 检查缺项或跳过")
+PY
+    fi
     exec timeout --kill-after=30s 480s python -m tests.npu.recovery_a3.online "$1"
     ;;
   shutdown-pull|shutdown-push)

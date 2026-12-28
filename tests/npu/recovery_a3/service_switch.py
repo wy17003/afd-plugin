@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import time
 from dataclasses import replace
@@ -69,6 +70,8 @@ ATTENTION = ("A0", "A1")
 SKEW = RESULTS / "skew"
 GATE_TIMEOUT = 45
 FAILURE_TIMEOUT = 60
+# 2d175f60 p7-rotate and p7-f1, both A services, before and after cutover.
+P7_ANSWER = "87c6d4aecdac6094c6f467a608fb9d4b6fb0d3a2a6f97a95a7b54473403a9a04"
 
 
 def switch_profile(name):
@@ -454,6 +457,9 @@ def summarize(path, changes, events, before, start, ready, pause, profile):
     }
     retained = {r["rank"]: r for r in stage("old")}
     if profile.pull:
+        strides = {item["inbox_stride"] for item in stage("probe")}
+        if len(strides) != 1 or min(strides) <= 0:
+            raise AssertionError(f"Missing or inconsistent Pull inboxes: {strides}")
         for item in stage("probe"):
             if item["device_epoch"] != summary["epoch"] or item["stop"] != 0:
                 raise AssertionError(f"Stale Pull device state: {item}")
@@ -606,6 +612,11 @@ class SwitchServices(Services):
 
     async def answers(self, client, path):
         answers = await super().answers(client, path)
+        if self.profile.pull:
+            for name, (answer,) in answers.items():
+                raw = json.dumps(answer, ensure_ascii=False).encode()
+                if hashlib.sha256(raw).hexdigest() != P7_ANSWER:
+                    raise AssertionError(f"{name}: output differs from P7 at {path}")
         graph = self.profile.attention_graph or self.profile.ffn_graph
         if path.name == "cold":
             self.baseline = answers

@@ -45,6 +45,7 @@ CASES = (
     "p6-pull-busy",
     "p7-pull-switch",
     "p7-pull-a1",
+    "p8-pull-published",
 )
 STARTUP_S = 180
 COMMAND_S = 30
@@ -199,7 +200,7 @@ class Experiment:
             raise RuntimeError("Initial epoch mismatch")
         self.result["epoch"] = epochs.pop()
         self.call("prime", A)
-        if self.case.startswith(("p2-", "p7-pull-")):
+        if self.case.startswith(("p2-", "p7-pull-", "p8-pull-")):
             self.switch(dies, ready)
             return
         # Repeat the P1 construction-only protocol with the native Pull transport.
@@ -261,12 +262,22 @@ class Experiment:
         self.finish_metrics(sources, spans, completed, candidate if p1 else {})
 
     def switch(self, dies, ready):
-        self.call("idle", F)
-        victim = {"p2-a1": A[1], "p7-pull-a1": A[1], "p2-f1": F[1]}.get(self.case)
+        published = self.case == "p8-pull-published"
+        self.call("hold" if published else "idle", F)
+        victim = {
+            "p2-a1": A[1],
+            "p7-pull-a1": A[1],
+            "p8-pull-published": A[1],
+            "p2-f1": F[1],
+        }.get(self.case)
         live = tuple(rank for rank in A if rank != victim)
         sources = live if self.case not in ("p2-idle", "p2-f1") else ()
         baseline = None
-        if sources:
+        if published:
+            # Both receivers are between fused launches. Prove completion of
+            # A1's orphaned publication before any healthy source can race it.
+            self.call("publish", (A[1],))
+        elif sources:
             self.call("load", sources)
             baseline = self.observe(sources, BASELINE_S)
             self.result["baseline"] = baseline
@@ -276,6 +287,11 @@ class Experiment:
         restart = start
         if victim is not None:
             self.kill_victim(victim)
+            if published:
+                self.result["orphan"] = self.call("release", F)
+                self.call("load", sources)
+                baseline = self.observe(sources, BASELINE_S)
+                self.result["post_orphan"] = baseline
             restart = time.monotonic_ns()
         # Missing experts cannot serve. Fence the survivors before bringing
         # back the failed F; for A loss the old data plane stays live.
@@ -356,6 +372,8 @@ class Experiment:
                         raise RuntimeError("Stalled during replacement startup")
                 if not entry["construct"]["count"] or not entry["baseline"]["count"]:
                     raise RuntimeError("Missing overlap with candidate preparation")
+                if published:
+                    entry["post_orphan"] = entry.pop("baseline")
                 self.comm_metrics(entry, old, phases)
             if not entry["after"]["count"] or any(
                 b - a > MAX_GAP_S * NS for seq in (old, new) for a, b in pairwise(seq)
@@ -367,6 +385,8 @@ class Experiment:
         senders = self.call("freeze", attention)
         receivers = self.call("freeze", ffn)
         expected = sum(item["completed"] for item in senders.values())
+        if self.case == "p8-pull-published":
+            expected += 1
         if any(item["measured"] != expected for item in receivers.values()):
             raise RuntimeError("Old FFN transaction count mismatch")
         return {**senders, **receivers}
