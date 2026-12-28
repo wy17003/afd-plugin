@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
 
 class _Record(BaseModel):
@@ -31,3 +31,4 @@ class FFNTarget(_LocalTarget):
 class TargetTopology(_Record):
     change_id: UUID
     target: AttentionTarget | FFNTarget | None
+    pause: StrictBool = True

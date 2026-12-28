@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Literal
 from uuid import UUID
 
 from afd_plugin.config import AFDConfig, validate_recovery_config
-from afd_plugin.v1.fault_tolerance import RECOVER
+from afd_plugin.v1.fault_tolerance import RECOVER, REJECTED_EPOCH
 from afd_plugin.v1.fault_tolerance.replacement import ReplacementBudget
 from afd_plugin.v1.fault_tolerance.topology import (
     AttentionTarget,
@@ -37,8 +37,9 @@ class TopologyConflictError(ValueError):
 class Change:
     change_id: UUID
     status: Literal["pending", "ready", "failed"]
-    phase: Literal["prepare", "rebuild", "startup"]
+    phase: Literal["prepare", "candidate", "rejected", "rebuild", "startup"]
     error: str | None = None
+    pause: bool = True
 
 
 class AFDTopologyManager:
@@ -60,6 +61,8 @@ class AFDTopologyManager:
         self._targets: dict[UUID, AttentionTarget | FFNTarget] = {}
         self._changes: dict[UUID, Change] = {}
         self._current = UUID(config.change_id) if config.change_id else None
+        self._accepting = self._current is None
+        self._online = False
         self._task: asyncio.Task[None] | None = None
         self._deadline = 0.0
 
@@ -95,8 +98,8 @@ class AFDTopologyManager:
             if budget <= 0:
                 raise TimeoutError("AFD replacement expired before the startup probe")
         async with asyncio.timeout(budget):
-            ranks = await client.call_utility_all_async("afd_recovery_rank")
-        manager._check_ranks("afd_recovery_rank", ranks)
+            replies = await client.call_utility_all_async("afd_recovery_rank")
+        manager._online = manager._consensus("afd_recovery_rank", replies, bool) is True
         if manager._current is not None:
             manager._targets[manager._current] = manager._local_target(
                 config.host, config.port
@@ -106,10 +109,9 @@ class AFDTopologyManager:
 
     @property
     def accepting_requests(self) -> bool:
-        if self._current is None:
-            return True
-        change = self._changes.get(self._current)
-        return change is not None and change.status == "ready"
+        if self._current is not None:
+            self.get_change(self._current)
+        return self._accepting
 
     def get_change(self, change_id: UUID) -> Change | None:
         if change_id == self._current and self._clock() >= self._deadline:
@@ -141,11 +143,14 @@ class AFDTopologyManager:
         change_id, target = request.change_id, request.target
         previous = self.get_change(change_id)
         if previous is not None:
-            if self._targets[change_id] != target:
+            if self._targets[change_id] != target or previous.pause != request.pause:
                 raise TopologyConflictError("change_id already used for another target")
             return previous
-        if not self.accepting_requests:
+        current = self._changes.get(self._current) if self._current else None
+        if current and current.status != "ready" and current.phase != "rejected":
             raise TopologyConflictError("current change is not ready")
+        if not request.pause and (not self._online or not self._accepting):
+            raise TopologyConflictError("online preparation unavailable")
         if target is None:
             raise TopologyConflictError("service removal is not supported")
         endpoint = (target.host, target.port)
@@ -158,7 +163,17 @@ class AFDTopologyManager:
         self._stores.add(endpoint)
         self._targets[change_id] = target
         self._current = change_id
-        return self._start(Change(change_id, "pending", "prepare"))
+        # Only a clean plan rejection can leave a reusable, completed fence.
+        fenced = current and current.phase == "rejected" and current.pause
+        self._accepting = not request.pause
+        return self._start(
+            Change(
+                change_id,
+                "pending",
+                "candidate" if fenced or not request.pause else "prepare",
+                pause=request.pause,
+            )
+        )
 
     def _start(self, change: Change) -> Change:
         self._changes[change.change_id] = change
@@ -180,6 +195,7 @@ class AFDTopologyManager:
             return
         # Publish failure *before* cancelling the task. An engine RPC
         # may be unable to return, or deliver stale success after cancellation.
+        self._accepting = False
         self._changes[change_id] = replace(
             change, status="failed", error="recovery deadline expired"
         )
@@ -191,23 +207,42 @@ class AFDTopologyManager:
         if any(type(rank) is not int for rank in ranks) or ranks != self._local_ranks:
             raise RuntimeError(f"incomplete or mismatched AFD replies for {method}")
 
-    async def _call_all(
+    def _consensus(self, method: str, replies: list, kind: type) -> int:
+        if not replies or any(
+            not isinstance(r, (tuple, list))
+            or len(r) != 2
+            or type(r[1]) is not kind
+            or r[1] != replies[0][1]
+            for r in replies
+        ):
+            raise RuntimeError(f"incomplete or mismatched AFD replies for {method}")
+        self._check_ranks(method, [r[0] for r in replies])
+        return replies[0][1]
+
+    async def _request_all(
         self, method: str, *args: str | float | FaultToleranceRequest
-    ) -> None:
-        ranks = await self._client.call_utility_all_async(method, *args)
+    ) -> list:
+        replies = await self._client.call_utility_all_async(method, *args)
         # A late acknowledgement must not advance an expired round to resume.
         if self._clock() >= self._deadline or (
             self._current is not None
             and self._changes[self._current].status != "pending"
         ):
             raise TimeoutError
-        self._check_ranks(method, ranks)
+        return replies
 
-    async def _prepare(self, change_id: UUID) -> None:
+    async def _call_all(
+        self, method: str, *args: str | float | FaultToleranceRequest
+    ) -> None:
+        self._check_ranks(method, await self._request_all(method, *args))
+
+    async def _stop_execution(self, change_id: UUID) -> None:
         # Load vLLM only inside the engine frontend.
         from vllm.v1.fault_tolerance.engine_core_sentinel import FT_UTILITY_METHOD
         from vllm.v1.fault_tolerance.utils import FaultToleranceRequest
 
+        self._accepting = False
+        logger.info("AFD change=%s stage=admission_closed", change_id)
         request = FaultToleranceRequest(
             instruction=RECOVER,
             request_id=str(change_id),
@@ -229,12 +264,52 @@ class AFDTopologyManager:
             if change.phase == "startup":
                 await self._call_all("afd_verify_replacement", *args)
             else:
-                await self._prepare(change_id)
+                if change.phase == "prepare":
+                    await self._stop_execution(change_id)
+                store = self._targets[change_id]
+                if self._online:
+                    change = replace(change, phase="candidate")
+                    self._changes[change_id] = change
+                    try:
+                        replies = await self._request_all(
+                            "afd_prepare_candidate",
+                            *args,
+                            store.host,
+                            store.port,
+                            change.pause,
+                        )
+                        epoch = self._consensus("afd_prepare_candidate", replies, int)
+                        if epoch < REJECTED_EPOCH:
+                            raise RuntimeError("Invalid candidate epoch")
+                    except Exception:
+                        # Some peers may already be cancelling. Do not leave an
+                        # admitted A waiting on a receiver that will never reply.
+                        if self._accepting and self._clock() < self._deadline:
+                            await self._stop_execution(change_id)
+                        raise
+                    if epoch == REJECTED_EPOCH:
+                        self._changes[change_id] = replace(
+                            change,
+                            status="failed",
+                            phase="rejected",
+                            error="candidate plan rejected",
+                        )
+                        return
+                    logger.info(
+                        "AFD change=%s stage=candidate epoch=%d", change_id, epoch
+                    )
+                    if not change.pause:
+                        await self._stop_execution(change_id)
                 change = replace(change, phase="rebuild")
                 self._changes[change_id] = change
-                store = self._targets[change_id]
-                await self._call_all("afd_rebuild", *args, store.host, store.port)
+                # A replacement can change the negotiated capability. Check it
+                # before resuming any engine, then use it for the next round.
+                replies = await self._request_all(
+                    "afd_rebuild", *args, store.host, store.port
+                )
+                online = self._consensus("afd_rebuild", replies, bool)
                 await self._call_all("afd_resume", *args)
+                self._online = online is True
                 self._generation += 1
         except TimeoutError:
             change = replace(change, status="failed", error="recovery deadline expired")
@@ -244,4 +319,6 @@ class AFDTopologyManager:
         else:
             change = replace(change, status="ready")
         if self._changes[change_id].status == "pending":
+            self._accepting = change.status == "ready"
             self._changes[change_id] = change
+            logger.info("AFD change=%s stage=%s", change_id, change.status)

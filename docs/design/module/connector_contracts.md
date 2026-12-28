@@ -455,11 +455,29 @@ handshake still applies to ordinary shutdown.
 
 ### Rebuild and verification
 
+The experimental eager Push connector (Attention TP1/TP2, FFN TP1) also exposes
+`prepare_online_session` and `activate_online_session` for fixed-slot
+recovery. Peers negotiate capability in the existing plan and validate
+independent candidate windows **before** quiescence on eligible groups.
+Survivors agree on pause policy and old epoch. Replacements follow that
+order synchronously with a single session. A deterministic FFN plan rejection
+before PG creation is terminal for this attempt. Only on rejection, the
+Store owner waits for all ranks to acknowledge reading the rejected plan.
+Preparation runs on a separate worker
+thread with its own stream; a pinned host zero initializes the candidate
+cancel word before the stream fence. Only the old session handles traffic.
+The caller stops submissions, joins old execution and synchronizes the device
+before activation. Activation checks the change ID and local fence, publishes
+the old epoch (or replacement), then reuses retirement and verification under
+the original deadline. An unconfirmed candidate grants no retirement rights.
+The new receiver and probe are required before reopening traffic.
+
 Survivors use the original deadline for a fresh Store, startup negotiation,
 process group and verification. The group name includes the change UUID.
 The HCCL backend supplies the communicator name for operators and for the
 [local window query](../../../afd_plugin/connectors/npu/async_cam_runtime/async_cam_window.py).
-Before creating the new group, each rank publishes a quiescence record on
+Before retiring the old group (before PG creation on non-candidate paths,
+after candidate confirmation on online paths), each rank publishes a quiescence record on
 the new Store under the change UUID and session nonce. A survivor can enter
 this handshake only through rebuild after device synchronization and local
 engine preparation. It reports its old session epoch. A replacement reports
@@ -495,7 +513,7 @@ including every replacement rank, publishes `candidate` on the new Store.
 The barrier uses the original deadline. Quiescence alone does not authorize
 destruction: a failed window query or a missing candidate keeps the old
 groups on all survivors. The recovery transport signature includes
-`candidate_v1` to reject peers that would skip this barrier.
+`candidate_v2` to reject peers with incompatible phase ordering.
 Each survivor then destroys its own old group once and releases the old session after
 successful retirement. A replacement only joins the new group. A failed or
 late operation retains the outstanding resources and its local stage.

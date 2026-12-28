@@ -280,8 +280,13 @@ class RecordingCAMTorch(_FakeTorch):
         tensor.pinned = pin_memory
         return tensor
 
-    def zeros(self, shape, *, dtype, device):
-        dest = super().zeros(shape, dtype=dtype, device=device)
+    def zeros(self, shape, *, dtype, device, pin_memory=False):
+        dest = self.empty(shape, dtype=dtype, device=device)
+        dest.pinned = pin_memory
+        return dest
+
+    def empty(self, shape, *, dtype, device):
+        dest = super().empty(shape, dtype=dtype, device=device)
 
         def view(word_dtype):
             def copy(source, *, non_blocking):
@@ -308,7 +313,8 @@ class RecordingCAMTorch(_FakeTorch):
 class RecoveryTestWorld:
     """Real startup negotiation over a fresh in-memory Store per group."""
 
-    def __init__(self, monkeypatch, module, *, mega=False, graph_role=None):
+    def __init__(self, monkeypatch, module, *, mega=False, graph_role=None, tp=1):
+        self.tp = tp
         self.graph_role = graph_role
         self.retired_graphs = []
         self.mega = mega
@@ -343,11 +349,18 @@ class RecoveryTestWorld:
             member.graph_startup.service_ready()
 
     def connector(self, rank, change_id=None):
+        local_tp = self.tp if rank < 2 else 1
         config = cam_vllm_config(
-            extra_config={"ffn_mega_moe": self.mega, "dynamicQuant": 1}
+            tp_size=local_tp,
+            extra_config={
+                "ffn_mega_moe": self.mega,
+                "dynamicQuant": 1,
+                "attn_ranks_per_dp": self.tp,
+            },
         )
         config.parallel_config.__dict__.update(
             _api_process_count=1,
+            distributed_executor_backend="mp" if local_tp > 1 else "uni",
             data_parallel_size_local=1,
             enable_dbo=False,
             use_ubatching=False,
@@ -357,7 +370,7 @@ class RecoveryTestWorld:
         config.speculative_config = None
         role = "attention" if rank < 2 else "ffn"
         config.model_config.enforce_eager = self.graph_role != role
-        if self.graph_role:
+        if self.graph_role or self.tp > 1:
             config.model_config.hf_text_config = SimpleNamespace(
                 model_type="deepseek_v4"
             )
@@ -381,7 +394,7 @@ class RecoveryTestWorld:
             connector_extra_config=config.additional_config["afd"][
                 "connector_extra_config"
             ],
-            dp_rank_offset=rank if rank < 2 else None,
+            dp_rank_offset=rank // self.tp if rank < 2 else None,
             ep_rank_offset=rank - 2 if rank >= 2 else None,
             change_id=change_id,
             host="fresh" if change_id else "old",

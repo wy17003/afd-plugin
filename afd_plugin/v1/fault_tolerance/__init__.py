@@ -3,3 +3,4 @@
 """Frontend control for fixed-slot AFD recovery."""
 
 RECOVER = "recover_afd"
+REJECTED_EPOCH = 0  # Unanimous pre-group plan rejection, not a failed reply.

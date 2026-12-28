@@ -36,10 +36,17 @@ class Worker:
 
     def __init__(self) -> None:
         self.release = Event()
+        self.candidate: Future[tuple[int, int]] = Future()
         self.rebuilds: list[tuple] = []
 
     def bind_afd_recovery(self, rank):
         self.rank = rank
+
+    def supports_afd_candidate(self):
+        return True
+
+    def prepare_afd_candidate(self, command, host, port, pause):
+        return self.candidate
 
     def prepare_afd_recovery(self, command, accepted):
         assert command.rank == self.rank
@@ -50,7 +57,7 @@ class Worker:
     def rebuild_afd_group(self, *args):
         self.rebuilds.append(args)
         self.afd_generation += 1
-        return 1
+        return 1, False
 
     def verify_afd_replacement(self, *args):
         return 1
@@ -122,6 +129,20 @@ def _reply(engine):
     return engine.output_queue.get(timeout=WAIT)[1].utility_output
 
 
+def test_candidate_utility_delivers_a_deferred_result_without_fencing_adds(engine):
+    assert engine.afd_recovery_rank() == (1, True)
+    args = (str(CHANGE), 0, time.monotonic() + WAIT, "store", 12502, False)
+    engine._handle_client_request(
+        EngineCoreRequestType.UTILITY, (0, 234, "afd_prepare_candidate", args)
+    )
+    with pytest.raises(Empty):
+        engine.output_queue.get_nowait()
+    assert engine.output_queue.track("live", 0)
+    engine.model_executor.driver_worker.candidate.set_result((1, 17))
+    reply = _reply(engine)
+    assert (reply.call_id, reply.result.result) == (234, (1, 17))
+
+
 def test_progress_is_independent_and_rebuild_waits_for_the_main_loop(engine):
     deadline = time.monotonic() + WAIT
     args = (str(CHANGE), 0, deadline)
@@ -148,7 +169,7 @@ def test_progress_is_independent_and_rebuild_waits_for_the_main_loop(engine):
     assert engine.kv_replies == [kv]
     assert engine.afd_barrier(*args) == 1
 
-    assert engine.afd_rebuild(*args, "store", 12502) == 1
+    assert engine.afd_rebuild(*args, "store", 12502) == (1, False)
     with pytest.raises(RuntimeError, match="not prepared"):
         engine.afd_rebuild(*args, "store", 12502)
     assert worker.rebuilds == [(str(CHANGE), 0, "store", 12502, deadline)]
@@ -173,9 +194,12 @@ def test_failed_queued_execute_blocks_rebuild_even_if_sampling_returns_none(engi
         engine.afd_barrier(str(CHANGE), 0, deadline)
 
 
-@pytest.mark.parametrize("replies", [[0, 1], [0], [1, 1], [False, 1]])
+@pytest.mark.parametrize(
+    ("replies", "online"),
+    [([0, 1], True), ([0, 1], False), ([0], True), ([1, 1], True), ([False, 1], True)],
+)
 def test_tp_fence_orders_both_executor_rpcs_and_requires_every_rank(
-    engine, monkeypatch, replies
+    engine, monkeypatch, replies, online
 ):
     wire = []
 
@@ -187,6 +211,8 @@ def test_tp_fence_orders_both_executor_rpcs_and_requires_every_rank(
 
     def broadcast(method, args, timeout):
         wire.append((method, args))
+        if method == "rebuild_afd_group":
+            return [(0, True), (1, online)]
         return replies
 
     monkeypatch.setattr(
@@ -213,7 +239,13 @@ def test_tp_fence_orders_both_executor_rpcs_and_requires_every_rank(
             sentinel.rebuild(*args, "store", 12502)
         return
     assert sentinel.barrier(*args) == 1
-    assert sentinel.rebuild(*args, "store", 12502) == 1
+    if not online:
+        with pytest.raises(RuntimeError, match="inconsistent AFD worker"):
+            sentinel.rebuild(*args, "store", 12502)
+        with pytest.raises(RuntimeError, match="not ready"):
+            sentinel.resume(*args)
+        return
+    assert sentinel.rebuild(*args, "store", 12502) == (1, True)
     assert wire == [
         ("finish_afd_execution", args),
         ("rebuild_afd_group", (*args[:2], "store", 12502, args[-1])),

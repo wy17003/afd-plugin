@@ -17,7 +17,7 @@ import httpx
 from tests.e2e.cancellation import cancellable_run
 from tests.e2e.case import CaseEnvironment
 from tests.e2e.environment import parse_case_environment
-from tests.e2e.recovery.config import DP_PORT_OFFSET, Profile
+from tests.e2e.recovery.config import DP_PORT_OFFSET, FFN_RANKS, Profile
 from tests.e2e.recovery.recovery import Services, save
 
 
@@ -26,6 +26,7 @@ class Stage:
     profile: Profile
     replacements: tuple[tuple[str, ...], ...] = ()
     stream_last: bool = False
+    online_first: bool = False
 
 
 DECODE = "FULL_DECODE_ONLY"
@@ -50,7 +51,7 @@ SCENARIOS = (
         "push-dspark",
         (
             streaming(
-                Profile("tp1", draft="graph", attention_graph=DECODE, ffn_graph=True)
+                Profile("tp1", dspark=True, attention_graph=DECODE, ffn_graph=True)
             ),
         ),
     ),
@@ -67,7 +68,9 @@ SCENARIOS = (
     (
         "push-eager",
         (
-            Stage(Profile("tp1"), (("F1",),), True),
+            Stage(
+                Profile("tp1"), (("A1",), ("F1",)), stream_last=True, online_first=True
+            ),
             Stage(Profile("tp2", tp=2), (("A1", "F1"),)),
         ),
     ),
@@ -90,7 +93,7 @@ IDS = tuple(name for name, _ in SCENARIOS)
 
 
 def describe(stages: tuple[Stage, ...], env: CaseEnvironment) -> list[dict]:
-    required = max(s.profile.ffn_ranks + s.profile.attention_ranks for s in stages)
+    required = max(FFN_RANKS + s.profile.attention_ranks for s in stages)
     if env.device_backend != "npu" or len(env.devices) not in (
         required,
         max(8, required),
@@ -146,8 +149,15 @@ async def execute(stage: Stage, services: Services, record: dict) -> dict:
         for index, victims in enumerate(stage.replacements, 1):
             path = services.path / f"{index}-{'-'.join(victims)}"
             streaming = stage.stream_last and index == len(stage.replacements)
+            online = stage.online_first and index == 1
             before = await services.replace(
-                client, before, victims, path, env.afd_port + index, streaming
+                client,
+                before,
+                victims,
+                path,
+                env.afd_port + index,
+                streaming,
+                online_baseline={"A0": baseline["A0"]} if online else None,
             )
             if await services.answers(client, path) != baseline:
                 raise AssertionError(f"Output changed after replacing {victims}")

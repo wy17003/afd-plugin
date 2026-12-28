@@ -100,8 +100,43 @@ class AFDEngineCoreSentinel:
         """Release the worker control channel before executor teardown."""
         self.control.close()
 
-    def rank(self) -> int:
-        return self.engine.engine_index
+    def rank(self) -> tuple[int, bool]:
+        # Query after the FFN loop starts: binding precedes its CAM negotiation.
+        capabilities = self.engine.model_executor.collective_rpc(
+            "supports_afd_candidate"
+        )
+        return self.engine.engine_index, self._online_capability(capabilities)
+
+    def _online_capability(self, capabilities: list[bool]) -> bool:
+        if len(capabilities) != self._worker_count or any(
+            type(value) is not bool or value != capabilities[0]
+            for value in capabilities
+        ):
+            raise RuntimeError("inconsistent AFD worker capabilities")
+        return capabilities[0]
+
+    def prepare_candidate(
+        self,
+        change_id: str,
+        generation: int,
+        deadline: float,
+        host: str,
+        port: int,
+        pause: bool,
+    ) -> Future[tuple[int, int]]:
+        command = RecoverCommand(
+            change_id, generation, self.engine.engine_index, deadline
+        )
+        if generation != self._generation:
+            raise RuntimeError("stale AFD candidate generation")
+        if pause:
+            if not self._finished or not self._paused or self._current is None:
+                raise RuntimeError("Missing AFD execution fence")
+            # A fresh attempt after a rejected plan reuses the completed fence.
+            self._current = command
+        elif self._current is not None:
+            raise RuntimeError("Old execution already fenced")
+        return self.control.prepare_candidate(command, host, port, pause)
 
     def _enqueue(self, client_idx: int, output: UtilityOutput) -> None:
         batch = EngineCoreOutputs(
@@ -243,13 +278,18 @@ class AFDEngineCoreSentinel:
 
     def _worker_rpc(
         self, method: str, command: RecoverCommand, *args: str | int
-    ) -> int:
-        ranks = self.engine.model_executor.collective_rpc(
+    ) -> list:
+        replies = self.engine.model_executor.collective_rpc(
             method,
             args=(command.change_id, command.generation, *args, command.deadline),
             timeout=command.remaining(),
         )
         command.remaining()
+        ranks = (
+            [reply[0] for reply in replies]
+            if method == "rebuild_afd_group"
+            else replies
+        )
         expected = (
             [command.rank]
             if self._worker_count == 1
@@ -257,18 +297,19 @@ class AFDEngineCoreSentinel:
         )
         if ranks != expected or any(type(rank) is not int for rank in ranks):
             raise RuntimeError(f"invalid AFD worker reply for {method}")
-        return command.rank
+        return replies
 
     def rebuild(
         self, change_id: str, generation: int, deadline: float, host: str, port: int
-    ) -> int:
+    ) -> tuple[int, bool]:
         command = self._match(change_id, generation, deadline)
         if not self._finished:
             raise RuntimeError("AFD worker is not prepared")
         self._finished = False
-        rank = self._worker_rpc("rebuild_afd_group", command, host, port)
+        replies = self._worker_rpc("rebuild_afd_group", command, host, port)
+        online = self._online_capability([value for _, value in replies])
         self._rebuilt = True
-        return rank
+        return command.rank, online
 
     def resume(self, change_id: str, generation: int, deadline: float) -> int:
         command = self._match(change_id, generation, deadline)
@@ -295,4 +336,5 @@ class AFDEngineCoreSentinel:
         command = RecoverCommand(
             change_id, generation, self.engine.engine_index, deadline
         )
-        return self._worker_rpc("verify_afd_replacement", command)
+        self._worker_rpc("verify_afd_replacement", command)
+        return command.rank

@@ -224,10 +224,13 @@ omit the recovery plugin for both global and independent numbering and check
 that the control route is absent. `recovery/recovery.py` owns processes by
 slot and generation, including signal cleanup and HTTP verification.
 DBO and async scheduling exercise concurrent streams. SP uses a local DP2
-Attention service. Size the allocation from the actual Attention replica
-count, TP width and global FFN rank count. A single replica still has two
-independently restartable FFN shards. Response equality alone does not prove
-feature activation.
+Attention service rather than two DP1 services. Each layout has two FFN
+shards. Response equality alone does not prove feature activation.
+
+For online A1 replacement, `push-eager` requires a new matching A0 completion
+after notification, a still-pending change and a live old stream. The stream
+then ends with abort and the SSE terminator. The next F1 replacement checks
+default immediate admission closure in the same deployment.
 
 A declared fault is distinct from teardown escalation. Immediately before
 fault injection the runner checks launcher, EngineCore and Worker identities

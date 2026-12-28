@@ -278,7 +278,7 @@ for deployment constraints.
 | ID | DIEs | Checks |
 | --- | ---: | --- |
 | `cold-start` | 6 | With recovery disabled, check that control routes are absent and compare both independent Attention endpoints with global DP numbering, EP weight filter on and off. |
-| `push-eager` | 8 | TP1 streaming F1 loss, then a fresh TP2 deployment replacing A1 and F1 together. |
+| `push-eager` | 8 | TP1 streaming A1 loss with `pause=false`, then streaming F1 loss with the default pause. A fresh TP2 deployment replaces A1 and F1 together. |
 | `pull-eager` | 6 | TP1 MegaPull A1 replacement. |
 | `push-dbo` | 6 | TP1 eager double microbatch, FULL FFN, concurrent streaming F1 loss. |
 | `push-sp` | 8 | One DP2/TP2 Attention service with FlashComm1 and decode graphs, FULL FFN, streaming F1 loss. |
@@ -298,9 +298,8 @@ AFD_NPU_E2E_MODEL=/path/to/DeepSeek-V4-Flash-DSpark-W4A8 python -m pytest -q -s 
 python -m pytest -q -s 'tests/e2e/recovery/test_async_cam_recovery_npu.py::test_async_cam_recovery[push-graph]'
 ```
 
-The listed scenarios use six devices for TP1 and eight for TP2. Additional
-single-replica profiles size the allocation as Attention TP plus all FFN
-ranks. Assign devices in A0, A1 (when present),
+The listed scenarios use six devices for TP1 and eight for TP2.
+Assign devices in A0, A1 (when present),
 F0, F1 order, ascending within each service. Each Attention owns one DP
 replica except in `push-sp`; each FFN owns two EP ranks. Reserve four consecutive API ports,
 the same ports plus 10000 for DP RPC and three consecutive AFD Store ports.
@@ -312,7 +311,10 @@ corresponding devices.
 Keep `run.json` and the per-stage launches, logs, identity records, topology
 targets, status and responses under the pytest temporary directory. Successful
 rounds require unchanged survivor identities and identical text, token IDs
-and finish reasons against cold start. Interrupted streams must end in
+and finish reasons against cold start. For the online A1 replacement,
+`pending/` records a fresh A0 completion matching cold start after survivor
+notification, while the change is pending and the old stream is still live.
+Interrupted streams must end in
 `abort` and `[DONE]`. Batch sizes 1, 2 and 4 exercise graph configurations;
 responses do not prove request-time replay, byte-identical weights or native
 group identity. See [operator cancellation](../npu/README.md#push-receive-cancellation)

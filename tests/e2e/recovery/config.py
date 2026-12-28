@@ -19,6 +19,7 @@ from tests.e2e.environment import required_env
 
 DP_PORT_OFFSET = 10000
 GRAPH_BUCKETS = (1, 2, 4)
+ATTENTION_REPLICAS = 2
 FFN_RANKS = 4
 MODEL_NAME = "dsv4"
 CONTROL_TIMEOUT = 1200
@@ -55,13 +56,11 @@ class Profile:
     dbo: bool = False
     sp: bool = False
     async_scheduling: bool = False
-    draft: str | None = None
-    attention_replicas: int = 2
-    ffn_ranks: int = FFN_RANKS
+    dspark: bool = False
 
     @property
     def attention_ranks(self) -> int:
-        return self.attention_replicas * self.tp
+        return ATTENTION_REPLICAS * self.tp
 
     def layout(self, env: CaseEnvironment) -> tuple[Slot, ...]:
         devices = env.devices
@@ -73,12 +72,10 @@ class Profile:
             )
         width = self.tp
         start = self.attention_ranks
-        half = self.ffn_ranks // 2
-        if self.attention_replicas not in (1, 2) or not half or self.ffn_ranks % 2:
-            raise ValueError("Expected one or two A replicas and two equal F shards")
+        half = FFN_RANKS // 2
         attention = (
             (Slot("A0", port, devices[:start], 0, width),)
-            if self.sp or self.attention_replicas == 1
+            if self.sp
             else (
                 Slot("A0", port, devices[:width], 0, width),
                 Slot("A1", port + 2, devices[width:start], 1, width),
@@ -87,7 +84,7 @@ class Profile:
         return (
             *attention,
             Slot("F0", port + 1, devices[start : start + half], 0),
-            Slot("F1", port + 3, devices[start + half : start + self.ffn_ranks], half),
+            Slot("F1", port + 3, devices[start + half : start + FFN_RANKS], half),
         )
 
     def target(self, slot: Slot, host: str, port: int) -> dict:
@@ -95,7 +92,7 @@ class Profile:
             "host": host,
             "port": port,
             "num_attention_ranks": self.attention_ranks,
-            "num_ffn_ranks": self.ffn_ranks,
+            "num_ffn_ranks": FFN_RANKS,
         }
         if slot.offset is not None:
             target["dp_rank_offset" if slot.attention else "ep_rank_offset"] = (
@@ -162,7 +159,7 @@ class Profile:
             )
         if slot.attention and self.sp:
             config["enable_flashcomm1"] = True
-        if self.draft:
+        if self.dspark:
             cmd.extend(
                 [
                     "--speculative-config",
@@ -171,9 +168,7 @@ class Profile:
                             "method": "dspark",
                             "model": env.model,
                             "num_speculative_tokens": 5,
-                            "enforce_eager": not (
-                                slot.attention and self.draft == "graph"
-                            ),
+                            "enforce_eager": not slot.attention,
                         }
                     ),
                 ]
@@ -198,7 +193,7 @@ class Profile:
                             "mode": 0,
                             "cudagraph_mode": graph,
                             "cudagraph_capture_sizes": (1, 6, 20, 24)
-                            if self.draft and slot.attention
+                            if self.dspark and slot.attention
                             else GRAPH_BUCKETS,
                         }
                     ),
