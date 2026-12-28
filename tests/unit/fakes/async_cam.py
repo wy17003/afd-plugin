@@ -80,7 +80,10 @@ class _FakeCamOps:
 
     def afd_mega_pull_init(self, *args):
         self.calls.append(("pull_init", args))
-        return FakePullState()
+        state = FakePullState()
+        if len(args[1]) == 9:
+            state.words[10] = args[1][8]
+        return state
 
     def afd_async_dispatch_send(self, *args, **kwargs):
         values = self._record(
@@ -322,10 +325,12 @@ class RecoveryTestWorld:
         tp=1,
         features=(),
         precision="W4A8",
+        max_tokens=16,
     ):
         self.tp = tp
         self.features = features
         self.precision = precision
+        self.max_tokens = max_tokens
         self.attention = max(2, tp * (2 if "sp" in features else 1))
         self.graph_role = graph_role
         self.retired_graphs = []
@@ -387,6 +392,7 @@ class RecoveryTestWorld:
             all2all_backend="allgather_reducescatter",
         )
         config.scheduler_config.async_scheduling = "async" in features
+        config.scheduler_config.max_num_batched_tokens = self.max_tokens
         config.speculative_config = None
         role = "attention" if attention else "ffn"
         config.model_config.enforce_eager = self.graph_role not in (role, "both")

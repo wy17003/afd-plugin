@@ -66,8 +66,10 @@ graceful FULL FFN shutdown. On `92548986`, A3 probes through `be38dedc`
 covered six AsyncPush profiles: TP4 W4A8, TP2 W8A8, DBO, FlashComm1/SP,
 async scheduling and DBO with async scheduling. Two four-rank synthetic
 MegaPull probes verified concurrent construction and independent STOP words
-on a healthy group. Pull activation, service cutover and continued inference
-after Attention loss still await A3 validation.
+on a healthy group. At `cb459891` with `2d175f60` probes, healthy rotation
+and immediate F1 replacement passed, but both FFNs reported 507015 after
+idle A1 loss. The revised FFN-local input path awaits A3 validation,
+including precision, in-flight Attention loss and FFN loss regression.
 Cutover can abort active requests. Resizing and expert
 redistribution are unsupported.
 

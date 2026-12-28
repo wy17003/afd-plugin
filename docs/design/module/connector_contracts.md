@@ -451,6 +451,10 @@ handshake still applies to ordinary shutdown.
 
 An eligible W4A8 Pull candidate uses the same native initialization as a
 replacement, including the device fence, status check and `pull-initialized`.
+Recovery signatures distinguish inbox-aware peers before group creation.
+The negotiated online capability selects the [FFN-local slots](../npu/async_ffn_runtime.md#opt-in-pull-execution-session)
+on cold start and every rebuild. Native init resets local commit lines and
+reports the stride in state word 10 before the existing initialization fence.
 It owns a separate epoch, state tensor and STOP word. The old fused executor
 is not rebound during preparation. After cancellation and device completion
 the old Attention publication can be discarded. Before voting quiescent,

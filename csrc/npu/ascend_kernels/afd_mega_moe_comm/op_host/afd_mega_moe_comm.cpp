@@ -29,6 +29,8 @@ static ge::graphStatus MegaCommTiling(gert::TilingContext *ctx) {
         (c[0] == 1 && Cam::Pull::PublisherUbBytes(shape, aiv) + Cam::Pull::TransportUbBytes(shape) > ub) ||
         (c[0] == 4 && Cam::Pull::CombineUbBytes(shape, aiv) > ub))
         return ge::GRAPH_FAILED;
+    if (c[0] == 0 && c[9] && (shape.tp != 1 || uint64_t(c[9]) != Cam::Pull::InboxStride(layout) ||
+        shape.attnRanks * uint64_t(c[9]) > GetMaxWindowSize())) return ge::GRAPH_FAILED;
     auto data = ctx->GetTilingData<Cam::AfdMegaMoeCommTilingData>();
     std::memset(data, 0, sizeof(*data));
     std::copy(c, c + 11, data->config);

@@ -177,10 +177,11 @@ graphs with FULL FFN. W8A8 graph preparation requires TP2. Both of these
 profiles use synchronous Attention without advanced features.
 Use immediate pause for draft decoding and other combinations.
 
-MegaPull FFN reads peer Attention windows during source selection. A failed
-process can invalidate those mappings. Keep the default immediate pause after
-peer loss unless continued operation of that group has been established.
-Building a candidate on a healthy group alone does not establish this.
+For online MegaPull rebuild both native kernels and the binding on every
+rank. Each FFN window needs one [publication slot per Attention rank](design/npu/async_ffn_runtime.md#opt-in-pull-execution-session).
+If the configured window cannot hold all slots, the group retains legacy
+immediate recovery. Keep immediate pause after peer loss until the new
+transport is qualified: an in-flight result can still target the lost rank.
 
 Only communication resources overlap. The old graphs serve until the local
 execution fence. Graph owners release them before retiring the old group and

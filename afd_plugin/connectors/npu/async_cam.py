@@ -87,6 +87,9 @@ if TYPE_CHECKING:
 logger = init_logger(f"vllm.{__name__}")
 
 AFD_ASYNC_CAM_GROUP_NAME = "afd_async_cam"
+HCCL_DEFAULT_BUFFER_MIB = 408
+HCCL_MAX_BUFFER_MIB = 32768
+MIB = 1024 * 1024
 ATTN_RANKS_PER_DP_CONFIG_KEY = "attn_ranks_per_dp"
 
 _AFD_ASYNC_EXTRA_CONFIG_FIELDS: Final[frozenset[str]] = frozenset(
@@ -493,8 +496,16 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         backend = "mp" if attention and self.tp_size > 1 else "uni"
         graph = self.graph_startup.graph_recovery
         if isinstance(self._session, PullCAMSession):
+            # Mirror GetMaxWindowSize and the domain override. If the F slots
+            # cannot fit, keep legacy immediate recovery on all participants.
+            limit = min(
+                int(os.environ.get("HCCL_BUFFSIZE", HCCL_DEFAULT_BUFFER_MIB)),
+                self.hccl_buffer_size_mb or HCCL_MAX_BUFFER_MIB,
+                HCCL_MAX_BUFFER_MIB,
+            )
             return (
                 self.tp_size == 1
+                and self.attn_size * self._session.inbox_stride <= limit * MIB
                 and not graph
                 and not recovery_attention_features(self.vllm_config)
                 and self.vllm_config.parallel_config.distributed_executor_backend

@@ -327,7 +327,9 @@ actual vendor library path. Missing source operators fail startup.
   For TP4 or W8A8 recovery, use the separate plain AsyncPush graph
   profiles in [configuration](../configuration.md#fixed-slot-recovery).
   MegaPull recovery is eager TP1 only. Online preparation is experimental
-  for W4A8 with uni on both roles. Use the default pause for an unavailable
+  for W4A8 with uni on both roles and enough window space for the
+  [FFN-local slots](../design/npu/async_ffn_runtime.md#opt-in-pull-execution-session).
+  Rebuild both Mega operators and the binding together. Use the default pause for an unavailable
   expert or when access to the old Attention windows is uncertain.
   For eligible Push profiles (including TP4 W4A8 dual graphs, plain TP2
   W8A8 graphs and W4A8 DBO, SP or async scheduling),

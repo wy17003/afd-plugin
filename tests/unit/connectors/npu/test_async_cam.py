@@ -758,9 +758,11 @@ def test_replacements_rebind_pull_windows_and_probe_all_ranks(
             assert world.members[rank].ffn_session().keep_serving(False)
     change_id = str(uuid4())
     assert all(world.rebuild(change_id, *replacements))
-    assert [state.words for state in old] == [{32: -1, 104: 1}] * len(old)
+    # 10 control/count lines + 32 assignments of 16 + 512 bytes per source.
+    active = {10: 17536, 32: -1}
+    assert [state.words for state in old] == [active | {104: 1}] * len(old)
     assert len(world.torch.destroyed) == len(old)
-    assert all(member.comm_args.words == {32: -1} for member in world.members)
+    assert all(member.comm_args.words == active for member in world.members)
     next_epoch = world.members[0].graph_startup.session_epoch
     assert next_epoch != epoch
     ops = world.torch.ops.afd_ascend
@@ -816,7 +818,7 @@ def test_pull_shutdown_after_recovery_deadline_uses_fresh_budget(
             lambda m: m.prepare_online_session(change, "fresh", 1234, deadline)
         )
         assert len(set(epochs)) == 1
-        assert all(state.words == {32: -1} for state in old)
+        assert all(state.words == {10: 17536, 32: -1} for state in old)
         for member in world.members:
             session = member.ffn_session()
             session.stop_submitting()
@@ -824,9 +826,10 @@ def test_pull_shutdown_after_recovery_deadline_uses_fresh_budget(
         old[0].words[24] = -10
         assert all(world.run(lambda m: m.activate_online_session(change)))
         assert all(state.words[104] == 1 for state in old)
-        assert all(m.comm_args.words == {32: -1} for m in world.members)
+        assert all(m.comm_args.words == {10: 17536, 32: -1} for m in world.members)
     else:
         assert all(world.rebuild(change, 1))
+        assert all(m.comm_args.words == {32: -1} for m in world.members)
     assert all(world.run(lambda member: member.verify_session(change, deadline)))
 
     # Advance only the startup clock beyond both survivor and replacement
@@ -846,6 +849,17 @@ def test_pull_shutdown_after_recovery_deadline_uses_fresh_budget(
 
     world.run(shutdown)
     assert all(not member.is_initialized for member in world.members)
+
+
+def test_pull_immediate_recovery_when_only_one_source_fits(monkeypatch, cam):
+    monkeypatch.setenv("HCCL_BUFFSIZE", "1")
+    # Each source fits individually, but the two publication slots exceed 1 MiB.
+    world = RecoveryTestWorld(
+        monkeypatch, cam.connector_module, mega=True, max_tokens=512
+    )
+    assert not any(m.graph_startup.online_capable for m in world.members)
+    assert all(world.rebuild(str(uuid4()), 1))
+    assert all(m.comm_args.words == {32: -1} for m in world.members)
 
 
 def test_pull_stop_is_cancellation_only_for_fenced_session(monkeypatch, cam):

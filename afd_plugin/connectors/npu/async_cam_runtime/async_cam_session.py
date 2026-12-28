@@ -25,6 +25,10 @@ if TYPE_CHECKING:
 CAM_COMM_ID = 0
 PUSH_CANCEL_FP16_ELEMENTS = 2
 PULL_COMM_ID = 0x41464401
+PULL_INBOX_STRIDE_INDEX = 10
+PULL_HEADER_LINES = 7
+PULL_ALIGNMENT = 64
+PULL_ROW_PADDING = 512
 PULL_FAILURE_INDEX = 24
 PULL_SOURCE_INDEX = 32
 PULL_IDLE_BUDGET_INDEX = 64
@@ -248,7 +252,6 @@ class PullCAMSession(_RecoverableCAMSession):
 
     requires_drain = True
     comm_id = PULL_COMM_ID
-    signature_prefix = "pull_v1:"
     allow_row_slicing = True
 
     def __init__(
@@ -268,6 +271,16 @@ class PullCAMSession(_RecoverableCAMSession):
         self.topk = topk
         self.tp_size = tp_size
         self.receive_capacity = receive_capacity
+        # Recovery peers must agree on inbox support before creating a group.
+        self.signature_prefix = "pull_v1:inbox:" if self.recovery else "pull_v1:"
+        # Cam::Pull::InboxStride, checked independently by the native adapter.
+        count_bytes = topology.ffn_size * topology.expert_per_rank * 8
+        lines = (count_bytes + PULL_ALIGNMENT - 1) // PULL_ALIGNMENT
+        self.inbox_stride = (
+            PULL_HEADER_LINES + topology.ffn_size + lines
+        ) * PULL_ALIGNMENT + max_num_batched_tokens // tp_size * topk * (
+            hidden_size + PULL_ROW_PADDING
+        )
         self._init_config = [
             max_num_batched_tokens // tp_size,
             hidden_size,
@@ -291,15 +304,22 @@ class PullCAMSession(_RecoverableCAMSession):
     def initialize(self, device: str, group_name: str) -> None:
         import torch
 
+        config = self._init_config
+        if self.startup.online_capable:
+            config = [*config, self.inbox_stride]
         self.comm_args = torch.ops.afd_ascend.afd_mega_pull_init(
             torch.empty(1, dtype=torch.bfloat16, device=device),
-            self._init_config,
+            config,
             list(self.startup.plan.layer_ids),
             self.startup.session_epoch,
             group_name,
         )
         torch.npu.synchronize()
         self.check_pull_status()
+        if self.startup.online_capable:
+            stride = self.comm_args.view(torch.int64)[PULL_INBOX_STRIDE_INDEX]
+            if int(stride.item()) != self.inbox_stride:
+                raise RuntimeError("MegaPull recovery inbox was not initialized")
         if self.recovery:
             stop = self.comm_args.view(torch.int64)[
                 PULL_STOP_INDEX : PULL_STOP_INDEX + 1

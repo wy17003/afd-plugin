@@ -196,7 +196,8 @@ keep TP2 W8A8 separate from DBO, SP and async scheduling. On W4A8 TP1/TP2
 choose `FULL_DECODE_ONLY` on Attention and `FULL` on FFN independently,
 keeping DBO on eager Attention. Allow for recapture in the pause.
 For experimental W4A8 MegaPull use eager TP1 uni and synchronous scheduling
-on both roles. Defer cancellation only while the old windows remain usable.
+on both roles. Check [FFN window sizing](../../../../docs/design/npu/async_ffn_runtime.md#opt-in-pull-execution-session)
+and rebuild the native stack on every rank. Defer cancellation only while the old windows remain usable.
 Launch each replacement with its original model and rank
 interval and the same new round UUID and Store. For an experimental pair,
 start both before waiting for readiness. No role changes its worker count

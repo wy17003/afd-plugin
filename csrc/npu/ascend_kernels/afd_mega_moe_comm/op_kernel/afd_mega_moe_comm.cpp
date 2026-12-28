@@ -9,7 +9,7 @@ using namespace AscendC;
 using Cam::Pull::Fence;
 constexpr int64_t PULL_CANCELLED = -10;
 
-// Publish only to the local A window. Statistics retain the existing Combine prefix layout.
+// Keep Combine statistics local. Recovery sends each quantized row to its owning F.
 __aicore__ inline void Publish(GM_ADDR x, GM_ADDR ids, GM_ADDR state,
                                const Cam::AfdMegaMoeCommTilingData &t, TPipe &pipe,
                                Cam::Pull::Transport &control, const Cam::Pull::Layout &layout) {
@@ -19,6 +19,8 @@ __aicore__ inline void Publish(GM_ADDR x, GM_ADDR ids, GM_ADDR state,
     const uint32_t begin = rows / cores * id + (id < rows % cores ? id : rows % cores);
     const uint32_t end = begin + rows / cores + (id < rows % cores ? 1 : 0);
     const auto local = Cam::Pull::Window(c[7], c[7]);
+    const uint64_t stride = control.ReadState(Cam::Pull::INBOX_STRIDE);
+    const uint64_t slot = Cam::Pull::PublicationOffset(layout, stride, c[7]);
     TBuf<TPosition::VECCALC> statsBuf, offsetsBuf, idsBuf, mathBuf;
     pipe.InitBuffer(statsBuf, Cam::Pull::PublisherStatsBytes(
         {uint64_t(c[1] / c[8]), h, k, uint64_t(c[4]), uint64_t(c[5]), uint64_t(c[6]), uint64_t(c[8])}, cores));
@@ -137,6 +139,11 @@ __aicore__ inline void Publish(GM_ADDR x, GM_ADDR ids, GM_ADDR state,
         for (uint32_t j = 0; j < k; ++j) {
             const uint32_t expert = routes.GetValue(j);
             const uint32_t row = prefixes.GetValue(expert) + starts.GetValue(expert);
+            if (stride) {
+                const auto target = Cam::Pull::Window(c[5] + expert / c[6], c[7]);
+                payload.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t *>(
+                    target + slot + (layout.payload - layout.header)));
+            }
             DataCopy(payload[row * layout.rowStride], quant, h + 32);
             Fence<HardEvent::MTE3_S>();
             starts.SetValue(expert, starts.GetValue(expert) + 1);
@@ -151,15 +158,22 @@ __aicore__ inline void Publish(GM_ADDR x, GM_ADDR ids, GM_ADDR state,
         auto counts = offsetsBuf.Get<int64_t>();
         for (uint32_t e = 0; e < experts; ++e) counts.SetValue(e, stats.GetValue(e));
         GlobalTensor<int64_t> publishedCounts;
-        publishedCounts.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(local + layout.counts));
-        Fence<HardEvent::S_MTE3>();
-        DataCopyPad(publishedCounts, counts, {1U, 8U * experts, 0U, 0U, 0U});
-        Fence<HardEvent::MTE3_S>();
         const int64_t values[] = {seq, c[10], rows, prefix, seq, error};
-        for (uint32_t field = Cam::Pull::SEQUENCE; field <= Cam::Pull::ERROR; ++field)
-            if (field != Cam::Pull::COMMIT)
-                control.Write(local + layout.header + field * Cam::Pull::ALIGNMENT, values[field - 1]);
-        control.Write(local + layout.header + Cam::Pull::COMMIT * Cam::Pull::ALIGNMENT, seq);
+        // Every F, including an empty route, gets a complete publication or no
+        // new COMMIT. Never clear a previous sequence while the next one is built.
+        for (uint32_t f = 0; f < (stride ? c[4] : 1); ++f) {
+            const auto header = (stride ? Cam::Pull::Window(c[5] + f, c[7]) : local) + slot;
+            publishedCounts.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(
+                header + (layout.counts - layout.header)));
+            Fence<HardEvent::S_MTE3>();
+            DataCopyPad(publishedCounts, counts, {1U, 8U * experts, 0U, 0U, 0U});
+            Fence<HardEvent::MTE3_S>();
+            if (stride) control.Write(header, control.ReadState(Cam::Pull::SESSION));
+            for (uint32_t field = Cam::Pull::SEQUENCE; field <= Cam::Pull::ERROR; ++field)
+                if (field != Cam::Pull::COMMIT)
+                    control.Write(header + field * Cam::Pull::ALIGNMENT, values[field - 1]);
+            control.Write(header + Cam::Pull::COMMIT * Cam::Pull::ALIGNMENT, seq);
+        }
     }
 }
 
@@ -300,7 +314,7 @@ extern "C" __global__ __aicore__ void afd_mega_moe_comm(
                     Combine(ids, probabilities, combined, t, layout, pipe);
                 }
             } else if (!transport.ReadState(Cam::Pull::FAILURE)) {
-                if (c[0] == 0) transport.Initialize();
+                if (c[0] == 0) transport.Initialize(c[9]);
                 else if (c[0] == 1) Publish(x, ids, state, t, pipe, transport, layout);
             }
         }
