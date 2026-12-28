@@ -76,6 +76,42 @@ bash tests/npu/recovery_a3/run.sh p10-seq-recheck
 记录原输入。每次独立按上文三轮服务标准验收。
 即使服务通过，`p10-published` 仍失败，不能据此认定完整发布后 A 退出安全。
 
+## P9：Attention 图池修复补验
+
+复用 `f399f6cf` 的 A3 镜像，无需重新编译。脚本核对镜像 ID、版本及修复提交
+`7bc183f5` 以来的差异。只读挂载验证工具和修复后的 Runner，后者先复制到一次性
+容器内再插桩，控制台输出其 SHA256。镜像内包版本仍为原提交，以 `inputs.txt`
+第一行记录的验证提交为准。确认八张 DIE 空闲，使用以下命令；中断后可原样重跑。
+
+```bash
+(
+cd /home/cyz/afd-plugin-a3-step21/ || exit 2
+export IMAGE=sha256:96b3666b2161c8242bd489bb433361bcda1747f1a724f8aa34d07bd21f81e13c
+export DSPARK_MODEL=/new_data/weight/DeepSeek-V4-Flash-DSpark-w4a8
+export MODEL=/home/cyz/DeepSeek-V4-Flash-w4a8-mtp IFACE=eth0
+export TP1_DIES=8,9,10,11,12,13 TP2_DIES=8,9,10,11,12,13,14,15
+mkdir -p afd-results || exit 2
+OUT=$(mktemp -d "$PWD/afd-results/$(git rev-parse --short HEAD)-p9-pool-$(date +%Y%m%d-%H%M%S)-XXXXXX") || exit 2
+export OUT
+rc=0
+bash tests/npu/recovery_a3/run.sh preflight-dspark p9-target p9-graphs p5-g3 || rc=$?
+tar -czf "$OUT.tar.gz" -C "$OUT" . || exit 2
+echo "$OUT.tar.gz"
+exit "$rc"
+)
+```
+
+按下文 P9 和 P5 的原标准验收，首个失败即停。依次覆盖 TP1 拒绝续服后换组、
+TP2 双模型图连续替换 A1 和 F1、普通 W4A8 TP2 双端图替换 A1。不重复 Eager。
+另查各轮 `stages.json` 的 Attention `old/new`：
+
+- `graph_pools` 来自每个实际图的 `pool()`。同一存活 Worker 在计划拒绝后保持
+  旧池，成功重捕必须换池；同代 Target 和图模式 Draft 共池。不同进程不比较池 ID。
+- `new.pool_bytes` 按池汇总当前设备已分配、活跃和总字节数。对照 A0 连续两轮的
+  旧 ID，检查是否有逐代滞留。`old_outputs_alive` 只记录尚存的旧 Python 输出对象
+  下标（0 为主输出，后续为辅助输出）；空列表不证明底层存储已释放。若旧池持续
+  累积，保留归档单独排查，不据短测宣称无泄漏。
+
 ## P9：DSpark 服务恢复
 
 使用匹配固定版本的 DeepSeek-V4-Flash ModelSlim **三层 DSpark、五 token 块、

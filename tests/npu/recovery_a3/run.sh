@@ -31,7 +31,22 @@ if "$recheck"; then
     input_rev=$image_rev
 elif [[ "$image_rev" != "$REV" ]]; then
     exclusions=(':!tests/npu/recovery_a3' ':!tests/npu/README.md')
-    if [[ "$image_rev" == d133178eb53495cdd3dd57c614885905c8a9840c ]]; then
+    if [[ "$image_rev" == f399f6cff5c952a91bebb8a73d2f8fc1dad3d24c ]]; then
+        runner=afd_plugin/v1/worker/npu/attention_model_runner_v2.py
+        if [[ "$image_id" != sha256:96b3666b2161c8242bd489bb433361bcda1747f1a724f8aa34d07bd21f81e13c ]] ||
+            ! git diff --quiet 7bc183f5cf56206bf2d84eefde001a26880ad861 "$REV" -- . ':!tests/npu/recovery_a3'; then
+            echo "需要原 P9 镜像及对应图池修复版本" >&2
+            exit 2
+        fi
+        for case_id in "${@:-}"; do
+            case "$case_id" in
+                preflight-dspark|p9-target|p9-graphs|p5-g3) ;;
+                *) echo "原 P9 镜像仅用于图池补验" >&2; exit 2 ;;
+            esac
+        done
+        exclusions=(':!tests/npu/recovery_a3' ':!docs' ':!recipe' ":!$runner")
+        overlay+=(-v "$root/$runner:/tmp/p9-runner.py:ro")
+    elif [[ "$image_rev" == d133178eb53495cdd3dd57c614885905c8a9840c ]]; then
         [[ "$image_id" == sha256:d4fad10ff9550789b210d0860a0673f8d5663844bd76897ce7248bc70b1a31c7 ]] || {
             echo "不是首轮 P6 镜像，请使用当前提交重新构建。" >&2
             exit 2

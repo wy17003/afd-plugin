@@ -6,6 +6,11 @@ set -eo pipefail
 source /opt/afd-plugin/tests/npu/recovery_a3/cann.sh
 set -u
 cd /opt/afd-plugin
+if [[ -f /tmp/p9-runner.py ]]; then
+    # Instrumentation edits the container copy, never the read-only host file.
+    cp /tmp/p9-runner.py afd_plugin/v1/worker/npu/attention_model_runner_v2.py
+    sha256sum afd_plugin/v1/worker/npu/attention_model_runner_v2.py
+fi
 vendor=$PWD/afd_plugin/_cann_ops_custom/vendors/afd-plugin
 export ASCEND_CUSTOM_OPP_PATH="$vendor:${ASCEND_CUSTOM_OPP_PATH:-}"
 export LD_LIBRARY_PATH="$vendor/op_api/lib:${LD_LIBRARY_PATH:-}"

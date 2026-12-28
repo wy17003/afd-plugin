@@ -601,6 +601,28 @@ def summarize(path, changes, events, before, start, ready, pause, profile):
     for item in stage("new"):
         previous = retained.get(item["rank"])
         if (
+            profile.name in ("p9-target", "p9-graphs", "p5-g3")
+            and item["rank"] < profile.attention_ranks
+        ):
+            pools = item["graph_pools"]
+            roles = {"target", "draft"} if profile.draft == "graph" else {"target"}
+            if pools.keys() != roles or any(
+                p != pools["target"] for p in pools.values()
+            ):
+                raise AssertionError(f"Expected a shared Attention pool: {item}")
+            if previous and pools["target"] in previous["graph_pools"].values():
+                raise AssertionError(f"Reused retired Attention pool: {item}")
+            if len(changes) == 2:
+                first = [
+                    r for r in stage("old", changes[0]) if r["rank"] == item["rank"]
+                ]
+                if (
+                    previous is None
+                    or len(first) != 1
+                    or first[0]["graph_pools"] != previous["graph_pools"]
+                ):
+                    raise AssertionError("Plan rejection changed the old graph pool")
+        if (
             profile.pull
             and previous
             and (

@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import time
+import weakref
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -60,6 +61,43 @@ def cam_stage(cam, change, stage, startup=None):
     )
 
 
+def graph_resources(runner, stage):
+    # Read the native handles, not just the manager's requested pool.
+    import torch
+
+    target = runner.cudagraph_manager
+    draft = runner._draft_graph_manager()
+    pools = {}
+    for role, manager in (("target", target), ("draft", draft)):
+        if manager is not None:
+            ids = {tuple(graph.pool()) for graph in manager.graphs.values()}
+            if ids != {tuple(manager.pool)}:
+                raise RuntimeError(f"Inconsistent {role} graph pools: {ids}")
+            pools[role] = ids.pop()
+    if stage == "old":
+        # Do not keep captured outputs alive or snapshot a serving allocator.
+        runner._a3_outputs = [
+            weakref.ref(t) for t in (target.hidden_states, *target.aux_hidden_states)
+        ]
+        return {"graph_pools": pools}
+
+    refs = vars(runner).pop("_a3_outputs", [])
+    usage: dict[str, dict[str, int]] = {}
+    device = torch.npu.current_device()
+    for segment in torch.npu.memory_snapshot():
+        pool = tuple(segment["segment_pool_id"])
+        if pool == (0, 0) or segment["device"] != device:
+            continue
+        sizes = usage.setdefault(str(pool), {})
+        for key in ("allocated_size", "active_size", "total_size"):
+            sizes[key] = sizes.get(key, 0) + segment[key]
+    return {
+        "graph_pools": pools,
+        "old_outputs_alive": [i for i, ref in enumerate(refs) if ref() is not None],
+        "pool_bytes": usage,
+    }
+
+
 def resources(worker, command, stage):
     # Only the isolated Worker has initialized the native groups.
     import torch
@@ -82,6 +120,12 @@ def resources(worker, command, stage):
     native = [id(get_world_group()), id(tp), id(model)]
     pull = {}
     case = os.environ["AFD_SWITCH_CASE"]
+    if worker.afd_expected_role == "attention" and case in (
+        "p9-target",
+        "p9-graphs",
+        "p5-g3",
+    ):
+        pull.update(graph_resources(runner, stage))
     if case.startswith("p9-"):
         ffn = worker.afd_expected_role == "ffn"
         draft = runner.draft_model if ffn else runner.speculator.model
