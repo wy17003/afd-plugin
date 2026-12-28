@@ -6,12 +6,30 @@ root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 cd "$root"
 # shellcheck source=/dev/null
 source tests/npu/recovery_a3/candidate.env
-mkdir -p "$OUT"
+recheck=false
+for case_id in "$@"; do
+    if [[ "$case_id" == p10-seq-recheck ]]; then
+        [[ $# == 1 ]] || { echo "p10-seq-recheck 只能单独执行" >&2; exit 2; }
+        recheck=true
+        set -- p10-seq
+    fi
+done
+if ! "$recheck"; then mkdir -p "$OUT"; fi
 image_id=$(docker image inspect "$IMAGE" --format '{{.Id}}')
 image_rev=$(docker image inspect "$image_id" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')
 overlay=()
 online_code=(afd_plugin/connectors/npu/async_cam.py afd_plugin/connectors/npu/async_cam_runtime/async_cam_session.py)
-if [[ "$image_rev" != "$REV" ]]; then
+input_rev=$REV
+if "$recheck"; then
+    # Run the original service checks inside the image, without an overlay.
+    if [[ "$image_rev" != 8c278f45124f2c95d62e25ea5dbc2c13f42c97f8 ||
+          "$image_id" != sha256:125c4856c7faede3792d6b3eb117af539deee88341eb3ff75a2bbaccfdcbd6dc ]] ||
+        ! git diff --quiet "$image_rev" "$REV" -- . ':!tests/npu/recovery_a3/run.sh' ':!tests/npu/recovery_a3/README.md'; then
+        echo "补测仅限原 P10 镜像，提交差异仅允许启动脚本和说明" >&2
+        exit 2
+    fi
+    input_rev=$image_rev
+elif [[ "$image_rev" != "$REV" ]]; then
     exclusions=(':!tests/npu/recovery_a3' ':!tests/npu/README.md')
     if [[ "$image_rev" == d133178eb53495cdd3dd57c614885905c8a9840c ]]; then
         [[ "$image_id" == sha256:d4fad10ff9550789b210d0860a0673f8d5663844bd76897ce7248bc70b1a31c7 ]] || {
@@ -56,9 +74,9 @@ fi
 IFS=, read -ra all <<< "$TP2_DIES"
 smi=$(command -v npu-smi)
 out=$(realpath "$OUT")
-echo "结果目录：$out"
+echo "批次目录：$out"
 echo "验证提交 $REV，镜像提交 $image_rev，镜像 ID $image_id"
-inputs=$(printf '%s\n' "$REV" "$image_id" "$image_rev" "$TP1_DIES" "$TP2_DIES" "$MODEL" "$DSPARK_MODEL" "$W8A8_MODEL" "$W8A8_DIES" "$IFACE" "$CANN")
+inputs=$(printf '%s\n' "$input_rev" "$image_id" "$image_rev" "$TP1_DIES" "$TP2_DIES" "$MODEL" "$DSPARK_MODEL" "$W8A8_MODEL" "$W8A8_DIES" "$IFACE" "$CANN")
 if [[ "${1:-}" == p[012]-* || "${1:-}" == p[678]-pull-* ]]; then
     ONLINE_DIES=${ONLINE_DIES:-8,9,10,11}
     [[ "$ONLINE_DIES" =~ ^[0-9]+(,[0-9]+){3}$ ]] || { echo "在线实验需要四张 DIE"; exit 2; }
@@ -67,7 +85,10 @@ if [[ "${1:-}" == p[012]-* || "${1:-}" == p[678]-pull-* ]]; then
         inputs+=$'\n'"$(sha256sum "${online_code[@]}")"
     fi
 fi
-if [[ -e "$out/inputs.txt" ]]; then
+if "$recheck" && [[ ! -f "$out/inputs.txt" ]]; then
+    echo "补测需要原 P10 OUT" >&2
+    exit 2
+elif [[ -e "$out/inputs.txt" ]]; then
     [[ $(< "$out/inputs.txt") == "$inputs" ]] || { echo "验证输入已变更，请设置新 OUT"; exit 2; }
 else
     printf '%s\n' "$inputs" > "$out/inputs.txt"
@@ -80,6 +101,18 @@ run_case() {
             local prerequisite
             for prerequisite in p10-reference p10-switch p10-partial p10-published; do
                 if [[ "$name" == "$prerequisite" ]]; then break; fi
+                if "$recheck" && [[ "$prerequisite" == p10-published ]]; then
+                    local failed="$out/$prerequisite"
+                    if [[ ! -f "$failed/exit-code" || $(< "$failed/exit-code") != 1 ]] ||
+                        ! grep -Fq 'error code is 507015' "$failed/rank-4.log" ||
+                        ! grep -Fq 'error code is 507015' "$failed/rank-5.log"; then
+                        echo "未找到原 p10-published 双 F 507015 失败记录" >&2
+                        return 2
+                    fi
+                    folder="${out}-p10-seq-recheck"
+                    echo "仅补测 p10-seq，p10-published 仍失败，不计为整批通过。" >&2
+                    break
+                fi
                 if [[ ! -f "$out/$prerequisite/exit-code" || $(< "$out/$prerequisite/exit-code") != 0 ]]; then
                     echo "请在同一 OUT 先通过 $prerequisite" >&2
                     return 2
@@ -143,6 +176,10 @@ run_case() {
         return 2
     fi
     mkdir "$folder"
+    if "$recheck"; then
+        printf 'launcher=%s\nsource=%s\np10-published=failed (507015)\n' "$REV" "$out" > "$folder/recheck.txt"
+        printf '%s\n' "$inputs" > "$folder/source-inputs.txt"
+    fi
     IFS=, read -ra ids <<< "$dies"
     [[ $(printf '%s\n' "${ids[@]}" | sort -nu | wc -l) -eq ${#ids[@]} ]] || {
         echo "设备 ID 重复：$dies" >&2

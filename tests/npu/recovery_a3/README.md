@@ -47,6 +47,38 @@ F0 多轮接收。合成负载只由域内首 rank 通知下一层或停止，�
 AllGather 挂起，rank 1 已 Dispatch 但未 Combine；两 rank 均提交取消后 rank 1
 返回同形零分片并执行原始匹配调用，双方完成设备同步。没有补发 collective。
 
+## P10：仅补测原批次未启动的服务
+
+`8c278f45` 首批前三项通过，`p10-published` 在 A1 两个 rank 完整发布并退出、
+放行 F 后双 F 报 507015，尚未换组。故障指令未定位。普通 `p10-seq` 仍要求四项
+全过。仅以下单独入口读取原 OUT，要求前三项退出码为 0、第四项退出码为 1 且
+两份 F 日志均有相应错误。核对原输入、镜像 ID 和版本，仅允许启动脚本与本说明
+有差异。直接运行镜像内原版 `p10-seq`，不重建、不挂载替换代码。
+
+同步补测提交，确认原八张 DIE 已恢复可用且空闲后执行：
+
+```bash
+(
+set -euo pipefail
+cd /home/cyz/afd-plugin-a3-step21/
+export IMAGE=sha256:125c4856c7faede3792d6b3eb117af539deee88341eb3ff75a2bbaccfdcbd6dc
+export OUT="$PWD/afd-results/8c278f4-p10-20261228-130305"
+export MODEL=/home/cyz/DeepSeek-V4-Flash-w4a8-mtp IFACE=eth0
+export TP1_DIES=8,9,10,11,12,13 TP2_DIES=8,9,10,11,12,13,14,15
+unset DSPARK_MODEL W8A8_MODEL W8A8_DIES
+result="${OUT}-p10-seq-recheck"
+[[ ! -e "$result" && ! -e "$result.tar.gz" ]] || { echo "已有补测证据，停止"; exit 2; }
+rc=0
+bash tests/npu/recovery_a3/run.sh p10-seq-recheck || rc=$?
+if [[ -d "$result" ]]; then tar -czf "$result.tar.gz" -C "$result" .; fi
+exit "$rc"
+)
+```
+
+新目录与原 OUT 同级，`recheck.txt` 标注来源和原失败，`source-inputs.txt` 记录
+原输入。按上文三轮服务标准验收。异常时立即停止，保留首次日志和退出码，不自动重跑。
+即使服务通过，`p10-published` 仍失败，不能据此认定完整发布后 A 退出安全。
+
 ## P9：DSpark 服务恢复
 
 使用匹配固定版本的 DeepSeek-V4-Flash ModelSlim **三层 DSpark、五 token 块、
