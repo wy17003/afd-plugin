@@ -324,7 +324,9 @@ actual vendor library path. Missing source operators fail startup.
   AsyncPush allows either role to stay eager while the other recaptures.
   For DSpark with either pause policy, use the experimental
   [synchronous W4A8 profiles](../configuration.md#fixed-slot-recovery).
-  Only AsyncPush admits draft graph recovery. For eager DBO, Attention SP or async scheduling follow the
+  Only AsyncPush admits draft graph recovery. See the [A3 results](../support.md)
+  for eager coverage and the outstanding graph recapture validation.
+  For eager DBO, Attention SP or async scheduling follow the
   recovery configuration above, including the draft capture restrictions.
   For TP4 or W8A8 recovery, use the separate plain AsyncPush graph
   profiles in [configuration](../configuration.md#fixed-slot-recovery).

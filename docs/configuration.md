@@ -196,7 +196,8 @@ an in-flight result can still target the lost rank.
 Only communication resources overlap. The old graphs serve until the local
 execution fence. Graph owners release them before retiring the old group and
 recapture after installation; warmup, recapture and verification remain
-inside the pause. A pre-group plan rejection never releases a graph.
+inside the pause. Attention uses a fresh pool per recapture, shared with
+the draft when graphed. A pre-group plan rejection never releases a graph.
 
 During `pending`, inference may still be available. Neither policy preserves
 requests across cutover. Changing `pause` under the same UUID returns 409.

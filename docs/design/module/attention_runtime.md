@@ -354,8 +354,13 @@ are retired before reuse.
 
 After device synchronization, the executor resets each old FULL graph and
 releases the graph table and captured outputs. It retains the MRV2 manager,
-capture plan, static input and KV storage. With the new FFN receivers live it
-runs native capture again without repeating model loading or memory profiling.
+capture plan, static input and KV storage. A pool handle is an identifier,
+not an owning reference. After the last native graph resets, the allocator
+can still track outstanding allocations under a retired ID. Before recapture
+the runner gives the target and any graphed draft one fresh, shared NPU pool
+handle. It does not replace the platform global pool or clear allocator caches.
+With the new FFN receivers live it runs native capture again without repeating
+model loading or memory profiling.
 Only graph Attention verifies the complete descriptor set and dispatches
 a uniform dummy decode through the normal metadata and replay hooks. Eager
 fallback or non-finite hidden states fail verification. Replay descriptors

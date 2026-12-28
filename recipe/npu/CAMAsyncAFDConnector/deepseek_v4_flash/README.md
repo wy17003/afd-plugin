@@ -196,7 +196,8 @@ keep TP2 W8A8 separate from DBO, SP and async scheduling. On W4A8 TP1/TP2
 choose `FULL_DECODE_ONLY` on Attention and `FULL` on FFN independently,
 keeping DBO on eager Attention. Allow for recapture in the pause.
 For [experimental DSpark recovery](../../../../docs/configuration.md#fixed-slot-recovery)
-use the same DSpark checkpoint on all ranks and both generations.
+use the same DSpark checkpoint on all ranks and both generations. Check
+[recovery evidence](../../../../docs/support.md) before selecting graph modes.
 Both pause policies apply. Keep DSpark separate from DBO, SP and async
 scheduling. For W4A8 MegaPull use synchronous eager TP1 uni on both roles.
 Without DSpark, plain Attention TP2 mp is also experimental. Keep FFN

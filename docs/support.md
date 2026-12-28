@@ -80,10 +80,12 @@ replacement. Both rounds matched
 the previous fixed completion baseline; synthetic BF16 outputs matched
 exactly. This did not exercise DSpark, interrupt a partial publication or
 writeback, verify delivery to a dead peer, or exclude window reuse races.
-The [DSpark recovery profiles](configuration.md#fixed-slot-recovery)
-for AsyncPush and MegaPull await a matching W4A8 checkpoint and A3 runs.
-The earlier single-layer MTP checkpoint failed before baseline inference;
-ordinary DSpark graph evidence does not qualify a recovery or a MegaPull run.
+On A3 with `f399f6cf` and a three-layer W4A8 [DSpark checkpoint](configuration.md#fixed-slot-recovery),
+TP1 synchronous eager AsyncPush and MegaPull each passed online A1 replacement
+then immediate F1 replacement. The AsyncPush TP1 target-only graph run served
+after plan rejection but failed at the first recapture on both Attention
+workers (retired NPU pool ID). The fresh-pool fix and TP2 target/draft graph
+recovery are pending A3 validation.
 Cutover can abort active requests. Resizing and expert
 redistribution are unsupported.
 
@@ -97,7 +99,7 @@ changes and one missing-FFN isolation check with matching role modes.
 Build `cc7e730` passed seven replacements with independent execution modes
 and shared replacement deadlines (74 matching completions). Immediate-pause
 tests covered DBO, SP and async scheduling at `e09756b`, TP4 W4A8 at
-`aa93d3b` and TP2 W8A8 at `b2898ca` separately. DSpark remains unqualified. The
+`aa93d3b` and TP2 W8A8 at `b2898ca` separately. Those runs excluded DSpark. The
 [service tests](../tests/e2e/README.md#async-cam-service-recovery-local-a3)
 compare model outputs; they do not establish remote-write completion on peer loss.
 
