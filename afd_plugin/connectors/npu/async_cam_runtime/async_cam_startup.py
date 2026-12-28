@@ -338,6 +338,13 @@ class AsyncCAMGraphStartup:
                     # Use the loaded executor, not a model path or CLI label.
                     # Keep TP4 and advanced execution on the W4A8 path.
                     quantizations = {plan.quantization for plan in plans}
+                    # Check after deterministic rejection: a failed executor
+                    # may have no precision to report. Only the plain TP2
+                    # W8A8 graph profile can prepare a second window.
+                    if self.attention_tp == 1 and quantizations == {"W8A8"}:
+                        self.online_capable = False
+                        if self.pause is not None:
+                            raise ValueError("Online W8A8 graph recovery requires TP2")
                     if features[0] or self.attention_tp == 4:
                         if quantizations != {"W4A8"}:
                             raise ValueError("TP4 or advanced recovery requires W4A8")

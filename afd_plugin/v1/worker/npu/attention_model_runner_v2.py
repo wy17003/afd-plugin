@@ -547,7 +547,7 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
         return self.speculator.query_cudagraph_manager
 
     def release_afd_graph(self) -> None:
-        """Called on the executor after the device fence, before candidate ACK."""
+        """Reset on the fenced executor while the old CAM window is still live."""
         manager = self.cudagraph_manager
         if (
             manager is None

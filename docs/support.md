@@ -64,6 +64,13 @@ not every combination admitted by the configuration:
   probes `4bd930e` and `707e630`). The shared Worker channel on `dd3cedb`
   passed a TP1 regression, four TP2 switches including plan rejection
   and retry, and one expected isolation (probes through `a002b6c`).
+- AsyncPush graphs: `17947cfc` with `4237420a` probes passed five W4A8
+  switches with independent or dual graphs and one expected recapture
+  isolation. This does not qualify graceful FULL FFN shutdown.
+- On `92548986` (probes through `be38dedc`), online rotations covered
+  TP4 W4A8, TP2 W8A8 and local DP2/TP2 FlashComm1/SP. A1 replacements
+  covered TP1 DBO, TP2 async scheduling and TP2 DBO with async scheduling.
+  All six used FULL FFN. Online W8A8 graph recovery requires TP2.
 
 Historical A3 evidence covers TP1 eager Push (`8fb1914`, `bfdcf55`), Pull
 (`7514a33`), experimental pairs (`0afed8b`), and TP2 eager Push (`a3e1a69`,
