@@ -87,6 +87,9 @@ if TYPE_CHECKING:
 logger = init_logger(f"vllm.{__name__}")
 
 AFD_ASYNC_CAM_GROUP_NAME = "afd_async_cam"
+HCCL_DEFAULT_BUFFER_MIB = 408
+HCCL_MAX_BUFFER_MIB = 32768
+MIB = 1024 * 1024
 ATTN_RANKS_PER_DP_CONFIG_KEY = "attn_ranks_per_dp"
 
 _AFD_ASYNC_EXTRA_CONFIG_FIELDS: Final[frozenset[str]] = frozenset(
@@ -492,6 +495,22 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         attention = self.afd_config.is_attention_server
         backend = "mp" if attention and self.tp_size > 1 else "uni"
         graph = self.graph_startup.graph_recovery
+        if isinstance(self._session, PullCAMSession):
+            # Mirror GetMaxWindowSize and the domain override. If the F slots
+            # cannot fit, keep legacy immediate recovery on all participants.
+            limit = min(
+                int(os.environ.get("HCCL_BUFFSIZE", HCCL_DEFAULT_BUFFER_MIB)),
+                self.hccl_buffer_size_mb or HCCL_MAX_BUFFER_MIB,
+                HCCL_MAX_BUFFER_MIB,
+            )
+            return (
+                self.tp_size == 1
+                and self.attn_size * self._session.inbox_stride <= limit * MIB
+                and not graph
+                and not recovery_attention_features(self.vllm_config)
+                and self.vllm_config.parallel_config.distributed_executor_backend
+                == "uni"
+            )
         # Keep the TP4 profile on dual graphs. The plan exchange takes the
         # intersection across both roles and validates the loaded precision.
         if self.tp_size == 4 and not graph:
@@ -507,7 +526,6 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 return False
         return (
             self.tp_size in (1, 2, 4)
-            and isinstance(self._session, PushCAMSession)
             and self.vllm_config.parallel_config.distributed_executor_backend == backend
         )
 
@@ -541,6 +559,8 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             )
         )
         signature = self._session.signature_prefix + signature
+        if startup.recovery:
+            startup.online_capable = self._supports_online()
         if startup.recovery and not self.extra_info.ffn_mega_moe:
             signature += ":push_roles_v2"
             startup.attention_tp = self.tp_size
@@ -548,7 +568,6 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 startup.attention_features = recovery_attention_features(
                     self.vllm_config
                 )
-            startup.online_capable = self._supports_online()
             spec = self.vllm_config.speculative_config
             if spec is not None:
                 # Both roles must load the same remote draft layer range.
@@ -771,7 +790,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         change_id = str(UUID(change_id))
         recovery = self._recovery
         if recovery is None or not self._supports_online():
-            raise ValueError("Online preparation requires eligible AsyncPush recovery")
+            raise ValueError("Online preparation requires eligible CAM recovery")
         remaining_seconds(deadline)
         with torch.npu.stream(torch.npu.Stream(device=f"npu:{self.local_rank}")):
             return self._prepare_session(
@@ -842,8 +861,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             if old_window is not None:
                 ensure_independent_windows(old_window, window)
             remaining_seconds(deadline)
-            if online:
-                assert isinstance(session, PushCAMSession)
+            if online and isinstance(session, PushCAMSession):
                 session.initialize(f"npu:{self.local_rank}", name, online=True)
             else:
                 session.initialize(f"npu:{self.local_rank}", name)
@@ -936,6 +954,8 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                         or self.has_pending_attention
                     ):
                         raise RuntimeError("Online CAM session has not drained")
+                    if isinstance(old_session, PullCAMSession):
+                        old_session.validate_retirement()
                     if recovery.graph:
                         # Only the executor may reset a drained graph. Keep its
                         # old window live until every peer confirms this fence.

@@ -71,6 +71,15 @@ not every combination admitted by the configuration:
   TP4 W4A8, TP2 W8A8 and local DP2/TP2 FlashComm1/SP. A1 replacements
   covered TP1 DBO, TP2 async scheduling and TP2 DBO with async scheduling.
   All six used FULL FFN. Online W8A8 graph recovery requires TP2.
+- MegaPull W4A8 TP1 eager: `cb459891` passed rotation and immediate F1
+  replacement but both FFNs reported 507015 on idle A1 loss (`2d175f60`).
+  With FFN-local inputs (`54521692`, probes `d031bfb1`), healthy rotation,
+  idle A1 loss and A1 loss after publication before FFN selection passed
+  synthetic checks with exact BF16 results. A service run replaced A1
+  online and then F1 with immediate pause. A0 completed 206 short requests
+  during preparation and paused admission for 8.225 s on A1 replacement.
+  Neither this run nor the operator checks establish safe result writeback
+  to a lost peer or exclude address reuse races.
 
 Historical A3 evidence covers TP1 eager Push (`8fb1914`, `bfdcf55`), Pull
 (`7514a33`), experimental pairs (`0afed8b`), and TP2 eager Push (`a3e1a69`,

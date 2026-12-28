@@ -11,6 +11,23 @@
 int main() {
     using namespace Cam::Pull;
     Layout layout{};
+    // Recovery slots retain the exact assignment index used by legacy Combine.
+    for (const Shape s : {Shape{16, 256, 2, 2, 2, 4, 1}, Shape{512, 4096, 6, 4, 2, 64, 1},
+                          Shape{512, 4096, 8, 3, 5, 17, 1}}) {
+        assert(MakeLayout(s, layout));
+        const auto stride = InboxStride(layout);
+        assert(stride % ALIGNMENT == 0);
+        assert(PublicationOffset(layout, 0, 1) == layout.header);
+        assert(stride == (HEADER_LINES + s.ffnRanks) * ALIGNMENT +
+               Align(8 * s.ffnRanks * s.experts) + s.sourceCapacity * s.topK * (s.hidden + ROW_PADDING));
+        for (uint32_t source = 0; source < s.attnRanks; ++source) {
+            const auto header = PublicationOffset(layout, stride, source);
+            const auto last = header + (layout.payload - layout.header) +
+                              (s.sourceCapacity * s.topK - 1) * layout.rowStride;
+            assert(last + s.hidden + 32 <= (source + 1) * stride);
+            assert(header >= source * stride);
+        }
+    }
     assert(MakeLayout({2048, 4096, 8, 8, 8, 32, 4}, layout));
     assert(layout.payload >= layout.returned + 128ULL * 1024 * 1024);
     assert(layout.bytes - layout.payload == 72ULL * 1024 * 1024);

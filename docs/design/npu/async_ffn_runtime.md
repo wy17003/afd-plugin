@@ -165,6 +165,23 @@ stopping policies retain their connector/process-level cleanup boundaries.
 
 `connector_extra_config.ffn_mega_moe=true` selects Pull; Push remains the default.
 The connector owns its execution session and all Pull status/Store handshakes.
+For online-capable recovery groups only, Attention writes quantized rows to
+the destination FFN's local inbox. Each FFN reserves one slot per Attention
+rank in its existing input window. A slot holds the original header, reserved
+error lines, counts and payload, preserving global expert prefixes and row
+stride. Its size in bytes is
+`64 * (7 + F) + align64(8 * F * E) + N * K * (H + 512)`, where F is the
+FFN rank count, E experts per FFN, N source token capacity, K top-k and H
+hidden size. Validate the entire set against the configured and actual window.
+
+Each source has only one outstanding transaction. All lanes finish payload
+stores before the owner publishes counts and header, with COMMIT last even
+for empty destinations. An interrupted publication can commit on a subset
+of FFNs. Each FFN selects only its own committed slots; it never reads peer
+Attention memory for control, metadata or inputs. Return rows, errors and
+flags are still stores to Attention. Their behavior after loss of the writer's
+peer requires device evidence. Legacy sessions keep Attention-local publication.
+
 Attention fences pending dispatch at `attention_step()` exit. FFN keeps serving
 until every Attention source is quiet, drains active work, then publishes stopped;
 only then may Attention and FFN release their communication resources. Failed

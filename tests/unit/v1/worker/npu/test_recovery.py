@@ -642,6 +642,43 @@ def test_receiver_exits_without_close_then_restarts_once_on_new_session(
         worker.stop_ffn_server_loop()
 
 
+@pytest.mark.parametrize("fail_sync", [False, True])
+def test_cancelled_pull_publication_is_retained_until_device_fence(
+    workers, monkeypatch, command, fail_sync
+):
+    module = sys.modules["afd_plugin.connectors.npu.async_cam"]
+    world = RecoveryTestWorld(monkeypatch, module, mega=True)
+    world.torch.npu.set_device = lambda device: None
+    worker = workers.make(bind=False)
+    cam = worker.model_runner.connector = world.members[0]
+    worker.bind_afd_recovery(RANK)
+    context = module.AFDTransferContext(module.AFDTransferMetadata(3, 0, [1]))
+    cam.send_attn_output(
+        world.torch.ones((1, 16), dtype="bf16"),
+        context,
+        topk_ids=world.torch.ones((1, 2), dtype="int32"),
+        topk_weights=world.torch.ones((1, 2), dtype="fp32"),
+    )
+
+    def synchronize():
+        assert cam.has_pending_attention
+        if fail_sync:
+            raise OSError("device fence failed")
+
+    worker.synchronize_device = synchronize
+    # No model stream is active in this host fixture.
+    monkeypatch.setattr(
+        "afd_plugin.v1.worker.npu.recovery_streams.abort_recovery_streams",
+        lambda streams, cancel: set(),
+    )
+    if fail_sync:
+        with pytest.raises(OSError, match="device fence failed"):
+            worker.prepare_afd_recovery(command, lambda: None)
+    else:
+        worker.prepare_afd_recovery(command, lambda: None)
+    assert cam.has_pending_attention is fail_sync
+
+
 @pytest.fixture
 def idle_push(workers, monkeypatch):
     worker = workers.make(receiver=True, bind=False)
