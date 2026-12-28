@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-set -euo pipefail
-root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
-cd "$root"
+root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel) || exit 2
+cd "$root" || exit 2
 # shellcheck source=/dev/null
-source tests/npu/recovery_a3/candidate.env
+source tests/npu/recovery_a3/candidate.env || exit 2
+[[ -n "$REV" ]] || exit 2
 recheck=false
 for case_id in "$@"; do
     if [[ "$case_id" == p10-seq-recheck ]]; then
@@ -14,9 +14,9 @@ for case_id in "$@"; do
         set -- p10-seq
     fi
 done
-if ! "$recheck"; then mkdir -p "$OUT"; fi
-image_id=$(docker image inspect "$IMAGE" --format '{{.Id}}')
-image_rev=$(docker image inspect "$image_id" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')
+if ! "$recheck"; then mkdir -p "$OUT" || exit 2; fi
+image_id=$(docker image inspect "$IMAGE" --format '{{.Id}}') || exit 2
+image_rev=$(docker image inspect "$image_id" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}') || exit 2
 overlay=()
 online_code=(afd_plugin/connectors/npu/async_cam.py afd_plugin/connectors/npu/async_cam_runtime/async_cam_session.py)
 input_rev=$REV
@@ -70,10 +70,10 @@ elif [[ "$image_rev" != "$REV" ]]; then
     echo "复用镜像 $image_id，只读挂载验证目录，提交 $REV"
     overlay+=(-v "$root/tests/npu/recovery_a3:/opt/afd-plugin/tests/npu/recovery_a3:ro")
 fi
-[[ "$TP1_DIES" =~ ^[0-9]+(,[0-9]+){5}$ && "$TP2_DIES" =~ ^[0-9]+(,[0-9]+){7}$ ]]
+[[ "$TP1_DIES" =~ ^[0-9]+(,[0-9]+){5}$ && "$TP2_DIES" =~ ^[0-9]+(,[0-9]+){7}$ ]] || exit 2
 IFS=, read -ra all <<< "$TP2_DIES"
-smi=$(command -v npu-smi)
-out=$(realpath "$OUT")
+smi=$(command -v npu-smi) || exit 2
+out=$(realpath "$OUT") || exit 2
 echo "批次目录：$out"
 echo "验证提交 $REV，镜像提交 $image_rev，镜像 ID $image_id"
 inputs=$(printf '%s\n' "$input_rev" "$image_id" "$image_rev" "$TP1_DIES" "$TP2_DIES" "$MODEL" "$DSPARK_MODEL" "$W8A8_MODEL" "$W8A8_DIES" "$IFACE" "$CANN")
@@ -82,7 +82,7 @@ if [[ "${1:-}" == p[012]-* || "${1:-}" == p[678]-pull-* ]]; then
     [[ "$ONLINE_DIES" =~ ^[0-9]+(,[0-9]+){3}$ ]] || { echo "在线实验需要四张 DIE"; exit 2; }
     inputs+=$'\n'"ONLINE_DIES=$ONLINE_DIES"
     if [[ "$1" == p2-* ]]; then
-        inputs+=$'\n'"$(sha256sum "${online_code[@]}")"
+        inputs+=$'\n'"$(sha256sum "${online_code[@]}")" || exit 2
     fi
 fi
 if "$recheck" && [[ ! -f "$out/inputs.txt" ]]; then
@@ -91,11 +91,11 @@ if "$recheck" && [[ ! -f "$out/inputs.txt" ]]; then
 elif [[ -e "$out/inputs.txt" ]]; then
     [[ $(< "$out/inputs.txt") == "$inputs" ]] || { echo "验证输入已变更，请设置新 OUT"; exit 2; }
 else
-    printf '%s\n' "$inputs" > "$out/inputs.txt"
+    printf '%s\n' "$inputs" > "$out/inputs.txt" || exit 2
 fi
 run_case() {
     local name=$1 dies id status gate="" checkpoint=$MODEL folder="$out/$1"
-    local -a args=() ids=()
+    local -a args=() ids=() statuses
     case "$name" in
         p10-*)
             local prerequisite
@@ -109,7 +109,6 @@ run_case() {
                         echo "未找到原 p10-published 双 F 507015 失败记录" >&2
                         return 2
                     fi
-                    folder="${out}-p10-seq-recheck"
                     echo "仅补测 p10-seq，p10-published 仍失败，不计为整批通过。" >&2
                     break
                 fi
@@ -171,15 +170,6 @@ run_case() {
         fi
         args+=(-v "$out/$gate/weights.json:/expected.json:ro")
     fi
-    if [[ -e "$folder" ]]; then
-        echo "场景目录已存在：$folder，请使用新 OUT 或继续下一个场景" >&2
-        return 2
-    fi
-    mkdir "$folder"
-    if "$recheck"; then
-        printf 'launcher=%s\nsource=%s\np10-published=failed (507015)\n' "$REV" "$out" > "$folder/recheck.txt"
-        printf '%s\n' "$inputs" > "$folder/source-inputs.txt"
-    fi
     IFS=, read -ra ids <<< "$dies"
     [[ $(printf '%s\n' "${ids[@]}" | sort -nu | wc -l) -eq ${#ids[@]} ]] || {
         echo "设备 ID 重复：$dies" >&2
@@ -192,21 +182,35 @@ run_case() {
         }
         args+=(--device "/dev/davinci$id")
     done
+    if "$recheck"; then
+        folder=$(mktemp -d "${out}-p10-seq-recheck-$(date +%Y%m%d-%H%M%S)-XXXXXX") || return 2
+        echo "本次补测目录：$folder"
+        printf 'launcher=%s\nsource=%s\np10-published=failed (507015)\n' "$REV" "$out" > "$folder/recheck.txt" || return 2
+        printf '%s\n' "$inputs" > "$folder/source-inputs.txt" || return 2
+    else
+        mkdir "$folder" || return 2
+    fi
     echo "开始 $name，设备 $dies，模型 $checkpoint，日志 $folder/console.log"
-    if docker run --rm --init --privileged --network bridge --shm-size=16g \
+    docker run --rm --init --privileged --network bridge --shm-size=16g \
         "${overlay[@]}" "${args[@]}" --device /dev/davinci_manager --device /dev/devmm_svm --device /dev/hisi_hdc \
         -v /usr/local/dcmi:/usr/local/dcmi:ro \
         -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
         -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
         -v "$smi:/usr/local/bin/npu-smi:ro" -v "$folder:/results" \
         -e "CANN=$CANN" -e "HCCL_SOCKET_IFNAME=$IFACE" -e "AFD_E2E_DEVICES=$dies" \
-        "$image_id" "$name" 2>&1 | tee "$folder/console.log"; then
-        status=0
-    else
-        status=$?
-    fi
-    echo "$status" > "$folder/exit-code"
+        "$image_id" "$name" 2>&1 | tee "$folder/console.log"
+    statuses=("${PIPESTATUS[@]}")
+    status=${statuses[0]}
+    if (( status == 0 )); then status=${statuses[1]}; fi
+    echo "$status" > "$folder/exit-code" || return 2
     echo "结束 $name，退出码 $status，日志 $folder/console.log"
+    if "$recheck"; then
+        if tar -czf "$folder.tar.gz" -C "$folder" .; then
+            echo "补测归档：$folder.tar.gz"
+        elif (( status == 0 )); then
+            return 2
+        fi
+    fi
     return "$status"
 }
 if [[ $# == 0 ]]; then
@@ -231,5 +235,5 @@ for case_id in "$@"; do
         tp4-graph|w8a8-graph|push-dbo|dbo-tp2|sp-eager|push-sp|push-async|async-graph|dspark-eager|dspark-target|push-dspark|dbo-async) ;;
         *) echo "未知用例 $case_id"; exit 2 ;;
     esac
-    run_case "$case_id"
+    run_case "$case_id" || exit $?
 done
