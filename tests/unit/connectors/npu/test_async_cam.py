@@ -482,12 +482,30 @@ def test_online_candidate_waits_for_old_writers_before_activation(push_world):
 
 
 @pytest.mark.parametrize(
-    ("tp", "victim", "pause"), [(1, 1, False), (1, 3, True), (2, 3, True)]
+    ("tp", "victim", "pause", "graph_role", "released", "mega", "dspark"),
+    [
+        (1, 1, False, None, [], False, False),
+        (1, 3, True, None, [], False, True),
+        (2, 3, True, None, [], False, False),
+        (1, 1, False, "attention", [0], False, True),
+        (1, 1, False, "ffn", [2, 3], False, False),
+        (2, 3, True, "both", [0, 1, 2], False, True),
+        (1, 1, False, None, [], True, True),
+        (1, 3, True, None, [], True, False),
+    ],
 )
-def test_replacement_joins_candidate_in_normal_startup(
-    monkeypatch, cam, tp, victim, pause
+def test_replacement_joins_via_startup(  # long-test: concurrent cutover handshake
+    monkeypatch, cam, tp, victim, pause, graph_role, released, mega, dspark
 ):
-    world = RecoveryTestWorld(monkeypatch, cam.connector_module, tp=tp)
+    draft = "draft_graph" if graph_role in ("attention", "both") else "draft"
+    world = RecoveryTestWorld(
+        monkeypatch,
+        cam.connector_module,
+        tp=tp,
+        graph_role=graph_role,
+        mega=mega,
+        features=(draft,) if dspark else (),
+    )
     assert all(member.graph_startup.online_capable for member in world.members)
     change = str(uuid4())
     deadline = monotonic() + 5
@@ -496,37 +514,151 @@ def test_replacement_joins_candidate_in_normal_startup(
     initial = replacement.ffn_session()
 
     def switch(member):
+        def release():
+            store = world.stores[f"afd_async_cam_{change}"]
+            prefix = "ffn_graph/" + store.get("ffn_graph/nonce").decode()
+            assert store.check([f"{prefix}/candidate/{i}" for i in range(4)])
+            assert not store.check([f"{prefix}/quiescent/{member.world_rank}"])
+            assert not world.torch.destroyed
+            world.retired_graphs.append(member.world_rank)
+
         if member is replacement:
-            member.init_afd_connector()
+            world.start(member)
         else:
             old = member.ffn_session()
             if pause:
                 old.stop_submitting()
                 old.issue_cancel_copy()
             member.prepare_online_session(change, "fresh", 1234, deadline, pause=pause)
+            assert member.ffn_session() is old
             if not pause:
                 old.stop_submitting()
                 old.issue_cancel_copy()
-            member.activate_online_session(change)
+            member.activate_online_session(change, release_graph=release)
+            world.serve(member)
         return member.verify_session(change, deadline)
 
     assert all(world.run(switch))
+    assert sorted(world.retired_graphs) == released
+    if graph_role:
+        for member in world.members:
+            member.commit_graph_startup()
     store = world.stores[f"afd_async_cam_{change}"]
     nonce = store.get("ffn_graph/nonce").decode()
     assert store.get(f"ffn_graph/{nonce}/quiescent/{victim}") == b"replacement"
     assert replacement.ffn_session() is initial
     assert len({m.graph_startup.session_epoch for m in world.members}) == 1
+    if mega and dspark:
+        assert all(m.comm_args.words[10] > 0 for m in world.members)
     assert len(world.torch.destroyed) == 3
 
 
-def test_collective_plan_rejection_preserves_active_group_for_fresh_attempt(push_world):
-    world = push_world
+@pytest.mark.parametrize(
+    ("tp", "graphs", "features", "precision", "eligible"),
+    [
+        (4, "both", (), "W4A8", True),
+        (4, "attention", (), "W4A8", False),
+        (2, "both", (), "W8A8", True),
+        (1, "both", (), "W8A8", False),
+        (1, "ffn", ("dbo",), "W4A8", True),
+        (2, "both", ("sp",), "W4A8", True),
+        (1, None, ("async",), "W4A8", True),
+        (2, "ffn", ("dbo", "async"), "W4A8", True),
+        (2, "both", ("sp", "async"), "W4A8", False),
+        (1, "ffn", ("draft",), "W4A8", True),
+        (1, "attention", ("draft_graph",), "W4A8", True),
+        (2, None, ("draft",), "W4A8", True),
+        (2, "both", ("draft_graph",), "W4A8", True),
+        (2, "both", ("async", "draft_graph"), "W4A8", False),
+    ],
+)
+def test_online_profile_agreement_across_local_tp_and_ffn_workers(
+    monkeypatch, cam, tp, graphs, features, precision, eligible
+):
+    world = RecoveryTestWorld(
+        monkeypatch,
+        cam.connector_module,
+        tp=tp,
+        graph_role=graphs,
+        features=features,
+        precision=precision,
+    )
+    assert all(m.graph_startup.online_capable is eligible for m in world.members)
+    if not eligible:
+        # Even groups that cannot overlap windows retain immediate recovery.
+        change = str(uuid4())
+        assert all(world.rebuild(change))
+        deadline = monotonic() + 5
+        assert all(world.run(lambda m: m.verify_session(change, deadline)))
+        for member in world.members:
+            member.commit_graph_startup()
+
+
+@pytest.mark.parametrize("mega", [False, True])
+def test_dspark_candidate_rejects_mismatched_aux_layers_before_group(
+    monkeypatch, cam, mega
+):
+    world = RecoveryTestWorld(
+        monkeypatch, cam.connector_module, mega=mega, features=("draft",)
+    )
+    spec = world.members[-1].vllm_config.speculative_config
+    spec.draft_model_config.hf_text_config.dspark_target_layer_ids = [2]
+    change = str(uuid4())
+    deadline = monotonic() + 5
+
+    def attempt(member):
+        with pytest.raises((ValueError, RuntimeError), match="Inconsistent online CAM"):
+            member.prepare_online_session(change, "fresh", 1234, deadline)
+
+    world.run(attempt)
+    assert not world.torch.destroyed
+
+
+def test_graph_release_failure_prevents_peer_retirement(monkeypatch, cam):
+    world = RecoveryTestWorld(
+        monkeypatch, cam.connector_module, graph_role="both", tp=2
+    )
+    change = str(uuid4())
+    deadline = monotonic() + 5
+    world.run(
+        lambda member: member.prepare_online_session(change, "fresh", 1234, deadline)
+    )
+    store = world.stores[f"afd_async_cam_{change}"]
+    prefix = "ffn_graph/" + store.get("ffn_graph/nonce").decode()
+
+    def activate(member):
+        def release():
+            if member.world_rank == 1:
+                raise RuntimeError("graph reset failed")
+
+        session = member.ffn_session()
+        session.stop_submitting()
+        session.issue_cancel_copy()
+        with pytest.raises(RuntimeError, match="graph reset failed"):
+            member.activate_online_session(change, release_graph=release)
+
+    world.run(activate)
+    assert not store.check([f"{prefix}/quiescent/1"])
+    assert not world.torch.destroyed
+
+
+@pytest.mark.parametrize(
+    "graph_role,mega", [(None, False), ("both", False), (None, True)]
+)
+def test_collective_plan_rejection_preserves_active_group_for_fresh_attempt(
+    monkeypatch, cam, graph_role, mega
+):
+    world = RecoveryTestWorld(
+        monkeypatch, cam.connector_module, graph_role=graph_role, mega=mega
+    )
     change = str(uuid4())
     deadline = monotonic() + 5
     previous = [member.cam_pg for member in world.members]
     ffn = world.members[-1]
     valid = ffn.graph_startup.plan
-    ffn.graph_startup.plan = replace(valid, executor_error="unsupported weights")
+    ffn.graph_startup.plan = replace(
+        valid, executor_error="unsupported weights", quantization=None
+    )
 
     def reject(member):
         with pytest.raises(async_cam_startup.CandidatePlanRejectedError):
@@ -660,7 +792,7 @@ def test_survivors_retire_once_and_verify_replacements(push_world, replacements)
     )
 
 
-@pytest.mark.parametrize("replacements", REPLACEMENTS)
+@pytest.mark.parametrize("replacements", [(0,), (3,), (1, 2), (0, 1), (2, 3)])
 def test_replacements_rebind_pull_windows_and_probe_all_ranks(
     monkeypatch, cam, replacements
 ):
@@ -678,9 +810,11 @@ def test_replacements_rebind_pull_windows_and_probe_all_ranks(
             assert world.members[rank].ffn_session().keep_serving(False)
     change_id = str(uuid4())
     assert all(world.rebuild(change_id, *replacements))
-    assert [state.words for state in old] == [{32: -1, 104: 1}] * len(old)
+    # 10 control/count lines + 32 assignments of 16 + 512 bytes per source.
+    active = {10: 17536, 32: -1}
+    assert [state.words for state in old] == [active | {104: 1}] * len(old)
     assert len(world.torch.destroyed) == len(old)
-    assert all(member.comm_args.words == {32: -1} for member in world.members)
+    assert all(member.comm_args.words == active for member in world.members)
     next_epoch = world.members[0].graph_startup.session_epoch
     assert next_epoch != epoch
     ops = world.torch.ops.afd_ascend
@@ -694,11 +828,60 @@ def test_replacements_rebind_pull_windows_and_probe_all_ranks(
     }
 
 
-def test_pull_shutdown_after_recovery_deadline_uses_fresh_budget(monkeypatch, cam):
+@pytest.mark.parametrize("word,value", [(32, 0), (24, -7), (24, -10)])
+def test_unresolved_pull_receiver_blocks_retirement_on_all_ranks(
+    monkeypatch, cam, word, value
+):
     world = RecoveryTestWorld(monkeypatch, cam.connector_module, mega=True)
     change = str(uuid4())
-    assert all(world.rebuild(change, 1))
     deadline = monotonic() + 5
+    world.run(lambda m: m.prepare_online_session(change, "fresh", 1234, deadline))
+    world.members[2].comm_args.words[word] = value
+
+    def switch(member):
+        session = member.ffn_session()
+        session.stop_submitting()
+        session.issue_cancel_copy()
+        with pytest.raises(
+            RuntimeError, match="source still active|status -7|cancelled"
+        ):
+            member.activate_online_session(change)
+
+    world.run(switch)
+    assert not world.torch.destroyed
+    store = world.stores[f"afd_async_cam_{change}"]
+    prefix = "ffn_graph/" + store.get("ffn_graph/nonce").decode()
+    assert not store.check([f"{prefix}/quiescent/2"])
+
+
+@pytest.mark.parametrize("precision,online", [("W4A8", True), ("W8A8", False)])
+def test_pull_shutdown_after_recovery_deadline_uses_fresh_budget(
+    monkeypatch, cam, precision, online
+):
+    world = RecoveryTestWorld(
+        monkeypatch, cam.connector_module, mega=True, precision=precision
+    )
+    assert all(m.graph_startup.online_capable is online for m in world.members)
+    change = str(uuid4())
+    deadline = monotonic() + 5
+    if online:
+        old = [member.comm_args for member in world.members]
+        epochs = world.run(
+            lambda m: m.prepare_online_session(change, "fresh", 1234, deadline)
+        )
+        assert len(set(epochs)) == 1
+        assert all(state.words == {10: 17536, 32: -1} for state in old)
+        for member in world.members:
+            session = member.ffn_session()
+            session.stop_submitting()
+            session.issue_cancel_copy()
+        old[0].words[24] = -10
+        assert all(world.run(lambda m: m.activate_online_session(change)))
+        assert all(state.words[104] == 1 for state in old)
+        assert all(m.comm_args.words == {10: 17536, 32: -1} for m in world.members)
+    else:
+        assert all(world.rebuild(change, 1))
+        assert all(m.comm_args.words == {32: -1} for m in world.members)
     assert all(world.run(lambda member: member.verify_session(change, deadline)))
 
     # Advance only the startup clock beyond both survivor and replacement
@@ -720,8 +903,20 @@ def test_pull_shutdown_after_recovery_deadline_uses_fresh_budget(monkeypatch, ca
     assert all(not member.is_initialized for member in world.members)
 
 
-def test_pull_stop_is_cancellation_only_for_fenced_session(monkeypatch, cam):
-    world = RecoveryTestWorld(monkeypatch, cam.connector_module, mega=True)
+def test_pull_immediate_recovery_when_only_one_source_fits(monkeypatch, cam):
+    monkeypatch.setenv("HCCL_BUFFSIZE", "1")
+    # Each source fits individually, but the two publication slots exceed 1 MiB.
+    world = RecoveryTestWorld(
+        monkeypatch, cam.connector_module, mega=True, max_tokens=512
+    )
+    assert not any(m.graph_startup.online_capable for m in world.members)
+    assert all(world.rebuild(str(uuid4()), 1))
+    assert all(m.comm_args.words == {32: -1} for m in world.members)
+
+
+@pytest.mark.parametrize("tp", [1, 2])
+def test_pull_stop_is_cancellation_only_for_fenced_session(monkeypatch, cam, tp):
+    world = RecoveryTestWorld(monkeypatch, cam.connector_module, mega=True, tp=tp)
     member = world.members[0]
     session = member.ffn_session()
     member.comm_args.words[24] = -10
@@ -729,11 +924,85 @@ def test_pull_stop_is_cancellation_only_for_fenced_session(monkeypatch, cam):
         session.after_step()
     session.stop_submitting()
     session.issue_cancel_copy()
-    with pytest.raises(world.module.CAMReceiverStoppedError):
+    if tp == 1:
+        with pytest.raises(world.module.CAMReceiverStoppedError):
+            session.after_step()
+    else:
         session.after_step()
     member.comm_args.words[24] = -7
     with pytest.raises(RuntimeError, match="status -7"):
         session.after_step()
+
+
+@pytest.mark.parametrize("fence_after_send", [False, True])
+def test_pull_tp2_cancellation_preserves_paired_shards_for_gather(
+    monkeypatch, cam, fence_after_send
+):
+    world = RecoveryTestWorld(monkeypatch, cam.connector_module, tp=2, mega=True)
+    member = world.members[0]
+    session = member.ffn_session()
+    hidden = _FakeTensor((3, 16))
+    module = world.module
+    if not fence_after_send:
+        session.stop_submitting()
+    with member.attention_step():
+        for layer in (2, 3):
+            ctx = module.AFDTransferContext(module.AFDTransferMetadata(layer, 0, [3]))
+            member.send_attn_output(hidden, ctx, **_topk_payload(3))
+            if layer == 2 and fence_after_send:
+                session.stop_submitting()
+            result = member.recv_ffn_output(hidden, context=ctx)
+            assert (result.shape, result.dtype) == (hidden.shape, hidden.dtype)
+            assert not member.has_pending_attention
+    assert [name for name, _ in world.torch.ops.afd_ascend.calls] == (
+        ["mega_dispatch_send"] if fence_after_send else []
+    )
+
+
+@pytest.mark.parametrize(
+    "precision,limit,error", [("W8A8", "256", "W4A8"), ("W4A8", "1", "inbox capacity")]
+)
+def test_pull_tp2_never_falls_back_to_attention_owned_inputs(
+    monkeypatch, cam, precision, limit, error
+):
+    monkeypatch.setenv("HCCL_BUFFSIZE", limit)
+    with pytest.raises((ValueError, RuntimeError), match=error):
+        RecoveryTestWorld(
+            monkeypatch,
+            cam.connector_module,
+            tp=2,
+            mega=True,
+            precision=precision,
+            max_tokens=1024,
+        )
+
+
+@pytest.mark.parametrize("pause", [False, True])
+def test_pull_tp2_rebinds_each_physical_slot_after_ordered_drain(
+    monkeypatch, cam, pause
+):
+    world = RecoveryTestWorld(monkeypatch, cam.connector_module, tp=2, mega=True)
+    change = str(uuid4())
+    deadline = monotonic() + 5
+    old = [member.comm_args for member in world.members]
+
+    def switch(member):
+        session = member.ffn_session()
+        if pause:
+            session.stop_submitting()
+            session.issue_cancel_copy()
+        member.prepare_online_session(change, "fresh", 1234, deadline, pause=pause)
+        assert member.comm_args is old[member.world_rank]
+        if not pause:
+            session.stop_submitting()
+            session.issue_cancel_copy()
+        member.activate_online_session(change)
+        return member.verify_session(change, deadline)
+
+    assert all(world.run(switch))
+    assert all(state.words[104] == 1 for state in old)
+    assert all(m.comm_args.words == {10: 9088, 32: -1} for m in world.members)
+    assert len({m.graph_startup.session_epoch for m in world.members}) == 1
 
 
 def test_nonfinite_recovery_probe_fails_the_round(push_world, monkeypatch):

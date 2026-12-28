@@ -132,22 +132,26 @@ def validate_recovery_runtime(
     attention = afd.is_attention_server
     graph = not config.model_config.enforce_eager
     plan = resolve_execution_plan(config)
-    if plan.uses_serial_microbatch:
-        raise ValueError("AFD recovery does not support serial microbatching")
-    dbo = plan.uses_dbo
+    # Serial microbatches do not own the paired DBO receive hooks. Never
+    # admit them through the plain TP1 eager fast path below.
+    if (
+        plan.uses_serial_microbatch
+        or config.model_config.hf_text_config.model_type != "deepseek_v4"
+        or config.kv_transfer_config is not None
+    ):
+        raise ValueError(
+            "AFD recovery requires DeepSeek-V4 without serial microbatching "
+            "or KV transfer"
+        )
     spec = config.speculative_config
     if (
         parallel._api_process_count != 1
         or parallel.tensor_parallel_size != (width if attention else 1)
         or parallel.data_parallel_size_local != parallel.data_parallel_size
         or (
-            dbo
+            plan.uses_dbo
             and (
-                not attention
-                or graph
-                or not parallel.enable_dbo
-                or parallel.num_ubatches != 2
-                or spec is not None
+                not attention or graph or parallel.num_ubatches != 2 or spec is not None
             )
         )
     ):
@@ -156,18 +160,30 @@ def validate_recovery_runtime(
             "and FFN TP1; DBO needs two Eager A microbatches without speculation"
         )
     graph_world = graph or graph_peer
-    advanced = spec is not None or (
-        attention and bool(recovery_attention_features(config))
-    )
+    features = recovery_attention_features(config)
+    advanced = spec is not None or (attention and bool(features))
     if width == 1 and not graph_world and not advanced:
         return
-    if afd.num_attention_ranks % width or coerce_extra_bool(
+    pull = coerce_extra_bool(
         extra.get("ffn_mega_moe", False), field_name="ffn_mega_moe"
-    ):
-        raise ValueError(
-            "advanced or multi-TP recovery requires complete AsyncPush TP domains"
-        )
-    if graph_world or advanced:
+    )
+    if afd.num_attention_ranks % width:
+        raise ValueError("AFD recovery requires complete Attention TP domains")
+    if pull:
+        backend = "mp" if attention and width > 1 else "uni"
+        if (
+            graph_world
+            or parallel.distributed_executor_backend != backend
+            or not (
+                (width == 1 and features == ("draft",)) or (width == 2 and not features)
+            )
+        ):
+            raise ValueError(
+                "MegaPull recovery requires synchronous eager execution: "
+                "Attention TP1 uni or plain TP2 mp, FFN TP1 uni"
+            )
+    restricted = graph_world or advanced or pull
+    if restricted:
         modes = {"FULL", "FULL_DECODE_ONLY"} if attention else {"FULL"}
         if (
             width not in (1, 2, 4)
@@ -179,9 +195,7 @@ def validate_recovery_runtime(
                     or config.compilation_config.mode != 0
                 )
             )
-            or config.model_config.hf_text_config.model_type != "deepseek_v4"
             or config.lora_config is not None
-            or config.kv_transfer_config is not None
             or (
                 spec is not None
                 and (
@@ -197,10 +211,10 @@ def validate_recovery_runtime(
             != 1
         ):
             raise ValueError(
-                "advanced, graph or multi-TP recovery requires DeepSeek-V4 AsyncPush "
+                "advanced, graph or multi-TP recovery requires DeepSeek-V4 "
                 "TP1/TP2 or plain TP4, dynamicQuant=1, mode 0 FULL "
                 "(A also FULL_DECODE_ONLY), "
-                "no prefix caching, LoRA, non-DSpark speculation, EPLB or KV transfer"
+                "no prefix caching, LoRA, non-DSpark speculation, or EPLB"
             )
     if attention and (
         (width > 1 and parallel.distributed_executor_backend != "mp")
@@ -217,10 +231,9 @@ def validate_recovery_runtime(
                 or parallel.all2all_backend != "allgather_reducescatter"
             )
         )
-        or config.kv_transfer_config is not None
     ):
         raise ValueError(
-            "multi-TP recovery requires local mp and no PP, CP or KV transfer; "
+            "multi-TP recovery requires local mp and no PP or CP; "
             "Attention SP requires TP2, local DP>1 and EP allgather_reducescatter"
         )
 
@@ -614,6 +627,9 @@ __all__ = [
     "expected_npu_worker_qualname",
     "expected_worker_qualname",
     "normalize_qualname",
+    "ordered_attention_finish",
+    "recovery_attention_features",
+    "validate_recovery_runtime",
     "validate_gpu_model_runner_v2_config",
     "validate_npu_model_runner_v2_config",
     "validate_afd_world_size",

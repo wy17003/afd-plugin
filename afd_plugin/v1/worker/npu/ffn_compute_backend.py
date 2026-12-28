@@ -117,7 +117,7 @@ class FFNComputeBackend(Protocol):
         """
         ...
 
-    def bind_recovery(self, check_running: Callable[[], None]) -> str | None:
+    def bind_recovery(self, check_running: Callable[[], None]) -> str:
         """Fence each native transaction and report the loaded precision."""
         ...
 
@@ -553,7 +553,7 @@ class MegaFFNServiceBackend:
     def requires_service_start(self) -> bool:
         return self._persistent_pd
 
-    def bind_recovery(self, check_running: Callable[[], None]) -> str | None:
+    def bind_recovery(self, check_running: Callable[[], None]) -> str:
         raise ValueError("Persistent MegaFFN does not support AFD recovery")
 
     def start(self, connector: CAMAsyncAFDConnector) -> None:
@@ -910,14 +910,14 @@ class CamV2ComputeBackend:
         self._signature = self._afd_async_executor.signature
         return self._signature
 
-    def bind_recovery(self, check_running: Callable[[], None]) -> str | None:
+    def bind_recovery(self, check_running: Callable[[], None]) -> str:
         # The session stops new transfers. Fence compute separately: one
         # receiver step may execute several transactions before returning.
         executor = self._mega_executor or self._layered_executor
         if executor is None:
             raise ValueError("AFD recovery requires a compact Push or Pull executor")
         self._check_running = check_running
-        return self._layered_executor.quantization if self._layered_executor else None
+        return executor.quantization
 
     def start(self, connector: CAMAsyncAFDConnector) -> None:
         if self._mega_executor is not None:

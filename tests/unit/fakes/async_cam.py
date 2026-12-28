@@ -80,7 +80,10 @@ class _FakeCamOps:
 
     def afd_mega_pull_init(self, *args):
         self.calls.append(("pull_init", args))
-        return FakePullState()
+        state = FakePullState()
+        if len(args[1]) == 9:
+            state.words[10] = args[1][8]
+        return state
 
     def afd_async_dispatch_send(self, *args, **kwargs):
         values = self._record(
@@ -313,13 +316,34 @@ class RecordingCAMTorch(_FakeTorch):
 class RecoveryTestWorld:
     """Real startup negotiation over a fresh in-memory Store per group."""
 
-    def __init__(self, monkeypatch, module, *, mega=False, graph_role=None, tp=1):
+    def __init__(
+        self,
+        monkeypatch,
+        module,
+        *,
+        mega=False,
+        graph_role=None,
+        tp=1,
+        features=(),
+        precision="W4A8",
+        max_tokens=16,
+    ):
         self.tp = tp
+        self.features = features
+        self.precision = precision
+        self.max_tokens = max_tokens
+        self.attention = max(2, tp * (2 if "sp" in features else 1))
         self.graph_role = graph_role
         self.retired_graphs = []
         self.mega = mega
         self.module = module
         self.torch = RecordingCAMTorch()
+        if "draft" in features or "draft_graph" in features:
+            monkeypatch.setitem(
+                sys.modules,
+                "vllm_ascend.models.deepseek_v4.dspark",
+                SimpleNamespace(_get_dspark_num_mtp_layers=lambda hf: hf.n_mtp_layers),
+            )
         self.stores = {}
         self.requests = []
         self.windows = {}
@@ -334,7 +358,7 @@ class RecoveryTestWorld:
         monkeypatch.setattr(module, "torch", self.torch)
         monkeypatch.setattr(module, "init_afd_process_group", self.join)
         monkeypatch.setattr(module, "query_hccl_window", self.window)
-        self.members = [self.connector(rank) for rank in range(4)]
+        self.members = [self.connector(rank) for rank in range(self.attention + 2)]
         self.run(self.start)
         self.torch.ops.afd_ascend.calls.clear()
 
@@ -343,13 +367,16 @@ class RecoveryTestWorld:
         self.serve(member)
 
     def serve(self, member):
-        if self.graph_role == "ffn" and member.world_rank >= 2:
+        if self.graph_role in ("ffn", "both") and member.world_rank >= self.attention:
             member.graph_startup.phase("warmup")
             member.graph_startup.phase("captured")
             member.graph_startup.service_ready()
 
     def connector(self, rank, change_id=None):
-        local_tp = self.tp if rank < 2 else 1
+        attention = rank < self.attention
+        local_tp = self.tp if attention else 1
+        features = self.features if attention else ()
+        dp_size = 2 if "sp" in features else 1
         config = cam_vllm_config(
             tp_size=local_tp,
             extra_config={
@@ -361,23 +388,33 @@ class RecoveryTestWorld:
         config.parallel_config.__dict__.update(
             _api_process_count=1,
             distributed_executor_backend="mp" if local_tp > 1 else "uni",
-            data_parallel_size_local=1,
-            enable_dbo=False,
-            use_ubatching=False,
-            use_sequence_parallel_moe=False,
+            data_parallel_size=dp_size,
+            data_parallel_size_local=dp_size,
+            data_parallel_rank=rank // local_tp if dp_size > 1 else 0,
+            enable_dbo="dbo" in features,
+            use_ubatching="dbo" in features,
+            num_ubatches=2,
+            use_sequence_parallel_moe="sp" in features,
+            enable_expert_parallel=True,
+            all2all_backend="allgather_reducescatter",
         )
-        config.scheduler_config.async_scheduling = False
+        config.scheduler_config.async_scheduling = "async" in features
+        config.scheduler_config.max_num_batched_tokens = self.max_tokens
         config.speculative_config = None
-        role = "attention" if rank < 2 else "ffn"
-        config.model_config.enforce_eager = self.graph_role != role
-        if self.graph_role or self.tp > 1:
-            config.model_config.hf_text_config = SimpleNamespace(
-                model_type="deepseek_v4"
-            )
+        role = "attention" if attention else "ffn"
+        config.model_config.enforce_eager = self.graph_role not in (role, "both")
+        config.kv_transfer_config = None
+        config.model_config.hf_text_config = SimpleNamespace(
+            model_type="deepseek_v4", num_hidden_layers=4
+        )
+        if self.graph_role or self.tp > 1 or self.features:
             config.compilation_config = SimpleNamespace(
-                mode=0, cudagraph_mode=SimpleNamespace(name="FULL")
+                mode=0,
+                cudagraph_mode=SimpleNamespace(
+                    name="FULL_DECODE_ONLY" if attention else "FULL"
+                ),
             )
-            config.lora_config = config.kv_transfer_config = None
+            config.lora_config = None
             config.cache_config = SimpleNamespace(enable_prefix_caching=False)
             config.parallel_config.__dict__.update(
                 nnodes_within_dp=1,
@@ -385,28 +422,44 @@ class RecoveryTestWorld:
                 decode_context_parallel_size=1,
                 enable_eplb=False,
             )
+        layers: tuple[int, ...] = (3,)
+        if "draft" in self.features or "draft_graph" in self.features:
+            layers = (3, 4, 5, 6)
+            draft = SimpleNamespace(
+                num_hidden_layers=4,
+                n_mtp_layers=3,
+                dspark_block_size=5,
+                dspark_target_layer_ids=[1, 2],
+            )
+            config.speculative_config = SimpleNamespace(
+                method="dspark",
+                enforce_eager=not attention or "draft_graph" not in features,
+                num_speculative_tokens=5,
+                draft_model_config=SimpleNamespace(hf_text_config=draft),
+            )
         afd = AFDConfig(
             connector="CAMAsyncAFDConnector",
             async_dp=True,
-            num_attention_ranks=2,
+            num_attention_ranks=self.attention,
             num_ffn_ranks=2,
             role=role,
             connector_extra_config=config.additional_config["afd"][
                 "connector_extra_config"
             ],
-            dp_rank_offset=rank // self.tp if rank < 2 else None,
-            ep_rank_offset=rank - 2 if rank >= 2 else None,
+            dp_rank_offset=rank // (local_tp * dp_size) if attention else None,
+            ep_rank_offset=None if attention else rank - self.attention,
             change_id=change_id,
             host="fresh" if change_id else "old",
             port=1234,
         )
-        member = self.module.CAMAsyncAFDConnector(0, 0, config, afd, rank % 2)
-        if rank >= 2:
+        role_rank = rank if attention else rank - self.attention
+        member = self.module.CAMAsyncAFDConnector(0, 0, config, afd, role_rank)
+        if not attention:
             member.graph_startup.plan = FFNGraphPlan(
-                requested="full" if role == self.graph_role else "eager",
+                requested="eager" if config.model_config.enforce_eager else "full",
                 signature="loaded",
-                layer_ids=(3,),
-                quantization="W4A8",
+                layer_ids=layers,
+                quantization=self.precision,
             )
         return member
 

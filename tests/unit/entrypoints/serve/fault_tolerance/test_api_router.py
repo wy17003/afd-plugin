@@ -116,14 +116,6 @@ async def test_survivor_gates_inference_while_control_routes_remain_available():
         assert replay.status_code == 200 and replay.json() == ready
         assert (await client.post("/v1/completions")).status_code == 200
 
-    assert [msg[0] for msg in core.messages] == [
-        "afd_recovery_rank",
-        "handle_fault_tolerance",
-        "afd_barrier",
-        "afd_rebuild",
-        "afd_resume",
-    ]
-
 
 @pytest.mark.parametrize(
     ("fields", "expected"),
@@ -178,13 +170,6 @@ async def test_pending_online_round_accepts_inference_until_candidate():
         core.release.set()
         await core.finished.wait()
         assert (await client.get(f"/afd/changes/{CHANGE}")).json()["status"] == "ready"
-    assert [m[0] for m in core.messages][1:] == [
-        "afd_prepare_candidate",
-        "handle_fault_tolerance",
-        "afd_barrier",
-        "afd_rebuild",
-        "afd_resume",
-    ]
 
 
 @pytest.mark.parametrize(

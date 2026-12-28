@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Protocol, TypeAlias, cast, runtime_checkable
 
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_session import (
     CAMReceiverStoppedError,
+    PullCAMSession,
     PushCAMSession,
 )
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
@@ -27,7 +28,6 @@ if TYPE_CHECKING:
     import torch
     from vllm.v1.outputs import AsyncModelRunnerOutput
 
-    from afd_plugin.connectors.npu.async_cam import CAMAsyncAFDConnector
     from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
         AsyncCAMGraphStartup,
     )
@@ -58,6 +58,22 @@ class RecoveryConnector(Protocol):
 
     def commit_graph_startup(self) -> None: ...
     def ffn_session(self) -> RecoverySession: ...
+
+    def prepare_online_session(
+        self,
+        change_id: str,
+        host: str,
+        port: int,
+        deadline: float,
+        *,
+        pause: bool = False,
+    ) -> int: ...
+
+    def activate_online_session(
+        self, change_id: str, *, release_graph: Callable[[], None] | None = None
+    ) -> bool: ...
+
+    def fail_candidate(self, change_id: str, error: Exception) -> None: ...
 
     def rebuild_session(
         self,
@@ -110,6 +126,18 @@ class AFDRecoveryState:
     def reply_rank(self) -> int:
         return self.rank if self.tp_rank is None else self.tp_rank
 
+    @property
+    def cancelling_pull(self) -> bool:
+        # Only single-rank eager Pull may unwind a draft instead of completing
+        # it. The executor still owns the ordered output and device fence.
+        return (
+            self.ordered_finish
+            and self.command is not None
+            and self.discarded_outputs is not None
+            and self.tp_rank is None
+            and isinstance(self.session, PullCAMSession)
+        )
+
     def check_running(self) -> None:
         with self.condition:
             if self.stopped:
@@ -118,7 +146,7 @@ class AFDRecoveryState:
     def _cancelled(self, exc: Exception, stream: torch.npu.Stream) -> bool:
         with self.condition:
             command = self.command
-            if not self.stopped:
+            if not self.stopped and not self.cancelling_pull:
                 return False
             if isinstance(exc, CAMReceiverStoppedError):
                 return exc.session is self.session
@@ -143,7 +171,7 @@ class AFDRecoveryState:
     ) -> Iterator[None]:
         """Track a producer or a later get_output on the executor output thread."""
         with self.condition:
-            if self.stopped:
+            if self.stopped or self.cancelling_pull:
                 raise StepCancelledError
             if output_session is None:
                 self.streams = (stream, *dependencies)
@@ -191,9 +219,7 @@ class AFDRecoveryState:
             self.condition.notify_all()
             candidate = self.candidate
         if candidate is not None:
-            cast("CAMAsyncAFDConnector", self.connector).fail_candidate(
-                candidate[0].change_id, exc
-            )
+            self.connector.fail_candidate(candidate[0].change_id, exc)
 
 
 def bind_afd_recovery(worker: NPUWorker, rank: int) -> AFDRecoveryState:
@@ -245,7 +271,7 @@ def prepare_afd_candidate(
     import torch
 
     state = state_for(worker)
-    connector = cast("CAMAsyncAFDConnector", state.connector)
+    connector = state.connector
     future: Future[tuple[int, int]] = Future()
     with state.condition:
         command.remaining()
@@ -350,7 +376,11 @@ def prepare_afd_recovery(
         if state.ordered_finish:
             state.stage = "draining model steps"
             return
-        if not state.graph:
+        # A TP2 Pull receiver finishes any selected source locally. STOP
+        # releases selection without waiting for a missing sibling's commit.
+        if not state.graph and not (
+            isinstance(session, PullCAMSession) and session.tp_size > 1
+        ):
             state.stage = "abort old streams"
             state.aborted = recovery_streams.abort_recovery_streams(
                 worker.get_afd_recovery_streams(), cancel_stream
@@ -384,7 +414,8 @@ def finish_afd_execution(worker: NPUWorker, command: RecoverCommand) -> int:
         command.remaining()
         state.stage = "wait for execution exit"
         worker.wait_afd_execution_exit(command)
-        if state.ordered_finish and state.connector.has_pending_attention:
+        allow_discard = not state.ordered_finish or state.cancelling_pull
+        if not allow_discard and state.connector.has_pending_attention:
             raise RuntimeError("Unpaired CAM receive after Attention drain")
         state.stage = "synchronize device"
         command.remaining()
@@ -401,8 +432,8 @@ def finish_afd_execution(worker: NPUWorker, command: RecoverCommand) -> int:
             if state.command != command or state.generation != command.generation:
                 raise RuntimeError("stale AFD preparation")
             if (
-                not state.ordered_finish
-                and isinstance(session, PushCAMSession)
+                allow_discard
+                and isinstance(session, (PushCAMSession, PullCAMSession))
                 and session.has_pending_attention
             ):
                 session.discard_cancelled_attention()
@@ -439,6 +470,13 @@ def rebuild_afd_group(
         if state.connector.ffn_session() is not state.session:
             raise RuntimeError("prepared AFD session has changed")
         command.remaining()
+        release_graph = None
+        if state.graph:
+            runner = cast(
+                "AFDNPUAttentionModelRunnerV2 | AsyncNPUFFNModelRunner",
+                worker.model_runner,
+            )
+            release_graph = runner.release_afd_graph
         if state.candidate is not None:
             attempt, future = state.candidate
             if (
@@ -447,23 +485,13 @@ def rebuild_afd_group(
                 or future.result()[1] <= REJECTED_EPOCH
             ):
                 raise RuntimeError("No matching prepared CAM candidate")
-            rebuilt = cast(
-                "CAMAsyncAFDConnector", state.connector
-            ).activate_online_session(change_id)
-        elif state.graph:
-            runner = cast(
-                "AFDNPUAttentionModelRunnerV2 | AsyncNPUFFNModelRunner",
-                worker.model_runner,
-            )
-            rebuilt = state.connector.rebuild_session(
-                change_id,
-                host,
-                port,
-                deadline,
-                release_graph=runner.release_afd_graph,
+            rebuilt = state.connector.activate_online_session(
+                change_id, release_graph=release_graph
             )
         else:
-            rebuilt = state.connector.rebuild_session(change_id, host, port, deadline)
+            rebuilt = state.connector.rebuild_session(
+                change_id, host, port, deadline, release_graph=release_graph
+            )
         if rebuilt is not True:
             raise RuntimeError("old AFD group retirement unconfirmed")
         session = state.connector.ffn_session()

@@ -359,8 +359,18 @@ class AsyncCAMGraphStartup:
                         "Async CAM recovery graph modes differ within role"
                     )
                 self.uses_graph = any(modes)
-                if self.uses_graph and transport_signature.startswith("pull_v1:"):
-                    raise ValueError("Async CAM graph recovery requires AsyncPush")
+                if transport_signature.startswith("pull_v1:"):
+                    if self.uses_graph:
+                        raise ValueError("Async CAM graph recovery requires AsyncPush")
+                    if any(plan.quantization != "W4A8" for plan in plans):
+                        self.online_capable = False
+                        if self.pause is not None or self.attention_tp > 1:
+                            raise ValueError("Online MegaPull recovery requires W4A8")
+                    if self.attention_tp > 1 and not self.online_capable:
+                        raise ValueError(
+                            "MegaPull TP2 recovery requires FFN inbox capacity "
+                            "for every Attention rank"
+                        )
                 features = [
                     entry.get("attention_features", [])
                     for entry in entries[: self.attn_size]
@@ -371,6 +381,13 @@ class AsyncCAMGraphStartup:
                     # Use the loaded executor, not a model path or CLI label.
                     # Keep TP4 and advanced execution on the W4A8 path.
                     quantizations = {plan.quantization for plan in plans}
+                    # Check after deterministic rejection: a failed executor
+                    # may have no precision to report. Only the plain TP2
+                    # W8A8 graph profile can prepare a second window.
+                    if self.attention_tp == 1 and quantizations == {"W8A8"}:
+                        self.online_capable = False
+                        if self.pause is not None:
+                            raise ValueError("Online W8A8 graph recovery requires TP2")
                     if features[0] or self.attention_tp == 4:
                         if quantizations != {"W4A8"}:
                             raise ValueError("TP4 or advanced recovery requires W4A8")

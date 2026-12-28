@@ -48,54 +48,17 @@ excluded. DSpark supports eager or native decode graphs on Attention and
 layered FFN FULL, without DBO; see
 [MRV2 deployment](npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md#modelrunnerv2-deployment).
 
-Independent Async CAM service numbering for DeepSeek-V4 is experimental.
-Four-service A3 qualification on a CANN 9.3.0.P257 host with the W4A8 MTP
-checkpoint, TP1, eager execution, no speculative decoding: token-identical
-output versus native global DP numbering from both Attention entries,
-byte-identical expert shard weights (every slot of every layer, full
-tensor digests) with the EP weight filter on and off, and negative launch
-checks. DSpark, Attention TP2 and FULL are not covered.
+Independent service numbering can be enabled without recovery. Both numbering
+and [fixed-slot recovery](configuration.md#fixed-slot-recovery) are experimental
+for DeepSeek-V4-Flash on Ascend A3 with compact Async CAM and the native
+FFN backend. Eligible groups can prepare a
+new session while the old one serves, but cutover can abort in-flight requests.
+See the [local service tests](../tests/e2e/README.md#async-cam-service-recovery-local-a3).
 
-The experimental [fixed-slot recovery protocol](configuration.md#fixed-slot-recovery)
-preserves healthy workers, native groups and weights. On A3 DeepSeek-V4-Flash
-ModelSlim W4A8, AsyncPush targets Attention TP1/TP2 eager or decode graphs;
-FFN independently targets eager or FULL at TP1 with EP. MegaPull recovery
-is eager TP1 on both roles. Separate experimental AsyncPush graph profiles
-admit TP4 W4A8 and TP1/TP2 W8A8 without advanced Attention features.
-The launcher can defer the pause while the old group can serve. The final
-switch can abort requests. Resizing and expert redistribution are unsupported.
-
-**Online recovery on A3.** These results refer to individual test builds,
-not every combination admitted by the configuration:
-
-- AsyncPush W4A8 eager: TP1 passed six service scenarios (`9013288`,
-  probes `4bd930e` and `707e630`). The shared Worker channel on `dd3cedb`
-  passed a TP1 regression, four TP2 switches including plan rejection
-  and retry, and one expected isolation (probes through `a002b6c`).
-
-Historical A3 evidence covers TP1 eager Push (`8fb1914`, `bfdcf55`), Pull
-(`7514a33`), experimental pairs (`0afed8b`), and TP2 eager Push (`a3e1a69`,
-`1d5f32b`). Graph tests at `c5ec4be` included two unexplained TP2 A0
-replacement failures (507011 and 507899). Isolation checks at `489900b`
-and subsequent successful replacements on that build with `746fa9b` scripts
-do not establish a fix. The reorganized build `484ede8` passed six positive
-changes and one missing-FFN isolation check with matching role modes.
-Build `cc7e730` passed seven replacements with independent execution modes
-and shared replacement deadlines (74 matching completions).
-
-Build `e09756b` passed 14 A3 replacements (158 matching completions),
-including eager DBO, Attention-local FlashComm1/SP, async scheduling and
-DBO with async scheduling. The async runs showed multiple requests in
-one outstanding batch, not multiple concurrent batches. The DSpark run
-on that build stopped early: the single-layer MTP checkpoint lacked the required
-draft weights and configuration, so no fault was injected.
-
-Separate AsyncPush graph runs passed streaming F1 replacement with
-W4A8 TP4/EP4 (`aa93d3b`) and W8A8 TP2/EP8 (`b2898ca`), each with seven
-matching completions. These runs did not cover W8A8 TP1 or TP4 with W8A8.
-The
-[service tests](../tests/e2e/README.md#async-cam-service-recovery-local-a3)
-compare model outputs; they do not establish remote-write completion on peer loss.
+MegaPull writes results to Attention memory even with FFN-local input slots.
+Loss of an Attention service after complete publication can cause an FFN
+device error. Neither pause policy guarantees safe completion of writes
+already in flight. FULL FFN shutdown can require forced cleanup.
 
 Current `vLLM 0.34.0` validation records (see [installation](installation.md)
 for exact stack pins):

@@ -590,23 +590,26 @@ by [execution platforms](execution_platforms.md).
 
 ## Failure propagation and shutdown
 
-During [NPU worker recovery](execution_platforms.md#npu-worker-recovery)
+During [NPU worker recovery](execution_platforms.md#npu-worker-recovery) on compact A3 CAM,
 the eager receiver records its own stream. A cancelled Push receive exits
 before using the returned metadata or sending expert output. The control
 thread joins the receiver under the original deadline while keeping the old
 session open. Unrelated device and receiver errors still fail the round.
-After successful local group retirement the worker refreshes the runner's
-session and starts one new receiver before verifying traffic. For MegaPull
-the runner keeps the loaded expert weights and binds the existing Mega
-executor to the new communication tensor and group name. It checks for a
-stop before each fused launch. A successful Pull probe retires the recovery
-deadline; normal quiet/stopped waits use their own shutdown budget.
+After [CAM installation](connector_contracts.md#rebuild-and-verification)
+the Worker refreshes the runner's session and starts one receiver. MegaPull
+retains expert weights and scratch workspace, rebinds the executor to the
+new communication tensor and group name, and checks STOP before each fused
+launch. A successful probe retires the recovery deadline; normal shutdown
+uses a separate budget.
+
 For recovery-enabled eager Push, normal shutdown cancels pending receives,
 drains submissions, joins the receiver and synchronizes the device before
 closing the session. A failed fence retains the communicator.
-For DSpark, both target and draft expert
-weights use the same fixed EP interval. The existing layered executor retains
-the combined, non-overlapping layer table across session changes.
+
+For DSpark the layered or Mega executor keeps a combined, non-overlapping
+table of target and draft experts over the same fixed EP interval. Mega
+selects resident weights by global layer ID, with one publication outstanding
+across both models.
 
 Recoverable FULL Push admits each replay separately. A fence shortens a batch
 without dropping completion of its submitted prefix. After receiver exit and
@@ -678,8 +681,6 @@ optional control-plane split. Connector metadata ownership, transfer state
 separation, and the public shape of the connector work-item interface remain
 open in [#88](https://github.com/vllm-project/afd-plugin/issues/88) and
 [#105](https://github.com/vllm-project/afd-plugin/issues/105).
-
-
 
 ## Optional MegaFFN Service Graph binding
 

@@ -133,11 +133,12 @@ def test_native_mega_meta_rejects_invalid_w8a8(ascend_ops_runtime, invalid):
         torch.ops.afd_ascend.afd_mega_moe_pull_native(*inputs)
 
 
-def test_mega_dispatch_meta_publishes_completion(ascend_ops_runtime):
+@pytest.mark.parametrize("inbox", [[], [12928]])
+def test_mega_dispatch_meta_publishes_completion(ascend_ops_runtime, inbox):
     torch = ascend_ops_runtime
     state = torch.ops.afd_ascend.afd_mega_pull_init(
         torch.empty(1, dtype=torch.bfloat16, device="meta"),
-        [8, 256, 2, 2, 1, 4, 0, 1],
+        [8, 256, 2, 2, 1, 4, 0, 1, *inbox],
         [],
         1,
         "meta_only",
@@ -165,6 +166,31 @@ def test_mega_dispatch_meta_publishes_completion(ascend_ops_runtime):
     schema = torch.ops.afd_ascend.afd_mega_dispatch_send.default._schema
     comm_arg = next(arg for arg in schema.arguments if arg.name == "comm_args")
     assert comm_arg.alias_info.is_write
+
+
+@pytest.mark.parametrize("tp,valid", [(2, True), (4, False)])
+def test_pull_inboxes_validate_physical_shards(ascend_ops_runtime, tp, valid):
+    torch = ascend_ops_runtime
+    anchor = torch.empty(1, dtype=torch.bfloat16, device="meta")
+    config = [8, 256, 2, 2, 4, 4, 4, tp, 12928]
+    if valid:
+        state = torch.ops.afd_ascend.afd_mega_pull_init(anchor, config, [0], 1, "meta")
+        assert state.ndim == 1 and state.dtype == torch.float16
+    else:
+        with pytest.raises(RuntimeError, match="inbox stride or TP"):
+            torch.ops.afd_ascend.afd_mega_pull_init(anchor, config, [0], 1, "meta")
+
+
+def test_pull_init_rejects_overlapping_inbox_slots(ascend_ops_runtime):
+    torch = ascend_ops_runtime
+    with pytest.raises(RuntimeError, match="inbox stride"):
+        torch.ops.afd_ascend.afd_mega_pull_init(
+            torch.empty(1, dtype=torch.bfloat16, device="meta"),
+            [8, 256, 2, 2, 2, 4, 2, 1, 12864],
+            [0],
+            1,
+            "meta_only",
+        )
 
 
 def test_pull_empty_combine_preserves_logical_shape(ascend_ops_runtime):

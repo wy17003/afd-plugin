@@ -191,12 +191,11 @@ For plain graph recovery with one Attention replica, use offset zero and
 set the global Attention rank count to its TP width. For TP4 W4A8 use two
 EP2 shards (offsets 0 and 2); for TP2 W8A8 use two EP4 shards (offsets 0
 and 4) to accommodate the larger expert weights. Keep these profiles separate.
-After all failed process trees exit, send the
-[local target](../../../../docs/configuration.md#fixed-slot-recovery) to
-each survivor. Use the default immediate pause for missing experts. Only
-request `pause=false` when the existing group can serve and all services
-meet the linked online preparation requirements (basic eager AsyncPush,
-Attention TP1 uni or local TP2 mp, FFN TP1 uni). Launch each replacement with its original model and rank
+After all failed process trees exit, send each survivor its own assignment
+using the pause policy and request format in the linked configuration.
+For MegaPull check [FFN window sizing](../../../../docs/design/npu/async_ffn_runtime.md#opt-in-pull-execution-session)
+and the [peer loss limitation](../../../../docs/support.md) first.
+Launch each replacement with its original model and rank
 interval and the same new round UUID and Store. For an experimental pair,
 start both before waiting for readiness. No role changes its worker count
 or reloads surviving weights.

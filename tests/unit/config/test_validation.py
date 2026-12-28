@@ -1118,16 +1118,31 @@ def test_fixed_slot_graph_recovery_admission(width, mode, pull, allowed, eager_p
     ("feature", "width", "graph", "allowed"),
     [
         ("dbo", 1, False, True),
+        ("serial", 1, False, False),
+        ("kv", 1, False, False),
+        ("v41", 1, False, False),
         ("dbo", 2, False, True),
         ("dbo", 2, True, False),
         ("sp", 1, False, False),
         ("sp", 2, False, True),
         ("sp", 2, True, True),
         ("async", 1, False, True),
+        ("async", 2, False, True),
         ("async", 2, True, True),
         ("async", 4, True, False),
         ("dspark", 1, False, True),
         ("dspark", 1, True, True),
+        ("dspark", 2, False, True),
+        ("draft-graph", 2, True, True),
+        ("pull-dspark", 1, False, True),
+        ("pull-dspark", 2, False, False),
+        ("pull-dspark", 1, True, False),
+        ("pull-draft-graph", 1, False, False),
+        ("pull-async", 1, False, False),
+        ("pull", 2, False, True),
+        ("pull", 2, True, False),
+        ("pull", 4, False, False),
+        ("pull-async-only", 2, False, False),
         ("draft-graph", 1, False, False),
         ("draft-graph", 1, True, True),
         ("mtp", 1, False, False),
@@ -1141,21 +1156,40 @@ def test_recovery_attention_execution_modes(feature, width, graph, allowed):
         data_parallel_size_local=2,
         _api_process_count=1,
         nnodes_within_dp=1,
-        distributed_executor_backend="mp",
+        distributed_executor_backend="mp" if width > 1 else "uni",
         use_sequence_parallel_moe=feature == "sp",
         all2all_backend="allgather_reducescatter",
         enable_dbo=feature.startswith("dbo"),
-        use_ubatching=feature.startswith("dbo"),
+        use_ubatching=feature.startswith("dbo") or feature == "serial",
+        ubatch_size=2 if feature == "serial" else 0,
         num_ubatches=2,
     )
+    if feature == "kv":
+        config.kv_transfer_config = SimpleNamespace()
+    if feature == "v41":
+        config.model_config.hf_text_config.model_type = "deepseek_v41"
     config.lora_config = None
     config.cache_config = SimpleNamespace(enable_prefix_caching=False)
     config.model_config.enforce_eager = not graph
-    config.scheduler_config.async_scheduling = feature == "async"
-    if feature in ("dspark", "draft-graph", "mtp", "dbo-draft"):
+    config.scheduler_config.async_scheduling = feature in (
+        "async",
+        "pull-async",
+        "pull-async-only",
+    )
+    if feature.startswith("pull"):
+        config.additional_config["afd"]["connector_extra_config"]["ffn_mega_moe"] = True
+    if feature in (
+        "dspark",
+        "draft-graph",
+        "mtp",
+        "dbo-draft",
+        "pull-dspark",
+        "pull-draft-graph",
+        "pull-async",
+    ):
         config.speculative_config = SimpleNamespace(
             method="mtp" if feature == "mtp" else "dspark",
-            enforce_eager=feature != "draft-graph",
+            enforce_eager=not feature.endswith("draft-graph"),
         )
     afd = afd_config_from_mapping(config.additional_config["afd"])
     if allowed:
