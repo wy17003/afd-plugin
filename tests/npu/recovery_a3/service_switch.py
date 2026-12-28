@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""P3–P6: exercise fixed-slot services with client and per-rank timestamps."""
+"""P3–P7: exercise fixed-slot services with client and per-rank timestamps."""
 
 from __future__ import annotations
 
@@ -56,6 +56,10 @@ ROUNDS = {
     "p6-sp": ((),),
     "p6-async": (("A1",),),
     "p6-dbo-async": (("A1",),),
+    "p7-rotate": ((),),
+    "p7-seq": (("A1",), ("F1",)),
+    "p7-a1": (("A1",),),
+    "p7-f1": (("F1",),),
 }
 SAMPLE_INTERVAL = 0.05
 MS = 1_000_000
@@ -68,6 +72,8 @@ FAILURE_TIMEOUT = 60
 
 
 def switch_profile(name):
+    if name.startswith("p7-"):
+        return Profile(name, pull=True)
     if name.startswith("p6-"):
         historical = {
             "p6-tp4": "tp4-graph",
@@ -447,6 +453,22 @@ def summarize(path, changes, events, before, start, ready, pause, profile):
         "timing_errors": timing_errors,
     }
     retained = {r["rank"]: r for r in stage("old")}
+    if profile.pull:
+        for item in stage("probe"):
+            if item["device_epoch"] != summary["epoch"] or item["stop"] != 0:
+                raise AssertionError(f"Stale Pull device state: {item}")
+            if item["rank"] >= profile.attention_ranks and (
+                item["completed"] < profile.attention_ranks
+            ):
+                raise AssertionError(f"Missing native FFN probe transactions: {item}")
+        if len(changes) == 2:
+            original = {r["rank"]: r for r in stage("old", changes[0])}
+            if original.keys() != retained.keys() or any(
+                original[rank][key] != row[key]
+                for rank, row in retained.items()
+                for key in ("pid", "state", "group", "native", "weights")
+            ):
+                raise AssertionError("Rejected plan changed the old Pull binding")
     if profile.attention_graph or profile.ffn_graph:
         check_graph_switch(
             profile, [r for r in rows if r["change"] == current], set(retained)
@@ -469,8 +491,23 @@ def summarize(path, changes, events, before, start, ready, pause, profile):
         raise AssertionError("Missing or repeated execution fence")
     if max(r["ns"] for r in fences) > min(r["ns"] for r in stage("installed")):
         raise AssertionError("Installation before execution drain")
+    if profile.pull:
+        boundary = {
+            r["rank"]: r["ns"] for r in stage("prepare" if pause else "candidate")
+        }
+        for fence in fences:
+            if (fence["ns"] < boundary[fence["rank"]]) != pause:
+                raise AssertionError(f"Pull drain violates pause policy: {fence}")
     for item in stage("new"):
         previous = retained.get(item["rank"])
+        if (
+            profile.pull
+            and previous
+            and (
+                item["state"] == previous["state"] or item["group"] == previous["group"]
+            )
+        ):
+            raise AssertionError(f"Rank {item['rank']} retained a stale Pull binding")
         if previous and any(
             previous[k] != item[k] for k in ("pid", "weights", "native")
         ):
@@ -629,7 +666,7 @@ class SwitchServices(Services):
         path.mkdir()
         case = self.profile.name
         pause = case == "p3-s5" or "F1" in victims
-        reject = case in ("p3-s4", "p3-s5", "p4-t4", "p5-g5")
+        reject = case in ("p3-s4", "p3-s5", "p4-t4", "p5-g5", "p7-rotate")
         skew = case in ("p4-t3", "p4-seq") and "F1" in victims
         if skew:
             (RESULTS / "skew").mkdir()
@@ -712,7 +749,7 @@ class SwitchServices(Services):
                                 self.slots[name], self.env.afd_host, endpoint
                             ),
                         )
-                        if not (case == "p3-s6" and pause):
+                        if not (case in ("p3-s6", "p7-seq") and pause):
                             targets[name]["pause"] = pause
                     attempts[change] = targets
                     save(path / "attempts.json", attempts)

@@ -39,7 +39,7 @@ if len(cases) != 8 or any(case.find("skipped") is not None for case in cases):
 PY
 fi
 case "$1" in
-  p3-s[1-6]|p4-t[1-5]|p4-seq|p5-g[1-6]|p6-tp4|p6-w8a8|p6-dbo|p6-sp|p6-async|p6-dbo-async)
+  p3-s[1-6]|p4-t[1-5]|p4-seq|p5-g[1-6]|p6-tp4|p6-w8a8|p6-dbo|p6-sp|p6-async|p6-dbo-async|p7-rotate|p7-seq|p7-a1|p7-f1)
     python tests/npu/recovery_a3/preflight.py "$family"
     probes=--p3
     if [[ "$1" == p5-* ]]; then probes=--p5; fi
@@ -50,7 +50,7 @@ case "$1" in
       --device-backend npu --devices "$AFD_E2E_DEVICES" --afd-host "$HCCL_IF_IP" \
       --startup-timeout 1800 --output-path /results/check
     ;;
-  p[012]-*|p6-pull-*)
+  p[012]-*|p[67]-pull-*)
     if [[ "$1" == p2-* ]]; then
         sha256sum afd_plugin/connectors/npu/async_cam.py afd_plugin/connectors/npu/async_cam_runtime/async_cam_session.py
     fi

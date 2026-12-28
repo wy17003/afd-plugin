@@ -11,6 +11,11 @@ from dataclasses import replace
 from pathlib import Path
 from threading import Event
 
+# int64 word offsets in afd_pull_layout.h. Read only at the completed probe.
+PULL_EPOCH = 0
+PULL_COMPLETED = 96
+PULL_STOP = 104
+
 
 def trace(change, stage, rank=None, epoch=None, **fields):
     record = dict(
@@ -29,6 +34,14 @@ def trace(change, stage, rank=None, epoch=None, **fields):
 
 def cam_stage(cam, change, stage, startup=None):
     fields = {}
+    if stage == "probe" and os.environ["AFD_SWITCH_CASE"].startswith("p7-"):
+        import torch
+
+        state = cam.comm_args.view(torch.int64)
+        fields["device_epoch"] = int(state[PULL_EPOCH].item())
+        fields["stop"] = int(state[PULL_STOP].item())
+        if cam.world_rank >= cam.attn_size:
+            fields["completed"] = int(state[PULL_COMPLETED].item())
     if stage == "candidate" and startup is not None:
         # Both windows are live here. This snapshot includes non-allocator memory.
         import torch
@@ -63,6 +76,22 @@ def resources(worker, command, stage):
         raise RuntimeError("Missing model parameters")
     tp = get_tp_group()
     native = [id(get_world_group()), id(tp), id(model)]
+    pull = {}
+    if os.environ["AFD_SWITCH_CASE"].startswith("p7-"):
+        cam = runner.connector
+        pull = dict(state=cam.comm_args.data_ptr(), group=cam.group_name)
+        if worker.afd_expected_role == "ffn":
+            mega = runner._mega_executor
+            if (
+                runner.session is not cam.ffn_session()
+                or mega.comm_args is not cam.comm_args
+                or mega.group_name != cam.group_name
+                or mega.quantization != "W4A8"
+            ):
+                raise RuntimeError("Mega executor is not bound to the live Pull state")
+            native.extend(
+                [id(mega), mega.scratch.data_ptr(), mega.layer_map.data_ptr()]
+            )
     if tp.world_size > 1:
         group = tp.device_group
         backend = group._get_backend(worker.device)
@@ -81,6 +110,7 @@ def resources(worker, command, stage):
         native=native,
         weights=hashlib.sha256(json.dumps(addresses).encode()).hexdigest(),
         free=torch.npu.mem_get_info()[0],
+        **pull,
     )
 
 

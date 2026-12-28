@@ -43,6 +43,8 @@ CASES = (
     "p2-f1",
     "p6-pull-idle",
     "p6-pull-busy",
+    "p7-pull-switch",
+    "p7-pull-a1",
 )
 STARTUP_S = 180
 COMMAND_S = 30
@@ -197,7 +199,7 @@ class Experiment:
             raise RuntimeError("Initial epoch mismatch")
         self.result["epoch"] = epochs.pop()
         self.call("prime", A)
-        if self.case.startswith("p2-"):
+        if self.case.startswith(("p2-", "p7-pull-")):
             self.switch(dies, ready)
             return
         # Repeat the P1 construction-only protocol with the native Pull transport.
@@ -260,9 +262,9 @@ class Experiment:
 
     def switch(self, dies, ready):
         self.call("idle", F)
-        victim = {"p2-a1": A[1], "p2-f1": F[1]}.get(self.case)
+        victim = {"p2-a1": A[1], "p7-pull-a1": A[1], "p2-f1": F[1]}.get(self.case)
         live = tuple(rank for rank in A if rank != victim)
-        sources = live if self.case in ("p2-busy", "p2-a1") else ()
+        sources = live if self.case not in ("p2-idle", "p2-f1") else ()
         baseline = None
         if sources:
             self.call("load", sources)
@@ -271,8 +273,10 @@ class Experiment:
 
         self.round_deadline = time.monotonic() + SWITCH_S
         start = self.record("round_begin")
+        restart = start
         if victim is not None:
             self.kill_victim(victim)
+            restart = time.monotonic_ns()
         # Missing experts cannot serve. Fence the survivors before bringing
         # back the failed F; for A loss the old data plane stays live.
         paused = victim in F
@@ -347,7 +351,7 @@ class Experiment:
                     cutover_gap_ms=(new[0] - old[-1]) / 1e6,
                 )
                 if victim is not None:
-                    entry["restart"] = stats(old, start, begin)
+                    entry["restart"] = stats(old, restart, begin)
                     if not entry["restart"]["count"]:
                         raise RuntimeError("Stalled during replacement startup")
                 if not entry["construct"]["count"] or not entry["baseline"]["count"]:

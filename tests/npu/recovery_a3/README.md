@@ -1,4 +1,47 @@
-# A3 P6：已有执行能力在线切换和 MegaPull 建连探针
+# A3 P7：MegaPull 在线准备、切换与故障替换
+
+使用本轮测试提交重新构建，不复用 P6 镜像。先核对空闲 DIE。算子和服务分开设置
+`OUT`；同批首个失败即停，保留失败目录，重跑使用新目录。
+
+```bash
+cd /home/cyz/afd-plugin-a3-step21/
+git log -2 --oneline
+export BASE=afd-a3:recovery-pinned IMAGE="afd-a3:recovery-$(git rev-parse --short=12 HEAD)"
+export MODEL=/home/cyz/DeepSeek-V4-Flash-w4a8-mtp IFACE=eth0
+export ONLINE_DIES=8,9,10,11 TP1_DIES=8,9,10,11,12,13
+A3=tests/npu/recovery_a3
+npu-smi info
+export OUT="$PWD/afd-results/$(git rev-parse --short HEAD)-p7-op-$(date +%Y%m%d-%H%M%S)"
+bash "$A3/build.sh" && bash "$A3/run.sh" p7-pull-switch p7-pull-a1
+```
+
+四 DIE、两 A 两 F、合成 W4A8。先双 A 带载换组，再在 A0 带载时杀掉已完成预热且
+空闲的 A1，复用其槽位启动替代进程。后者单独检查确认退出到开始准备之间 A0 的进展。
+两项均要求 `exit-code=0`、`summary.json` 中 `passed=true`、最终四进程退出码为 0。
+核对 `metrics` 的建组重叠、切换间隔及新组进展；两代均逐笔对照原输出、核对每个 F
+的事务数。算子工具在 A 事务边界停发再停 F，不能证明服务并行取消或已发布事务中途丢失安全。
+
+两项通过后，在同一终端运行六 DIE 服务验证（A0/A1 各 TP1、F0/F1 各 EP2，
+同步 Eager、ModelSlim W4A8）：
+
+```bash
+export OUT="$PWD/afd-results/$(git rev-parse --short HEAD)-p7-svc-$(date +%Y%m%d-%H%M%S)"
+bash "$A3/run.sh" p7-rotate p7-seq
+```
+
+- `p7-rotate`：带载、`pause=false`。F1 在建组前拒绝计划，检查旧绑定和输出不变；
+  新 UUID 和 Store 重发。观察到旧流和新短请求进展后才下发 F1，整轮含该等待。
+- `p7-seq`：同一组服务带载替换 A1（`pause=false`），再替换 F1（省略 `pause`）。
+  `p7-a1`、`p7-f1` 仅供独立定位，后者显式立即暂停。若 A1 退出探针失败，停止
+  `p7-seq` 和 `p7-a1`，可在健康换组通过后单跑 `p7-rotate`、`p7-f1`。
+
+服务要求 `exit-code=0`、`check/run.json` 中 `acceptance_passed=true`、清理无异常。
+核对各轮 `stages.json` 和 `metrics.json`：真实并行取消、排空、准入暂停、旧流隔离和
+恢复输出；存活进程、权重、Mega 执行器及工作区复用，通信组和状态地址更新，probe 后
+设备 epoch 一致、STOP 为 0、每个 F 已处理两端探测。带载注入不保证命中某条原生指令；
+未验证远端窗口在所有故障时点均可读，不能据此对任意 A 故障启用延迟暂停。
+
+## P6：已有执行能力在线切换和 MegaPull 建连探针
 
 使用当前测试提交完整构建，或按下方说明复用首轮 P6 镜像。沿用 P5 的固定版本基础镜像、网卡及服务器目录。
 先核对空闲显存，按实际设备修改下方编号。服务用例每项独立容器，首个失败即停。

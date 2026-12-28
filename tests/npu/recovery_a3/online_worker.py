@@ -122,7 +122,7 @@ def connector_for(
                 "change_id": replacement,
                 "connector_extra_config": {
                     "dynamicQuant": 1,
-                    "ffn_mega_moe": case.startswith("p6-pull-"),
+                    "ffn_mega_moe": case.startswith(("p6-pull-", "p7-pull-")),
                     "attn_ranks_per_dp": 1,
                     "hccl_buffer_size": int(os.environ["HCCL_BUFFSIZE"]),
                 },
@@ -152,7 +152,11 @@ def connector_for(
         ),
         speculative_config=None,
     )
-    factory = SwitchConnector if case.startswith("p2-") else CAMAsyncAFDConnector
+    factory = (
+        SwitchConnector
+        if case.startswith(("p2-", "p7-pull-"))
+        else CAMAsyncAFDConnector
+    )
     return factory(rank, 0, config, parse_afd_config(config), offset)
 
 
@@ -226,7 +230,7 @@ class Probe:
         dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
         self.cam = cam = connector_for(rank, case, replacement)
         self.session = cam.ffn_session()
-        self.pull = case.startswith("p6-pull-")
+        self.pull = case.startswith(("p6-pull-", "p7-pull-"))
         expected = PullCAMSession if self.pull else PushCAMSession
         if not isinstance(self.session, expected) or not self.session.recovery:
             raise RuntimeError("Unexpected CAM transport or recovery disabled")
@@ -248,7 +252,9 @@ class Probe:
             cam.graph_startup.plan = FFNGraphPlan(
                 signature=signature,
                 layer_ids=LAYERS,
-                quantization=None if self.pull else self.executor.quantization,
+                quantization=self.mega.quantization
+                if self.pull
+                else self.executor.quantization,
             )
         if not replacement:
             cam.init_afd_connector()
@@ -263,12 +269,7 @@ class Probe:
                 raise RuntimeError("H2D zero source is not pinned")
         if rank >= ATTENTION:
             if not replacement:
-                if self.pull:
-                    self.mega.bind_communication(cam.comm_args, cam.group_name)
-                self.thread = threading.Thread(
-                    target=self.serve_pull if self.pull else self.serve, daemon=True
-                )
-                self.thread.start()
+                self.start_receiver()
         else:
             self.inputs = []
             for layer in LAYERS:
@@ -285,6 +286,15 @@ class Probe:
                 self.references = torch.load(
                     path / f"reference-{rank}.pt", weights_only=True
                 )
+
+    def start_receiver(self):
+        self.retiring = False
+        if self.pull:
+            self.mega.bind_communication(self.cam.comm_args, self.cam.group_name)
+        self.thread = threading.Thread(
+            target=self.serve_pull if self.pull else self.serve, daemon=True
+        )
+        self.thread.start()
 
     @torch.inference_mode()
     def serve_pull(self):
@@ -309,7 +319,8 @@ class Probe:
                 self.pending.set()
         # The supervisor has joined both Attention senders. Finish an active
         # source on its original executor before the quiet/stopped handshake.
-        session.drain(receive)
+        if not self.retiring:
+            session.drain(receive)
 
     @torch.inference_mode()
     def serve(self):
@@ -372,7 +383,7 @@ class Probe:
     def load(self):
         torch.npu.set_device(DEVICE)
         self.stream = torch.npu.current_stream().npu_stream
-        if isinstance(self.cam, SwitchConnector):
+        if isinstance(self.cam, SwitchConnector) and not self.pull:
             self.cam.data_stream = torch.npu.current_stream()
         while not self.stop.is_set():
             slot = len(self.traffic) % len(LAYERS)
@@ -587,8 +598,8 @@ class Probe:
                 if self.session.comm_args is not None:
                     raise RuntimeError("Old session not released")
                 ensure_independent_windows(self.old, window)
-            if current is self.session or not isinstance(current, PushCAMSession):
-                raise RuntimeError("No new Push session")
+            if current is self.session or type(current) is not type(self.session):
+                raise RuntimeError("Missing or mismatched new CAM session")
             self.old, self.session = window, current
             self.epoch = self.cam.graph_startup.session_epoch
             self.stop = threading.Event()
@@ -597,9 +608,14 @@ class Probe:
             # Each A sends exactly one striped verification transfer before load.
             self.warmups = ATTENTION
             if self.rank >= ATTENTION:
-                self.thread = threading.Thread(target=self.serve, daemon=True)
-                self.thread.start()
+                self.start_receiver()
             self.cam.verify_session(change, deadline)
+            if self.pull:
+                state = current.comm_args.view(torch.int64)
+                if int(state[PULL_EPOCH].item()) != self.epoch or int(
+                    state[PULL_STOP_INDEX].item()
+                ):
+                    raise RuntimeError("Installed Pull state is stale or stopped")
             return dict(
                 epoch=self.epoch,
                 installed=installed,
@@ -610,8 +626,9 @@ class Probe:
         elif action == "check_candidate":
             return self.check_candidate(deadline)
         elif action in ("stop", "freeze"):
+            self.retiring = action == "freeze"
             self.stop.set()
-            if self.rank >= ATTENTION and not self.pull:
+            if self.rank >= ATTENTION and (not self.pull or self.retiring):
                 self.session.stop_submitting()
                 self.session.issue_cancel_copy()
             if self.thread is not None:
@@ -624,14 +641,14 @@ class Probe:
                 # A exits at a complete DS/CR boundary, before F stops receiving.
                 self.session.stop_submitting()
                 self.session.issue_cancel_copy()
-            if self.pull:
+            if self.pull and not self.retiring:
                 torch.npu.synchronize()
                 self.session.check_pull_status()
             elif self.rank >= ATTENTION or action == "freeze":
                 if not self.session.wait_submissions_stopped(deadline):
                     raise TimeoutError("Active CAM submissions")
                 torch.npu.synchronize()
-                if self.rank >= ATTENTION:
+                if self.rank >= ATTENTION and not self.pull:
                     self.session.confirm_shutdown()
             if self.rank < ATTENTION and action == "stop":
                 (self.path / f"times-{self.rank}.json").write_text(
