@@ -394,9 +394,7 @@ for capture-address reuse and eager-cache regression coverage.
 ## CAM session recovery
 
 An explicit [recovery configuration](../../configuration.md#fixed-slot-recovery)
-selects eager or graph AsyncPush, or TP1 eager MegaPull. Multi-TP Attention requires
-AsyncPush on both roles; Pull's local cancellation exception could skip
-a peer's pending collective. The opt-in applies to
+selects eager or graph AsyncPush, or TP1/TP2 eager MegaPull. The opt-in applies to
 all ranks in the same world. Independently numbered Attention services also
 run a startup transfer on a cold start. A replacement defers its probe until
 the receiver is running on every FFN rank.
@@ -445,8 +443,12 @@ The same dedicated copy writes one to the existing 64-bit STOP word at
 index 104 of the Pull state. Idle FFN selection already reads STOP. On
 Attention, lane zero checks STOP while waiting for combine flags. It
 publishes status `-10` before the shared barrier. Only the fenced local
-session treats this status as cancellation. The worker also stops further
-Mega launches and aborts busy streams. A surviving FFN does not consult
+session treats this status as cancellation. In a TP2 domain the kernel
+zeros a stopped Combine shard; a refused host pair returns the same shaped
+zero without CAM work. Both continue through the original gather and sample
+before the ordered fence. The first refused pair retains its routing tensors
+through retirement. TP2 FFN stops new launches, lets an active source finish
+and fences the device without stream abort. A surviving FFN does not consult
 the old Store during normal recovery-enabled polling. The quiet/drain
 handshake still applies to ordinary shutdown.
 
@@ -464,7 +466,7 @@ an old transaction against a missing peer to clear source state.
 
 ### Rebuild and verification
 
-The Async CAM connector (eligible Push profiles and eager TP1 MegaPull) exposes
+The Async CAM connector (eligible Push profiles and eager TP1/TP2 MegaPull) exposes
 `prepare_online_session` and `activate_online_session` for fixed-slot
 recovery. Peers negotiate capability in the existing plan and validate
 independent candidate windows **before** quiescence on eligible groups.

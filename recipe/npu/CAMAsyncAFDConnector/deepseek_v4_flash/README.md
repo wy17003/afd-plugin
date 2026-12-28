@@ -199,8 +199,9 @@ For [experimental DSpark recovery](../../../../docs/configuration.md#fixed-slot-
 use the same DSpark checkpoint on all ranks and both generations. Check
 [recovery evidence](../../../../docs/support.md) before selecting graph modes.
 Both pause policies apply. Keep DSpark separate from DBO, SP and async
-scheduling. For W4A8 MegaPull use eager TP1 uni and synchronous scheduling
-on both roles. Check [FFN window sizing](../../../../docs/design/npu/async_ffn_runtime.md#opt-in-pull-execution-session)
+scheduling. For W4A8 MegaPull use synchronous eager TP1 uni on both roles.
+Without DSpark, plain Attention TP2 mp is also experimental. Keep FFN
+TP1 uni. Check [FFN window sizing](../../../../docs/design/npu/async_ffn_runtime.md#opt-in-pull-execution-session)
 and rebuild the native stack on every rank. Defer cancellation only while the old windows remain usable.
 Launch each replacement with its original model and rank
 interval and the same new round UUID and Store. For an experimental pair,

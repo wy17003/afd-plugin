@@ -46,24 +46,29 @@ checkpoint, TP1, eager execution, no speculative decoding: token-identical
 output versus native global DP numbering from both Attention entries,
 byte-identical expert shard weights (every slot of every layer, full
 tensor digests) with the EP weight filter on and off, and negative launch
-checks. DSpark, Attention TP2 and FULL are not covered.
+checks. That independent-numbering run did not cover DSpark, Attention TP2
+or FULL.
 
 The experimental [fixed-slot recovery protocol](configuration.md#fixed-slot-recovery)
 preserves healthy workers, native groups and weights. On A3 DeepSeek-V4-Flash
 ModelSlim W4A8, AsyncPush targets Attention TP1/TP2 eager or decode graphs;
 FFN independently targets eager or FULL at TP1 with EP. MegaPull recovery
-is eager TP1 on both roles. Separate experimental AsyncPush graph profiles
+targets synchronous eager Attention TP1 or plain TP2 with FFN TP1.
+Separate experimental AsyncPush graph profiles
 admit TP4 W4A8 and TP1/TP2 W8A8 without advanced Attention features.
 The launcher can defer the pause while the old group can serve. The final
 switch can abort requests. Resizing and expert redistribution are unsupported.
 
-**Online recovery on A3.** These results refer to individual test builds,
-not every combination admitted by the configuration:
+**Fixed-slot recovery on A3.** These HTTP-driven tests used individual
+test builds. They do not establish Motor integration, a production success
+rate or coverage of every combination admitted by the configuration:
 
 - AsyncPush W4A8 eager: TP1 passed six service scenarios (`9013288`,
   probes `4bd930e` and `707e630`). The shared Worker channel on `dd3cedb`
   passed a TP1 regression, four TP2 switches including plan rejection
   and retry, and one expected isolation (probes through `a002b6c`).
+  Online preparation can still briefly stall inference during communicator
+  acquisition. Admission pause excludes that time.
 - AsyncPush graphs: `17947cfc` with `4237420a` probes passed five W4A8
   switches with independent or dual graphs and one expected recapture
   isolation. This does not qualify graceful FULL FFN shutdown.
@@ -93,6 +98,20 @@ not every combination admitted by the configuration:
   pools twice. The two snapshots showed no accumulation, not a long-term
   leak test. A separate non-DSpark TP2 dual-graph A1 replacement matched
   all 14 baseline completions.
+- MegaPull W4A8 TP2 eager without speculation (`c937171e`, image
+  `8c278f45`): a separate service run launched by `f399f6cf` passed
+  healthy rotation, online A1 replacement and immediate F1 replacement
+  with skewed TP cancellation. All three preserved surviving native groups
+  and matched the baseline. This does not cover MegaPull TP2 with DSpark.
+
+**Known MegaPull loss boundary.** The TP2 operator baseline, loaded rotation
+and partial publication passed. When both A1 shards committed and the
+entire service exited before FFN selection resumed, both FFNs reported
+507015 before a new group was built. The service run did not reproduce
+or resolve this failure. Both TP widths still write results and completion
+flags to the Attention window. Remote writeback is a suspected cause;
+the failing instruction was not identified. Do not assume arbitrary
+in-flight Attention loss is safe.
 
 Historical A3 evidence covers TP1 eager Push (`8fb1914`, `bfdcf55`), Pull
 (`7514a33`), experimental pairs (`0afed8b`), and TP2 eager Push (`a3e1a69`,

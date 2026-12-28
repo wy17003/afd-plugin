@@ -896,8 +896,9 @@ def test_pull_immediate_recovery_when_only_one_source_fits(monkeypatch, cam):
     assert all(m.comm_args.words == {32: -1} for m in world.members)
 
 
-def test_pull_stop_is_cancellation_only_for_fenced_session(monkeypatch, cam):
-    world = RecoveryTestWorld(monkeypatch, cam.connector_module, mega=True)
+@pytest.mark.parametrize("tp", [1, 2])
+def test_pull_stop_is_cancellation_only_for_fenced_session(monkeypatch, cam, tp):
+    world = RecoveryTestWorld(monkeypatch, cam.connector_module, mega=True, tp=tp)
     member = world.members[0]
     session = member.ffn_session()
     member.comm_args.words[24] = -10
@@ -905,11 +906,85 @@ def test_pull_stop_is_cancellation_only_for_fenced_session(monkeypatch, cam):
         session.after_step()
     session.stop_submitting()
     session.issue_cancel_copy()
-    with pytest.raises(world.module.CAMReceiverStoppedError):
+    if tp == 1:
+        with pytest.raises(world.module.CAMReceiverStoppedError):
+            session.after_step()
+    else:
         session.after_step()
     member.comm_args.words[24] = -7
     with pytest.raises(RuntimeError, match="status -7"):
         session.after_step()
+
+
+@pytest.mark.parametrize("fence_after_send", [False, True])
+def test_pull_tp2_cancellation_preserves_paired_shards_for_gather(
+    monkeypatch, cam, fence_after_send
+):
+    world = RecoveryTestWorld(monkeypatch, cam.connector_module, tp=2, mega=True)
+    member = world.members[0]
+    session = member.ffn_session()
+    hidden = _FakeTensor((3, 16))
+    module = world.module
+    if not fence_after_send:
+        session.stop_submitting()
+    with member.attention_step():
+        for layer in (2, 3):
+            ctx = module.AFDTransferContext(module.AFDTransferMetadata(layer, 0, [3]))
+            member.send_attn_output(hidden, ctx, **_topk_payload(3))
+            if layer == 2 and fence_after_send:
+                session.stop_submitting()
+            result = member.recv_ffn_output(hidden, context=ctx)
+            assert (result.shape, result.dtype) == (hidden.shape, hidden.dtype)
+            assert not member.has_pending_attention
+    assert [name for name, _ in world.torch.ops.afd_ascend.calls] == (
+        ["mega_dispatch_send"] if fence_after_send else []
+    )
+
+
+@pytest.mark.parametrize(
+    "precision,limit,error", [("W8A8", "256", "W4A8"), ("W4A8", "1", "inbox capacity")]
+)
+def test_pull_tp2_never_falls_back_to_attention_owned_inputs(
+    monkeypatch, cam, precision, limit, error
+):
+    monkeypatch.setenv("HCCL_BUFFSIZE", limit)
+    with pytest.raises((ValueError, RuntimeError), match=error):
+        RecoveryTestWorld(
+            monkeypatch,
+            cam.connector_module,
+            tp=2,
+            mega=True,
+            precision=precision,
+            max_tokens=1024,
+        )
+
+
+@pytest.mark.parametrize("pause", [False, True])
+def test_pull_tp2_rebinds_each_physical_slot_after_ordered_drain(
+    monkeypatch, cam, pause
+):
+    world = RecoveryTestWorld(monkeypatch, cam.connector_module, tp=2, mega=True)
+    change = str(uuid4())
+    deadline = monotonic() + 5
+    old = [member.comm_args for member in world.members]
+
+    def switch(member):
+        session = member.ffn_session()
+        if pause:
+            session.stop_submitting()
+            session.issue_cancel_copy()
+        member.prepare_online_session(change, "fresh", 1234, deadline, pause=pause)
+        assert member.comm_args is old[member.world_rank]
+        if not pause:
+            session.stop_submitting()
+            session.issue_cancel_copy()
+        member.activate_online_session(change)
+        return member.verify_session(change, deadline)
+
+    assert all(world.run(switch))
+    assert all(state.words[104] == 1 for state in old)
+    assert all(m.comm_args.words == {10: 9088, 32: -1} for m in world.members)
+    assert len({m.graph_startup.session_epoch for m in world.members}) == 1
 
 
 def test_nonfinite_recovery_probe_fails_the_round(push_world, monkeypatch):

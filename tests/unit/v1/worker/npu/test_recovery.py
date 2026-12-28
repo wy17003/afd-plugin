@@ -718,6 +718,24 @@ def test_pull_draft_interrupted_in_sample_discards_tokens_before_ordered_fence(
     assert worker.finish_afd_execution(command.change_id, 0, command.deadline) == RANK
 
 
+def test_pull_tp2_receiver_fences_selected_work_without_aborting_stream(
+    workers, monkeypatch, command
+):
+    module = sys.modules["afd_plugin.connectors.npu.async_cam"]
+    world = RecoveryTestWorld(monkeypatch, module, mega=True, tp=2)
+    world.torch.npu.set_device = lambda device: None
+    worker = workers.make(receiver=True, bind=False)
+    cam = worker.model_runner.connector = world.members[-1]
+    worker.model_runner.session = cam.ffn_session()
+    worker.bind_afd_recovery(RANK)
+    worker.get_afd_recovery_streams = lambda: (stream(9),)
+    workers.acl.stream_abort = lambda _: pytest.fail("fused work must drain")
+    worker.synchronize_device = lambda: None
+    worker.prepare_afd_recovery(command, lambda: None)
+    assert cam.comm_args.words[104] == 1
+    assert not world.torch.destroyed
+
+
 @pytest.fixture
 def idle_push(workers, monkeypatch):
     worker = workers.make(receiver=True, bind=False)

@@ -362,7 +362,11 @@ def prepare_afd_recovery(
         if state.ordered_finish:
             state.stage = "draining model steps"
             return
-        if not state.graph:
+        # A TP2 Pull receiver finishes any selected source locally. STOP
+        # releases selection without waiting for a missing sibling's commit.
+        if not state.graph and not (
+            isinstance(session, PullCAMSession) and session.tp_size > 1
+        ):
             state.stage = "abort old streams"
             state.aborted = recovery_streams.abort_recovery_streams(
                 worker.get_afd_recovery_streams(), cancel_stream

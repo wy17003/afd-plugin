@@ -186,7 +186,8 @@ at::Tensor pull_init(const at::Tensor &anchor, at::IntArrayRef config,
   TORCH_CHECK(c[6] >= 0 && c[6] < c[3] + c[4] && epoch > 0,
               "pull rank/epoch is invalid");
   const int64_t stride = config.size() == 9 ? c[8] : 0;
-  TORCH_CHECK(config.size() == 8 || (c[7] == 1 && stride == int64_t(Cam::Pull::InboxStride(layout))),
+  TORCH_CHECK(config.size() == 8 || ((c[7] == 1 || c[7] == 2) &&
+              stride == int64_t(Cam::Pull::InboxStride(layout))),
               "invalid Mega recovery inbox stride or TP");
   TORCH_CHECK(anchor.scalar_type() == at::kBFloat16, "pull requires BF16");
   int64_t map_size = 0;

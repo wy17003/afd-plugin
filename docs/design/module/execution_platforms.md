@@ -132,7 +132,7 @@ the worker synchronizes its device once. Preparation remains invalid until
 the original deadline, command, generation and session have been checked
 again. Blocking operations run outside the per-worker condition.
 
-On eligible Push or synchronous W4A8 Pull (TP1 uni),
+On eligible Push or synchronous W4A8 Pull (Attention TP1 uni or TP2 mp),
 the Worker owns one candidate Future separate
 from the execution fence. Preparation can precede or follow cancellation.
 Until cancellation, DBO hooks, SP shards and queued async outputs continue

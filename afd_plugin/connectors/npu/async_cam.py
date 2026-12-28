@@ -496,20 +496,21 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         backend = "mp" if attention and self.tp_size > 1 else "uni"
         graph = self.graph_startup.graph_recovery
         if isinstance(self._session, PullCAMSession):
-            # Mirror GetMaxWindowSize and the domain override. If the F slots
-            # cannot fit, keep legacy immediate recovery on all participants.
+            features = recovery_attention_features(self.vllm_config)
+            # Mirror GetMaxWindowSize and the domain override. Only TP1 has
+            # a legacy immediate path when the inboxes do not fit.
             limit = min(
                 int(os.environ.get("HCCL_BUFFSIZE", HCCL_DEFAULT_BUFFER_MIB)),
                 self.hccl_buffer_size_mb or HCCL_MAX_BUFFER_MIB,
                 HCCL_MAX_BUFFER_MIB,
             )
             return (
-                self.tp_size == 1
+                self.tp_size in (1, 2)
                 and self.attn_size * self._session.inbox_stride <= limit * MIB
                 and not graph
-                and recovery_attention_features(self.vllm_config) in ((), ("draft",))
+                and (not features or (self.tp_size == 1 and features == ("draft",)))
                 and self.vllm_config.parallel_config.distributed_executor_backend
-                == "uni"
+                == backend
             )
         # Keep the TP4 profile on dual graphs. The plan exchange takes the
         # intersection across both roles and validates the loaded precision.

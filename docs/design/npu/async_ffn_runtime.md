@@ -172,15 +172,21 @@ error lines, counts and payload, preserving global expert prefixes and row
 stride. Its size in bytes is
 `64 * (7 + F) + align64(8 * F * E) + N * K * (H + 512)`, where F is the
 FFN rank count, E experts per FFN, N source token capacity, K top-k and H
-hidden size. Validate the entire set against the configured and actual window.
+hidden size. For TP2, N is half the maximum batch token budget, and
+each physical Attention rank owns a slot. Validate the entire set against
+the configured and actual window. The FFN advances one sequence per TP
+domain, selecting only after all shards have committed the expected sequence,
+epoch and layer. Incomplete domains are skipped, including during shutdown.
+The fused executor keeps each shard's prefix and BF16 return address separate.
 
 Each source has only one outstanding transaction. All lanes finish payload
 stores before the owner publishes counts and header, with COMMIT last even
 for empty destinations. An interrupted publication can commit on a subset
 of FFNs. Each FFN selects only its own committed slots; it never reads peer
 Attention memory for control, metadata or inputs. Return rows, errors and
-flags are still stores to Attention. Their behavior after loss of the writer's
-peer requires device evidence. Legacy sessions keep Attention-local publication.
+flags are still stores to Attention. The [A3 loss test](../../support.md)
+failed after a complete TP2 publication and peer exit; local inboxes do not
+protect the return path. Legacy sessions keep Attention-local publication.
 
 Attention fences pending dispatch at `attention_step()` exit. FFN keeps serving
 until every Attention source is quiet, drains active work, then publishes stopped;

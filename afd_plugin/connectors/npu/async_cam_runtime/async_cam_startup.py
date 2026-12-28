@@ -331,8 +331,13 @@ class AsyncCAMGraphStartup:
                         raise ValueError("Async CAM graph recovery requires AsyncPush")
                     if any(plan.quantization != "W4A8" for plan in plans):
                         self.online_capable = False
-                        if self.pause is not None:
+                        if self.pause is not None or self.attention_tp > 1:
                             raise ValueError("Online MegaPull recovery requires W4A8")
+                    if self.attention_tp > 1 and not self.online_capable:
+                        raise ValueError(
+                            "MegaPull TP2 recovery requires FFN inbox capacity "
+                            "for every Attention rank"
+                        )
                 features = [
                     entry.get("attention_features", [])
                     for entry in entries[: self.attn_size]

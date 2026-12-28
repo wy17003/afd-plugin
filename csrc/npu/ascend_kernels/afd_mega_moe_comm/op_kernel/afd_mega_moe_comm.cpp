@@ -312,6 +312,8 @@ extern "C" __global__ __aicore__ void afd_mega_moe_comm(
             if (c[0] == 4) {
                 if (WaitCombine(state, t, layout, transport)) {
                     Combine(ids, probabilities, combined, t, layout, pipe);
+                } else if (c[8] == 2 && transport.ReadState(Cam::Pull::FAILURE) == PULL_CANCELLED) {
+                    transport.CancelledShard(combined, c[9]);
                 }
             } else if (!transport.ReadState(Cam::Pull::FAILURE)) {
                 if (c[0] == 0) transport.Initialize(c[9]);
