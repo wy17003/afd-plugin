@@ -337,6 +337,12 @@ class RecoveryTestWorld:
         self.mega = mega
         self.module = module
         self.torch = RecordingCAMTorch()
+        if "draft" in features or "draft_graph" in features:
+            monkeypatch.setitem(
+                sys.modules,
+                "vllm_ascend.models.deepseek_v4.dspark",
+                SimpleNamespace(_get_dspark_num_mtp_layers=lambda hf: hf.n_mtp_layers),
+            )
         self.stores = {}
         self.requests = []
         self.windows = {}
@@ -396,9 +402,9 @@ class RecoveryTestWorld:
         config.speculative_config = None
         role = "attention" if attention else "ffn"
         config.model_config.enforce_eager = self.graph_role not in (role, "both")
-        if self.graph_role or self.tp > 1 or features:
+        if self.graph_role or self.tp > 1 or self.features:
             config.model_config.hf_text_config = SimpleNamespace(
-                model_type="deepseek_v4"
+                model_type="deepseek_v4", num_hidden_layers=4
             )
             config.compilation_config = SimpleNamespace(
                 mode=0,
@@ -413,6 +419,21 @@ class RecoveryTestWorld:
                 pipeline_parallel_size=1,
                 decode_context_parallel_size=1,
                 enable_eplb=False,
+            )
+        layers: tuple[int, ...] = (3,)
+        if "draft" in self.features or "draft_graph" in self.features:
+            layers = (3, 4, 5, 6)
+            draft = SimpleNamespace(
+                num_hidden_layers=4,
+                n_mtp_layers=3,
+                dspark_block_size=5,
+                dspark_target_layer_ids=[1, 2],
+            )
+            config.speculative_config = SimpleNamespace(
+                method="dspark",
+                enforce_eager=not attention or "draft_graph" not in features,
+                num_speculative_tokens=5,
+                draft_model_config=SimpleNamespace(hf_text_config=draft),
             )
         afd = AFDConfig(
             connector="CAMAsyncAFDConnector",
@@ -435,7 +456,7 @@ class RecoveryTestWorld:
             member.graph_startup.plan = FFNGraphPlan(
                 requested="eager" if config.model_config.enforce_eager else "full",
                 signature="loaded",
-                layer_ids=(3,),
+                layer_ids=layers,
                 quantization=self.precision,
             )
         return member

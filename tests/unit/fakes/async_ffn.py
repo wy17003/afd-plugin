@@ -82,6 +82,9 @@ class _HostWorker:
     def sample_tokens(self, grammar):
         return self.model_runner.sample_tokens(grammar)
 
+    def take_draft_token_ids(self):
+        return self.model_runner.take_draft_token_ids()
+
 
 def load_ffn_owners(monkeypatch, modules):
     _, _, async_runtime = modules

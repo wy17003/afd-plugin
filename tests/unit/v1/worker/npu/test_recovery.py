@@ -643,13 +643,16 @@ def test_receiver_exits_without_close_then_restarts_once_on_new_session(
 
 
 @pytest.mark.parametrize("fail_sync", [False, True])
+@pytest.mark.parametrize("draft", [False, True])
 def test_cancelled_pull_publication_is_retained_until_device_fence(
-    workers, monkeypatch, command, fail_sync
+    workers, monkeypatch, command, fail_sync, draft
 ):
     module = sys.modules["afd_plugin.connectors.npu.async_cam"]
-    world = RecoveryTestWorld(monkeypatch, module, mega=True)
+    world = RecoveryTestWorld(
+        monkeypatch, module, mega=True, features=("draft",) if draft else ()
+    )
     world.torch.npu.set_device = lambda device: None
-    worker = workers.make(bind=False)
+    worker = workers.make(bind=False, feature="draft" if draft else None)
     cam = worker.model_runner.connector = world.members[0]
     worker.bind_afd_recovery(RANK)
     context = module.AFDTransferContext(module.AFDTransferMetadata(3, 0, [1]))
@@ -671,12 +674,48 @@ def test_cancelled_pull_publication_is_retained_until_device_fence(
         "afd_plugin.v1.worker.npu.recovery_streams.abort_recovery_streams",
         lambda streams, cancel: set(),
     )
+
+    def cancel():
+        worker.prepare_afd_recovery(command, lambda: None)
+        if draft:
+            assert cam.has_pending_attention
+            worker.finish_afd_execution(command.change_id, 0, command.deadline)
+
     if fail_sync:
         with pytest.raises(OSError, match="device fence failed"):
-            worker.prepare_afd_recovery(command, lambda: None)
+            cancel()
     else:
-        worker.prepare_afd_recovery(command, lambda: None)
+        cancel()
     assert cam.has_pending_attention is fail_sync
+
+
+def test_pull_draft_interrupted_in_sample_discards_tokens_before_ordered_fence(
+    workers, monkeypatch, command
+):
+    module = sys.modules["afd_plugin.connectors.npu.async_cam"]
+    world = RecoveryTestWorld(monkeypatch, module, mega=True, features=("draft",))
+    world.torch.npu.set_device = lambda device: None
+    worker = workers.make(bind=False, feature="draft")
+    runner = worker.model_runner
+    cam = runner.connector = world.members[0]
+    worker.bind_afd_recovery(RANK)
+    runner.speculator = object()
+    runner.num_computed_tokens_stream = stream(13)
+    runner.draft_tokens_handler = SimpleNamespace(copy_stream=stream(14))
+    workers.acl.stream_abort = lambda _: pytest.fail("ordered streams must drain")
+
+    def propose(_):
+        worker.prepare_afd_recovery(command, lambda: None)
+        raise CAMReceiverStoppedError(cam.ffn_session())
+
+    runner.sample_tokens = propose
+    worker.synchronize_device = lambda: None
+    step = SimpleNamespace(num_scheduled_tokens={"old": 1})
+    assert worker.execute_model(step) is None
+    result = worker.sample_tokens(None)
+    assert result.req_ids == ["old"] and not getattr(result, "sampled_token_ids", None)
+    assert worker.take_draft_token_ids() is None
+    assert worker.finish_afd_execution(command.change_id, 0, command.deadline) == RANK
 
 
 @pytest.fixture
@@ -969,6 +1008,23 @@ def test_prepared_round_rejects_an_unrelated_deadline_or_changed_session(
     with pytest.raises(RuntimeError, match="changed"):
         rebuild(worker, command)
     assert connector.events[-1] == "sync"
+
+
+def test_ordered_cancel_during_draft_read_drops_retired_tokens(workers, command):
+    worker = workers.make(feature="draft")
+    runner = worker.model_runner
+    runner.draft_tokens_handler = SimpleNamespace(copy_stream=stream(13))
+    tokens = SimpleNamespace(req_ids=["old"], draft_token_ids=[[17]])
+    runner.take_draft_token_ids = lambda: tokens
+    assert worker.take_draft_token_ids() is tokens
+
+    def read():
+        prepare(worker, command)
+        return tokens
+
+    runner.take_draft_token_ids = read
+    assert worker.take_draft_token_ids() is None
+    assert worker.finish_afd_execution(command.change_id, 0, command.deadline) == RANK
 
 
 def test_model_streams_include_speculative_copy_dependencies(workers, command):

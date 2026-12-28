@@ -68,8 +68,20 @@ async scheduling and DBO with async scheduling. Two four-rank synthetic
 MegaPull probes verified concurrent construction and independent STOP words
 on a healthy group. At `cb459891` with `2d175f60` probes, healthy rotation
 and immediate F1 replacement passed, but both FFNs reported 507015 after
-idle A1 loss. The revised FFN-local input path awaits A3 validation,
-including precision, in-flight Attention loss and FFN loss regression.
+idle A1 loss. On `54521692` with `d031bfb1` probes, FFN-local inputs
+passed three A3 operator switches (healthy, idle A1 loss, and A1 loss
+after publication before FFN selection). One W4A8 synchronous eager TP1
+service run replaced A1 online then F1 with immediate pause. A0 completed
+206 short requests during preparation and paused admission for 8.225 s
+on A1 replacement; both Attention services paused for about 108 s on F1
+replacement. Both rounds matched
+the previous fixed completion baseline; synthetic BF16 outputs matched
+exactly. This did not exercise DSpark, interrupt a partial publication or
+writeback, verify delivery to a dead peer, or exclude window reuse races.
+The [DSpark recovery profiles](configuration.md#fixed-slot-recovery)
+for AsyncPush and MegaPull await a matching W4A8 checkpoint and A3 runs.
+The earlier single-layer MTP checkpoint failed before baseline inference;
+ordinary DSpark graph evidence does not qualify a recovery or a MegaPull run.
 Cutover can abort active requests. Resizing and expert
 redistribution are unsupported.
 

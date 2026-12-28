@@ -101,7 +101,7 @@ asynchronous write and returns its dedicated stream.
 On plain synchronous eager TP1, Prepare also fences model execution, aborts each distinct busy or
 unconfirmed execution stream except the cancellation stream and finishes
 inline. Attention using graphs, TP, DBO, asynchronous scheduling or DSpark
-uses ordered finish. Prepare leaves already broadcast
+uses ordered finish. On Push, Prepare leaves already broadcast
 model work runnable, even when cancellation fails locally. It never aborts
 execution or HCCL streams. Only the ordered `finish_afd_execution` RPC
 fences the Worker. DBO threads join in the native forward; a pending receive
@@ -140,7 +140,12 @@ to use the active session. Every local TP worker contributes its candidate
 result before its engine votes; all local DP engines agree before cutover.
 Only after local execution and device synchronization may the worker discard
 unpaired cancelled eager records, including a Pull publication interrupted
-before Combine. Ordered paths still reject unpaired receives.
+before Combine. Ordered Push still rejects unpaired receives. Eager TP1
+Pull with DSpark can interrupt an in-flight proposal without skipping a
+TP collective. Only matching session cancellation is expected. The draft
+scope fences the caller's outstanding output copy before unwinding; the
+ordered finish retains a cancelled publication through device synchronization.
+Draft token reads racing cancellation are discarded on both transports.
 A rebuild consumes preparation before calling `activate_online_session`
 for a matching candidate or `rebuild_session` on ineligible paths. Success requires
 a distinct session and explicit confirmation of old-group retirement.

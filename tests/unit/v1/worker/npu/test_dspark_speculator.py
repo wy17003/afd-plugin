@@ -3,10 +3,11 @@
 """Draft graph scopes preserve independent AFD batches and native preparation."""
 
 from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
 
-pytest.importorskip("torch")
+torch = pytest.importorskip("torch")
 pytest.importorskip("vllm")
 pytest.importorskip("vllm_ascend")
 
@@ -16,12 +17,30 @@ from vllm.v1.worker.gpu.cudagraph_utils import (  # noqa: E402
     BatchExecutionDescriptor,
 )
 
+from afd_plugin.connectors.npu.async_cam_runtime.async_cam_session import (  # noqa: E402
+    CAMReceiverStoppedError,
+    PushCAMSession,
+)
 from afd_plugin.v1.worker.npu import dspark_speculator  # noqa: E402
 from tests.unit.fakes.npu_attention import (  # noqa: E402
     DraftGraphManager,
     forward_context,
     metadata_runner,
 )
+
+
+def test_cancelled_draft_propagates_pending_output_copy_failure():
+    runner = metadata_runner()
+
+    def copy_failure():
+        raise OSError("output copy failed")
+
+    runner.output_copy_stream = SimpleNamespace(synchronize=copy_failure)
+    with (
+        pytest.raises(OSError, match="output copy failed"),
+        runner._afd_draft_context(False, False),
+    ):
+        raise CAMReceiverStoppedError(PushCAMSession(torch.bfloat16, recovery=True))
 
 
 @pytest.mark.parametrize("fail", [False, True])

@@ -39,6 +39,9 @@ from afd_plugin.connectors import (
     AFDConnectorFactory,
     AFDForwardContextMetadata,
 )
+from afd_plugin.connectors.npu.async_cam_runtime.async_cam_session import (
+    CAMReceiverStoppedError,
+)
 from afd_plugin.forward_context import use_afd_metadata_provider
 from afd_plugin.v1.worker.attention_metadata import (
     AFDMetadataProviderMixin,
@@ -291,6 +294,11 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
                 use_afd_metadata_provider(self.install_afd_metadata_on_forward_context),
             ):
                 yield
+        except CAMReceiverStoppedError:
+            # MRV2 constructs AsyncOutput before proposing. Its tensors still
+            # belong to the caller's frame until the exception unwinds it.
+            self.output_copy_stream.synchronize()
+            raise
         finally:
             self._afd_pending_metadata = previous_metadata
             self._afd_suppress_metadata_send = previous_suppress_send

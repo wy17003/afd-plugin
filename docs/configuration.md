@@ -175,13 +175,20 @@ to DBO, FlashComm1/SP, async scheduling and DBO with async scheduling.
 Keep SP separate from DBO and async scheduling. For TP4 W4A8 use decode
 graphs with FULL FFN. W8A8 graph preparation requires TP2. Both of these
 profiles use synchronous Attention without advanced features.
-Use immediate pause for draft decoding and other combinations.
+For experimental W4A8 DSpark, both pause policies use the same target and
+draft weights. Use synchronous scheduling without DBO or SP. AsyncPush
+admits Attention TP1/TP2 with both models eager, a decode graph target
+with eager draft, or both graphed. FFN TP1 may independently use eager
+or FULL. MegaPull requires TP1 uni with both models and FFN eager.
+Draft-only graphs are unsupported. Use immediate pause for other
+accepted combinations. These are admission rules, not hardware results.
 
 For online MegaPull rebuild both native kernels and the binding on every
 rank. Each FFN window needs one [publication slot per Attention rank](design/npu/async_ffn_runtime.md#opt-in-pull-execution-session).
 If the configured window cannot hold all slots, the group retains legacy
-immediate recovery. Keep immediate pause after peer loss until the new
-transport is qualified: an in-flight result can still target the lost rank.
+immediate recovery. For a missing expert use immediate pause. See the
+[A3 evidence and loss boundaries](support.md) before deferring pause:
+an in-flight result can still target the lost rank.
 
 Only communication resources overlap. The old graphs serve until the local
 execution fence. Graph owners release them before retiring the old group and

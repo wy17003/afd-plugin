@@ -469,11 +469,19 @@ def validate_recovery_runtime(
     )
     if width == 1 and not graph_world and not advanced:
         return
-    if afd.num_attention_ranks % width or _coerce_bool(
-        extra.get("ffn_mega_moe", False), field_name="ffn_mega_moe"
+    pull = _coerce_bool(extra.get("ffn_mega_moe", False), field_name="ffn_mega_moe")
+    if afd.num_attention_ranks % width:
+        raise ValueError("AFD recovery requires complete Attention TP domains")
+    if pull and (
+        width != 1
+        or graph_world
+        or spec is None
+        or spec.method != "dspark"
+        or recovery_attention_features(config) != ("draft",)
+        or parallel.distributed_executor_backend != "uni"
     ):
         raise ValueError(
-            "advanced or multi-TP recovery requires complete AsyncPush TP domains"
+            "MegaPull DSpark recovery requires synchronous eager TP1 uni on both roles"
         )
     if graph_world or advanced:
         modes = {"FULL", "FULL_DECODE_ONLY"} if attention else {"FULL"}
@@ -505,7 +513,7 @@ def validate_recovery_runtime(
             != 1
         ):
             raise ValueError(
-                "advanced, graph or multi-TP recovery requires DeepSeek-V4 AsyncPush "
+                "advanced, graph or multi-TP recovery requires DeepSeek-V4 "
                 "TP1/TP2 or plain TP4, dynamicQuant=1, mode 0 FULL "
                 "(A also FULL_DECODE_ONLY), "
                 "no prefix caching, LoRA, non-DSpark speculation, EPLB or KV transfer"
