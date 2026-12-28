@@ -8,7 +8,7 @@ import multiprocessing
 import os
 import pickle
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
@@ -17,6 +17,8 @@ import pytest
 
 from afd_plugin.v1.fault_tolerance.worker_control_channel import (
     AFDWorkerControlChannel,
+    CandidateCommand,
+    CandidateReply,
     RecoverCommand,
     WorkerReply,
 )
@@ -40,10 +42,23 @@ class Worker:
     def bind_afd_recovery(self, rank):
         self.engine = rank
 
+    def prepare_afd_candidate(self, command, host, port, pause):
+        assert (host, port) == ("store", 12502)
+        future: Future[tuple[int, int]] = Future()
+        if pause:
+            future.set_result(
+                (self.engine, 0 if command.change_id == str(CHANGE) else 17)
+            )
+        else:
+            self.candidate = future
+        return future
+
     def prepare_afd_recovery(self, command, accepted):
         assert command.rank == self.engine
         accepted()
         self.preparing.set()
+        if hasattr(self, "candidate"):
+            self.candidate.set_result((self.engine, 17))
         if not self.release.wait(WAIT):
             raise TimeoutError
 
@@ -133,6 +148,93 @@ def test_blocked_rpc_cannot_delay_recover_or_either_acknowledgement(blocked_exec
     assert not result.done()
     release.set()
     assert result.result(WAIT) == 1
+
+
+def test_pending_candidate_does_not_block_cancel_or_consume_its_ack(blocked_executor):
+    control, preparing, release = blocked_executor
+    command = RecoverCommand(str(CHANGE), 0, 1, time.monotonic() + WAIT)
+    candidate = control.prepare_candidate(command, "store", 12502, False)
+    accepted = Event()
+    cancellation = control.recover(command, accepted.set)
+    assert accepted.wait(WAIT)
+    assert all(event.wait(WAIT) for event in preparing)
+    assert candidate.result(WAIT) == (1, 17)
+    assert not cancellation.done()
+    release.set()
+    assert cancellation.result(WAIT) == 1
+
+
+def test_fenced_generation_accepts_fresh_candidate_after_rejection(blocked_executor):
+    control, _, release = blocked_executor
+    command = RecoverCommand(str(CHANGE), 0, 1, time.monotonic() + WAIT)
+    release.set()
+    assert control.recover(command, Event().set).result(WAIT) == 1
+    assert control.prepare_candidate(command, "store", 12502, True).result(WAIT) == (
+        1,
+        0,
+    )
+    retry = replace(command, change_id=str(NEXT))
+    assert control.prepare_candidate(retry, "store", 12502, True).result(WAIT) == (
+        1,
+        17,
+    )
+
+
+@pytest.mark.parametrize("second", [0, 18, None])
+def test_candidate_requires_consistent_epoch_from_every_worker(second):
+    left, a = multiprocessing.Pipe()
+    right, b = multiprocessing.Pipe()
+    with left, right, a, b:
+        control = AFDWorkerControlChannel({left: 11, right: 12})
+        command = RecoverCommand(str(CHANGE), 0, 1, time.monotonic() + WAIT)
+        result = control.prepare_candidate(command, "store", 12502, False)
+        for peer in (a, b):
+            assert peer.poll(WAIT)
+            assert peer.recv() == CandidateCommand(command, "store", 12502, False)
+        stale = replace(command, change_id=str(NEXT))
+        a.send(CandidateReply(stale, 11, 17))
+        a.send(CandidateReply(command, 11, 17))
+        a.send(CandidateReply(command, 11, 17))
+        b.send(CandidateReply(command, 11, 17))
+        b.send(CandidateReply(command, 12, second))
+        with pytest.raises(RuntimeError, match="candidate"):
+            result.result(WAIT)
+
+
+def test_failed_candidate_leaves_cancellation_reachable_despite_late_peer():
+    left, a = multiprocessing.Pipe()
+    right, b = multiprocessing.Pipe()
+    with left, right, a, b:
+        control = AFDWorkerControlChannel({left: 11, right: 12})
+        command = RecoverCommand(str(CHANGE), 0, 1, time.monotonic() + WAIT)
+        candidate = control.prepare_candidate(command, "store", 12502, False)
+        a.send(CandidateReply(command, 11, None))
+        with pytest.raises(RuntimeError, match="candidate"):
+            candidate.result(WAIT)
+        cancellation = control.recover(command, Event().set)
+        b.send(CandidateReply(command, 12, 17))
+        for peer, pid in ((a, 11), (b, 12)):
+            assert peer.poll(WAIT) and isinstance(peer.recv(), CandidateCommand)
+            assert peer.poll(WAIT) and peer.recv() == command
+            peer.send(WorkerReply(command, pid, "ACCEPTED"))
+            peer.send(WorkerReply(command, pid, "CANCEL_ISSUED"))
+        assert cancellation.result(WAIT) == 1
+
+
+@pytest.mark.parametrize("local_close", [False, True])
+def test_disconnected_candidate_never_authorizes_cutover(local_close):
+    channel, peer = multiprocessing.Pipe()
+    with channel, peer:
+        control = AFDWorkerControlChannel({channel: 11})
+        command = RecoverCommand(str(CHANGE), 0, 1, time.monotonic() + WAIT)
+        candidate = control.prepare_candidate(command, "store", 12502, False)
+        assert peer.poll(WAIT) and isinstance(peer.recv(), CandidateCommand)
+        if local_close:
+            control.close()
+        else:
+            peer.close()
+        with pytest.raises((EOFError, OSError, RuntimeError)):
+            candidate.result(WAIT)
 
 
 def test_wrong_generation_cannot_cancel_the_current_session(blocked_executor):

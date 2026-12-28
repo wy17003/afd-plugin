@@ -54,7 +54,16 @@ ModelSlim W4A8, AsyncPush targets Attention TP1/TP2 eager or decode graphs;
 FFN independently targets eager or FULL at TP1 with EP. MegaPull recovery
 is eager TP1 on both roles. Separate experimental AsyncPush graph profiles
 admit TP4 W4A8 and TP1/TP2 W8A8 without advanced Attention features.
-Resizing and expert redistribution are unsupported.
+The launcher can defer the pause while the old group can serve. The final
+switch can abort requests. Resizing and expert redistribution are unsupported.
+
+**Online recovery on A3.** These results refer to individual test builds,
+not every combination admitted by the configuration:
+
+- AsyncPush W4A8 eager: TP1 passed six service scenarios (`9013288`,
+  probes `4bd930e` and `707e630`). The shared Worker channel on `dd3cedb`
+  passed a TP1 regression, four TP2 switches including plan rejection
+  and retry, and one expected isolation (probes through `a002b6c`).
 
 Historical A3 evidence covers TP1 eager Push (`8fb1914`, `bfdcf55`), Pull
 (`7514a33`), experimental pairs (`0afed8b`), and TP2 eager Push (`a3e1a69`,
@@ -69,8 +78,8 @@ and shared replacement deadlines (74 matching completions).
 Build `e09756b` passed 14 A3 replacements (158 matching completions),
 including eager DBO, Attention-local FlashComm1/SP, async scheduling and
 DBO with async scheduling. The async runs showed multiple requests in
-one outstanding batch, not multiple concurrent batches. DSpark recovery
-remains unverified: the single-layer MTP checkpoint lacked the required
+one outstanding batch, not multiple concurrent batches. The DSpark run
+on that build stopped early: the single-layer MTP checkpoint lacked the required
 draft weights and configuration, so no fault was injected.
 
 Separate AsyncPush graph runs passed streaming F1 replacement with

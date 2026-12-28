@@ -6,6 +6,7 @@ import sys
 import tempfile
 import weakref
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from threading import Event
 from time import monotonic, sleep
 from types import SimpleNamespace
@@ -413,6 +414,147 @@ def test_cancel_copy_precedes_ffn_exit_and_discards_unusable_output(
 
 
 REPLACEMENTS = ((0,), (3,), (1, 3), (0, 3), (1, 2), (0, 2), (0, 1), (2, 3))
+
+
+def test_online_candidate_waits_for_old_writers_before_activation(push_world):
+    world = push_world
+    change = str(uuid4())
+    deadline = monotonic() + 5
+    old_groups = [member.cam_pg for member in world.members]
+    world.members[1] = world.connector(1, change)
+    epochs = world.run(
+        lambda member: member.prepare_online_session(change, "fresh", 1234, deadline)
+    )
+    assert len(set(epochs)) == 1
+    store = world.stores[f"afd_async_cam_{change}"]
+    prefix = "ffn_graph/" + store.get("ffn_graph/nonce").decode()
+    for rank, member in enumerate(world.members):
+        assert store.check([f"{prefix}/candidate/{rank}"])
+        assert not store.check([f"{prefix}/quiescent/{rank}"])
+        if rank != 1:
+            assert member.cam_pg is old_groups[rank]
+            session = member.ffn_session()
+            session.stop_submitting()
+            session.issue_cancel_copy()
+    assert not world.torch.destroyed
+    with pytest.raises(RuntimeError, match="matching CAM candidate"):
+        world.members[0].activate_online_session(str(uuid4()))
+    assert all(world.run(lambda member: member.activate_online_session(change)))
+    assert store.get(f"{prefix}/quiescent/1") == b"replacement"
+    assert sorted(map(id, world.torch.destroyed)) == sorted(
+        id(group) for rank, group in enumerate(old_groups) if rank != 1
+    )
+    assert all(world.run(lambda member: member.verify_session(change, deadline)))
+
+
+@pytest.mark.parametrize(
+    ("tp", "victim", "pause"), [(1, 1, False), (1, 3, True), (2, 3, True)]
+)
+def test_replacement_joins_candidate_in_normal_startup(
+    monkeypatch, cam, tp, victim, pause
+):
+    world = RecoveryTestWorld(monkeypatch, cam.connector_module, tp=tp)
+    assert all(member.graph_startup.online_capable for member in world.members)
+    change = str(uuid4())
+    deadline = monotonic() + 5
+    replacement = world.connector(victim, change)
+    world.members[victim] = replacement
+    initial = replacement.ffn_session()
+
+    def switch(member):
+        if member is replacement:
+            member.init_afd_connector()
+        else:
+            old = member.ffn_session()
+            if pause:
+                old.stop_submitting()
+                old.issue_cancel_copy()
+            member.prepare_online_session(change, "fresh", 1234, deadline, pause=pause)
+            if not pause:
+                old.stop_submitting()
+                old.issue_cancel_copy()
+            member.activate_online_session(change)
+        return member.verify_session(change, deadline)
+
+    assert all(world.run(switch))
+    assert replacement.ffn_session() is initial
+    assert len({m.graph_startup.session_epoch for m in world.members}) == 1
+    assert len(world.torch.destroyed) == 3
+
+
+def test_collective_plan_rejection_preserves_active_group_for_fresh_attempt(push_world):
+    world = push_world
+    change = str(uuid4())
+    deadline = monotonic() + 5
+    previous = [member.cam_pg for member in world.members]
+    ffn = world.members[-1]
+    valid = ffn.graph_startup.plan
+    ffn.graph_startup.plan = replace(valid, executor_error="unsupported weights")
+
+    def reject(member):
+        with pytest.raises(async_cam_startup.CandidatePlanRejectedError):
+            member.prepare_online_session(change, "fresh", 1234, deadline)
+
+    world.run(reject)
+    assert not world.torch.destroyed
+    assert [member.cam_pg for member in world.members] == previous
+    ffn.graph_startup.plan = valid
+    retry = str(uuid4())
+    assert (
+        len(
+            set(
+                world.run(
+                    lambda member: member.prepare_online_session(
+                        retry, "fresh", 1235, deadline
+                    )
+                )
+            )
+        )
+        == 1
+    )
+
+
+def test_mixed_pause_policies_cannot_authorize_cutover(push_world):
+    change = str(uuid4())
+
+    def attempt(member):
+        with pytest.raises((ValueError, RuntimeError), match="Inconsistent online"):
+            member.prepare_online_session(
+                change, "fresh", 1234, monotonic() + 5, pause=member.world_rank == 0
+            )
+
+    push_world.run(attempt)
+    assert not push_world.torch.destroyed
+
+
+def test_cancelled_pending_records_require_a_local_fence(push_world):
+    member = push_world.members[0]
+    session = member.ffn_session()
+    with pytest.raises(RuntimeError, match="live"):
+        session.discard_cancelled_attention()
+    session.stop_submitting()
+    session.issue_cancel_copy()
+    # A refused DS still reserves its matching CR in the admitted step.
+    context = SimpleNamespace(metadata=SimpleNamespace(stage_idx=0))
+    session.dispatch((context, None, None))
+    assert member.has_pending_attention
+    session.discard_cancelled_attention()
+    assert not member.has_pending_attention
+
+
+def test_online_activation_rejects_live_session_without_retirement(push_world):
+    change = str(uuid4())
+    push_world.run(
+        lambda member: member.prepare_online_session(
+            change, "fresh", 1234, monotonic() + 5
+        )
+    )
+    member = push_world.members[0]
+    old = member.cam_pg
+    with pytest.raises(RuntimeError, match="not drained"):
+        member.activate_online_session(change)
+    assert not push_world.torch.destroyed
+    assert member.cam_pg is old
 
 
 @pytest.mark.parametrize("graph_role", ["attention", "ffn"])
