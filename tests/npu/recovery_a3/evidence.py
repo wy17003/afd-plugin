@@ -35,7 +35,9 @@ def trace(change, stage, rank=None, epoch=None, **fields):
 
 def cam_stage(cam, change, stage, startup=None):
     fields = {}
-    if stage == "probe" and os.environ["AFD_SWITCH_CASE"].startswith("p7-"):
+    if stage == "probe" and os.environ["AFD_SWITCH_CASE"].startswith(
+        ("p7-", "p9-pull")
+    ):
         import torch
 
         state = cam.comm_args.view(torch.int64)
@@ -79,9 +81,29 @@ def resources(worker, command, stage):
     tp = get_tp_group()
     native = [id(get_world_group()), id(tp), id(model)]
     pull = {}
-    if os.environ["AFD_SWITCH_CASE"].startswith("p7-"):
+    case = os.environ["AFD_SWITCH_CASE"]
+    if case.startswith("p9-"):
+        ffn = worker.afd_expected_role == "ffn"
+        draft = runner.draft_model if ffn else runner.speculator.model
+        layers = tuple(draft.get_experts_layer_indices())
+        if not layers or layers != runner.connector.graph_startup.draft_layers:
+            raise RuntimeError(f"DSpark model/plan mismatch: {layers}")
+        native.append(id(draft))
+        addresses.extend(p.data_ptr() for p in draft.parameters())
+        if ffn:
+            executor = runner._mega_executor or runner._layered_executor
+            if (
+                executor.quantization != "W4A8"
+                or executor.layer_ids != runner.layer_ids
+                or not set(layers) < set(executor.layer_ids)
+            ):
+                raise RuntimeError("DSpark requires a combined W4A8 expert table")
+            native.append(id(executor))
+            addresses.extend(w.data_ptr() for w in (*executor.w13, *executor.w2))
+        pull["draft_layers"] = layers
+    if case.startswith(("p7-", "p9-pull")):
         cam = runner.connector
-        pull = dict(state=cam.comm_args.data_ptr(), group=cam.group_name)
+        pull.update(state=cam.comm_args.data_ptr(), group=cam.group_name)
         if worker.afd_expected_role == "ffn":
             mega = runner._mega_executor
             if (
@@ -247,7 +269,46 @@ def arm_gather(worker, schedule):
     async_cam_layout.tensor_model_parallel_all_gather = gather_once
 
 
+def hold_draft(cam, layer):
+    if (
+        os.environ["AFD_SWITCH_CASE"] != "p9-pull"
+        or cam.world_rank != 0
+        or layer not in cam.graph_startup.draft_layers
+        or vars(cam).get("_a3_batch") is None
+        or "_a3_draft_gate" in vars(cam)
+        or not Path("/results/armed").exists()
+    ):
+        return
+    # At an actual business proposal: Dispatch has published but Python has
+    # not entered Combine. Release only through the real cancellation channel.
+    import torch
+
+    torch.npu.current_stream().synchronize()
+    cam._a3_draft_gate = Event()
+    Path("/results/selected").write_text(
+        json.dumps(
+            dict(
+                pid=os.getpid(),
+                epoch=cam.graph_startup.session_epoch,
+                layer=layer,
+                ns=time.monotonic_ns(),
+            )
+        )
+    )
+    if not cam._a3_draft_gate.wait(GATE_TIMEOUT):
+        raise TimeoutError("Draft publication did not receive cancellation")
+
+
 def skew_progress(worker, command, phase):
+    cam = worker.model_runner.connector
+    gate = vars(cam).get("_a3_draft_gate")
+    if gate is not None:
+        if not cam.has_pending_attention:
+            raise RuntimeError("Draft publication lost before the device fence")
+        cam_stage(cam, command.change_id, f"draft_{phase}")
+        if phase == "cancel":
+            cam._a3_cancel_change = command.change_id
+            gate.set()
     done = vars(worker).get("_a3_gather")
     if done is None:
         return
@@ -269,9 +330,28 @@ def report(owner, epoch, rank, feature, detail=""):
         os.write(1, (line + "\n").encode())
 
 
+def experts(runner, header):
+    # Only sample eager results until all draft layers have handled real rows.
+    # Empty Pull scans carry the first target ID, never count them as drafts.
+    cam = runner.connector
+    epoch = cam.graph_startup.session_epoch
+    layers = cam.graph_startup.draft_layers
+    seen = vars(cam).setdefault("_a3_experts", {}).setdefault(epoch, set())
+    if len(seen) == len(layers):
+        return
+    rows, _, layer = header[:3].cpu().tolist()
+    if rows > 0 and layer in layers:
+        seen.add(layer)
+        if len(seen) == len(layers):
+            emit(cam, "draft_experts", sorted(seen))
+            emit(cam, (runner._mega_executor or runner._layered_executor).quantization)
+
+
 def emit(connector, feature, detail=""):
     case = os.environ.get("AFD_SWITCH_CASE", "")
-    if case.startswith("p6-"):
+    if case.startswith(("p6-", "p9-")):
+        if feature == "target_replay" and vars(connector).get("_a3_rejected", False):
+            feature = "rejected_replay"
         change = vars(connector).get("_a3_attempt", connector.afd_config.change_id)
         epoch = connector.graph_startup.session_epoch
         seen = vars(connector).setdefault("_a3_seen", set())

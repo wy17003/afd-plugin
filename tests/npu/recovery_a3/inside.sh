@@ -20,7 +20,7 @@ export VLLM_HOST_IP="$HCCL_IF_IP" TASK_QUEUE_ENABLE=0
 export AFD_E2E_API_PORT_BASE=7100 AFD_E2E_AFD_PORT=12499
 export ASCEND_RT_VISIBLE_DEVICES="$AFD_E2E_DEVICES"
 case "$1" in
-    preflight-dspark|dspark-eager|dspark-target|push-dspark) family=dspark ;;
+    preflight-dspark|dspark-eager|dspark-target|push-dspark|p9-*) family=dspark ;;
     preflight-w8a8|w8a8-graph|p6-w8a8) family=w8a8 ;;
     *) family="" ;;
 esac
@@ -39,11 +39,12 @@ if len(cases) != 8 or any(case.find("skipped") is not None for case in cases):
 PY
 fi
 case "$1" in
-  p3-s[1-6]|p4-t[1-5]|p4-seq|p5-g[1-6]|p6-tp4|p6-w8a8|p6-dbo|p6-sp|p6-async|p6-dbo-async|p7-rotate|p7-seq|p7-a1|p7-f1)
+  p3-s[1-6]|p4-t[1-5]|p4-seq|p5-g[1-6]|p6-tp4|p6-w8a8|p6-dbo|p6-sp|p6-async|p6-dbo-async|p7-rotate|p7-seq|p7-a1|p7-f1|p9-*)
     python tests/npu/recovery_a3/preflight.py "$family"
     probes=--p3
     if [[ "$1" == p5-* ]]; then probes=--p5; fi
     if [[ "$1" == p6-* ]]; then probes=--p6; fi
+    if [[ "$1" == p9-* ]]; then probes=--p9; fi
     python tests/npu/recovery_a3/instrument.py --container "$probes"
     export AFD_SWITCH_CASE="$1"
     exec python -m tests.npu.recovery_a3.service_switch --scenario "$1" --model /model \
@@ -80,6 +81,9 @@ PY
     ;;
   preflight|preflight-dspark|preflight-w8a8)
     npu-smi info
+    if [[ "$1" == preflight-dspark ]]; then
+        python tests/npu/recovery_a3/instrument.py --check --p9
+    fi
     python tests/npu/recovery_a3/instrument.py --check
     python -m pip freeze > /results/pip-freeze.txt
     python tests/npu/recovery_a3/preflight.py "$family"

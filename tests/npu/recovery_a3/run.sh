@@ -81,10 +81,19 @@ run_case() {
             dies=${ONLINE_DIES:?请单独运行在线实验}
             checkpoint=""
             ;;
-        preflight-dspark|dspark-eager|dspark-target|push-dspark)
+        preflight-dspark|dspark-eager|dspark-target|push-dspark|p9-*)
             dies=$TP1_DIES
+            if [[ "$name" == p9-graphs ]]; then dies=$TP2_DIES; fi
             checkpoint=$DSPARK_MODEL
             gate=preflight-dspark
+            if [[ "$name" == p9-pull ]]; then
+                local ref="$out/p9-push"
+                if [[ ! -f "$ref/exit-code" || $(< "$ref/exit-code") != 0 ]]; then
+                    echo "请先在同一 OUT 通过 p9-push，供 MegaPull 精确比对" >&2
+                    return 2
+                fi
+                args+=(-v "$ref/check/p9-push/cold:/push-cold:ro")
+            fi
             ;;
         preflight-w8a8|w8a8-graph|p6-w8a8)
             gate=preflight-w8a8
@@ -156,6 +165,7 @@ for case_id in "$@"; do
         p3-s[1-6]|p4-t[1-5]|p4-seq|p5-g[1-6]) ;;
         p6-tp4|p6-w8a8|p6-dbo|p6-sp|p6-async|p6-dbo-async|p6-pull-idle|p6-pull-busy) ;;
         p7-pull-switch|p7-pull-a1|p8-pull-published|p7-rotate|p7-seq|p7-a1|p7-f1) ;;
+        p9-push|p9-pull|p9-target|p9-graphs) ;;
         p2-idle|p2-busy|p2-a1|p2-f1) ;;
         p0-control|p0-a1|p0-a0|p0-published|p0-before-cs|p1-busy|p1-idle|p1-fail) ;;
         p1-idle-h2d|p1-busy-h2d) ;;

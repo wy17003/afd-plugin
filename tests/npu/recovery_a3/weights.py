@@ -27,15 +27,21 @@ def check_draft(config: dict, names: set[str]) -> dict:
     if layers is None:
         layers = config.get("dspark_num_mtp_layers", DRAFT_STAGES)
     stages = sorted({int(k.split(".")[1]) for k in names if k.startswith("mtp.")})
-    targets = config.get("dspark_target_layer_ids") or config.get("target_layer_ids")
+    # The pinned DeepSeek-V4 constructor reads dspark_target_layer_ids directly.
+    targets = config.get("dspark_target_layer_ids")
     if layers != DRAFT_STAGES or stages != list(range(DRAFT_STAGES)):
         raise ValueError(f"需要三层 DSpark，配置层数={layers}，实际 mtp 层={stages}")
     if config.get("dspark_block_size") != BLOCK_SIZE or not config.get(
         "dspark_markov_rank"
     ):
         raise ValueError("需要 dspark_block_size=5 和 dspark_markov_rank")
-    if not targets or any(
-        type(i) is not int or not 0 <= i < config["num_hidden_layers"] for i in targets
+    if (
+        not isinstance(targets, list)
+        or not targets
+        or any(
+            type(i) is not int or not 0 <= i < config["num_hidden_layers"]
+            for i in targets
+        )
     ):
         raise ValueError(f"DSpark 目标层无效: {targets}")
     for part in (".main_proj.weight", ".markov_head.", ".confidence_head."):

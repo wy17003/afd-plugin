@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""P3–P7: exercise fixed-slot services with client and per-rank timestamps."""
+"""P3–P9: exercise fixed-slot services with client and per-rank timestamps."""
 
 from __future__ import annotations
 
@@ -61,6 +61,10 @@ ROUNDS = {
     "p7-seq": (("A1",), ("F1",)),
     "p7-a1": (("A1",),),
     "p7-f1": (("F1",),),
+    "p9-push": (("A1",), ("F1",)),
+    "p9-pull": (("A1",), ("F1",)),
+    "p9-target": ((),),
+    "p9-graphs": (("A1",), ("F1",)),
 }
 SAMPLE_INTERVAL = 0.05
 MS = 1_000_000
@@ -75,6 +79,16 @@ P7_ANSWER = "87c6d4aecdac6094c6f467a608fb9d4b6fb0d3a2a6f97a95a7b54473403a9a04"
 
 
 def switch_profile(name):
+    if name.startswith("p9-"):
+        graphs = name == "p9-graphs"
+        return Profile(
+            name,
+            pull=name == "p9-pull",
+            tp=2 if graphs else 1,
+            draft="graph" if graphs else "eager",
+            attention_graph=DECODE if graphs or name == "p9-target" else None,
+            ffn_graph=graphs,
+        )
     if name.startswith("p7-"):
         return Profile(name, pull=True)
     if name.startswith("p6-"):
@@ -97,13 +111,18 @@ def switch_profile(name):
     )
 
 
-async def wait_progress(change, attention_ranks, events, tasks):
+async def wait_progress(change, profile, events, tasks):
     """Hold back F1 on short rotations until the live A services progress."""
     deadline = time.monotonic() + GATE_TIMEOUT
-    expected = set(range(attention_ranks))
+    expected = set(range(profile.attention_ranks))
     while True:
         # Workers append concurrently. Only consume newline-terminated records.
         prepared = {}
+        draft_hits: dict[str, set[int]] = (
+            {key: set() for key in ("proposal", "verify_drafts", "target_replay")}
+            if profile.draft
+            else {}
+        )
         stopped = None
         for line in (RESULTS / "stages.jsonl").read_bytes().split(b"\n")[:-1]:
             row = json.loads(line)
@@ -113,6 +132,8 @@ async def wait_progress(change, attention_ranks, events, tasks):
                 stopped = f"{row['service']} {row['stage']}"
             if row["stage"] == "prepare" and row["service"] in ATTENTION:
                 prepared[row["rank"]] = row["ns"]
+            if row["stage"] in draft_hits:
+                draft_hits[row["stage"]].add(row["rank"])
         missing_ranks = sorted(expected - prepared.keys())
         for task in tasks:
             if task.done():
@@ -124,6 +145,7 @@ async def wait_progress(change, attention_ranks, events, tasks):
                 f"missing Attention prepare ranks: {missing_ranks}"
             )
         missing = [f"rank {rank} prepare" for rank in missing_ranks]
+        missing.extend(k for k, ranks in draft_hits.items() if ranks != expected)
         since = max(prepared.values(), default=0)
         for name, traffic in events.items():
             if any(status != "ok" for _, _, status in traffic["samples"]):
@@ -284,10 +306,24 @@ def check_features(services, path, epoch):
     profile = services.profile
     cold = path.name == "cold"
     records = traces()
+    if profile.draft and cold:
+        epochs = {r["epoch"] for r in records if r["stage"] == "proposal"}
+        if len(epochs) != 1:
+            raise AssertionError(f"Missing unique DSpark proposal epoch: {epochs}")
+        epoch = epochs.pop()
     rows = [r for r in records if r["epoch"] == epoch]
     attention = set(range(profile.attention_ranks))
     _, ffn = graph_ranks(profile)
     required = ["model"]
+    if profile.draft:
+        required.extend(("proposal", "verify_drafts"))
+        ffn = set(
+            range(profile.attention_ranks, profile.attention_ranks + profile.ffn_ranks)
+        )
+        if not profile.ffn_graph:
+            experts = {r["rank"] for r in rows if r["stage"] == "draft_experts"}
+            if experts != ffn:
+                raise AssertionError(f"Missing DSpark expert transactions: {experts}")
     if profile.dbo:
         required.append("dbo")
     if profile.sp:
@@ -318,6 +354,7 @@ def check_features(services, path, epoch):
             raise AssertionError(f"{feature} not exercised: {ranks}")
     if {r["rank"] for r in rows if r["stage"] == precision} != ffn:
         raise AssertionError(f"Missing {precision} FFN execution")
+    return epoch
 
 
 def check_replays(profile, path, epoch):
@@ -326,14 +363,19 @@ def check_replays(profile, path, epoch):
     rows = [
         row
         for row in traces()
-        if row["stage"] in ("target_replay", "ffn_replay")
+        if row["stage"] in ("target_replay", "draft_replay", "ffn_replay")
         and (row["change"] == "cold" if epoch is None else row["epoch"] == epoch)
     ]
     save(path / "replays.json", rows)
     a, f = graph_ranks(profile)
     if len({row["epoch"] for row in rows}) != 1:
         raise AssertionError("Expected a single active graph epoch")
-    for stage, expected in (("target_replay", a), ("ffn_replay", f)):
+    draft = a if profile.draft == "graph" else set()
+    for stage, expected in (
+        ("target_replay", a),
+        ("draft_replay", draft),
+        ("ffn_replay", f),
+    ):
         hits = {row["rank"] for row in rows if row["stage"] == stage}
         if hits != expected and not (
             stage == "target_replay" and has_domain(profile, hits, expected)
@@ -342,7 +384,7 @@ def check_replays(profile, path, epoch):
     return rows[0]["epoch"]
 
 
-def check_graph_switch(profile, rows, survivors, *, failed=False):
+def check_graph_switch(profile, rows, survivors, *, failed=False, pause=False):
     a, f = graph_ranks(profile)
 
     def stamps(stage, expected):
@@ -367,7 +409,7 @@ def check_graph_switch(profile, rows, survivors, *, failed=False):
         return
     if profile.name == "p5-g1":
         stamps("idle_receiver", f)
-    elif profile.name != "p5-g4":
+    elif not pause:
         old = {r["epoch"] for r in rows if r["stage"] == "prepare"}
         closed = {r["service"]: r["ns"] for r in rows if r["stage"] == "closed"}
         live = {
@@ -456,6 +498,42 @@ def summarize(path, changes, events, before, start, ready, pause, profile):
         "timing_errors": timing_errors,
     }
     retained = {r["rank"]: r for r in stage("old")}
+    if profile.draft:
+        weights = json.loads((RESULTS / "weights.json").read_bytes())
+        expected_layers = [weights["layers"] + i for i in weights["mtp_stages"]]
+        if any(
+            r["draft_layers"] != expected_layers for r in stage("old") + stage("new")
+        ):
+            raise AssertionError("Draft layer offsets differ from the checkpoint")
+        if profile.pull and pause:
+            held = json.loads((RESULTS / "selected").read_bytes())
+            if (
+                held["pid"] != retained[0]["pid"]
+                or held["epoch"] != summary["old_epoch"]
+                or held["layer"] not in expected_layers
+                or held["ns"] >= start
+            ):
+                raise AssertionError(f"Invalid A0 draft injection: {held}")
+            last = start
+            for name in ("draft_cancel", "draft_copy_done", "draft_synced", "drained"):
+                (event,) = [r for r in stage(name) if r["rank"] == 0]
+                if event["pid"] != held["pid"] or event["ns"] <= last:
+                    raise AssertionError(f"Invalid draft drain order: {event}")
+                last = event["ns"]
+        if not pause:
+            prepared = {r["rank"]: r["ns"] for r in stage("prepare")}
+            closed = {r["service"]: r["ns"] for r in stage("closed")}
+            for feature in ("proposal", "verify_drafts", "draft_replay"):
+                if feature == "draft_replay" and profile.draft != "graph":
+                    continue
+                live = {
+                    r["rank"]
+                    for r in stage(feature)
+                    if r["epoch"] == summary["old_epoch"]
+                    and prepared[r["rank"]] <= r["ns"] < closed[r["service"]]
+                }
+                if live != retained.keys() & set(range(profile.attention_ranks)):
+                    raise AssertionError(f"Missing online {feature}: {live}")
     if profile.pull:
         strides = {item["inbox_stride"] for item in stage("probe")}
         if len(strides) != 1 or min(strides) <= 0:
@@ -477,7 +555,10 @@ def summarize(path, changes, events, before, start, ready, pause, profile):
                 raise AssertionError("Rejected plan changed the old Pull binding")
     if profile.attention_graph or profile.ffn_graph:
         check_graph_switch(
-            profile, [r for r in rows if r["change"] == current], set(retained)
+            profile,
+            [r for r in rows if r["change"] == current],
+            set(retained),
+            pause=pause,
         )
     summary["candidate_delta_bytes"] = {
         r["rank"]: retained[r["rank"]]["free"] - r["free"]
@@ -612,7 +693,17 @@ class SwitchServices(Services):
 
     async def answers(self, client, path):
         answers = await super().answers(client, path)
-        if self.profile.pull:
+        if self.profile.pull and self.profile.draft:
+            for name, (answer,) in answers.items():
+                ref = json.loads((Path("/push-cold") / f"{name}.1.json").read_bytes())
+                choice = ref["choices"][0]
+                if answer != (
+                    choice["text"],
+                    choice["token_ids"],
+                    choice["finish_reason"],
+                ):
+                    raise AssertionError(f"{name}: DSpark differs from AsyncPush")
+        elif self.profile.pull:
             for name, (answer,) in answers.items():
                 raw = json.dumps(answer, ensure_ascii=False).encode()
                 if hashlib.sha256(raw).hexdigest() != P7_ANSWER:
@@ -632,8 +723,8 @@ class SwitchServices(Services):
             raise AssertionError("; ".join(self.timing_errors))
         elif graph:
             check_replays(self.profile, path, self.epoch)
-        if self.profile.name.startswith("p6-"):
-            check_features(self, path, self.epoch)
+        if self.profile.name.startswith(("p6-", "p9-")):
+            self.epoch = check_features(self, path, self.epoch)
         return answers
 
     async def submit(self, client, targets, change, pause):
@@ -677,7 +768,7 @@ class SwitchServices(Services):
         path.mkdir()
         case = self.profile.name
         pause = case == "p3-s5" or "F1" in victims
-        reject = case in ("p3-s4", "p3-s5", "p4-t4", "p5-g5", "p7-rotate")
+        reject = case in ("p3-s4", "p3-s5", "p4-t4", "p5-g5", "p7-rotate", "p9-target")
         skew = case in ("p4-t3", "p4-seq") and "F1" in victims
         if skew:
             (RESULTS / "skew").mkdir()
@@ -736,7 +827,7 @@ class SwitchServices(Services):
                 )
                 if skew:
                     await wait_skew(before)
-                if case == "p3-s3":
+                if case == "p3-s3" or (case == "p9-pull" and pause):
                     (RESULTS / "armed").touch()
                     async with asyncio.timeout(30):
                         while not (RESULTS / "selected").exists():
@@ -760,7 +851,10 @@ class SwitchServices(Services):
                                 self.slots[name], self.env.afd_host, endpoint
                             ),
                         )
-                        if not (case in ("p3-s6", "p7-seq") and pause):
+                        if not (
+                            case in ("p3-s6", "p7-seq", "p9-pull", "p9-graphs")
+                            and pause
+                        ):
                             targets[name]["pause"] = pause
                     attempts[change] = targets
                     save(path / "attempts.json", attempts)
@@ -788,9 +882,7 @@ class SwitchServices(Services):
                                     )
                                 )
                     if hold:
-                        await wait_progress(
-                            change, self.profile.attention_ranks, events, tasks
-                        )
+                        await wait_progress(change, self.profile, events, tasks)
                         await self.submit(client, {"F1": targets["F1"]}, change, pause)
                     if reject and attempt == 0:
                         await self.wait_failed(

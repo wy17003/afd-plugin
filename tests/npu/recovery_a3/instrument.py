@@ -54,8 +54,12 @@ EDITS = {
         ),
         (
             "        # ### PATCH END: scope only the native draft proposal",
-            """            if not dummy_run and not is_profile:
-                evidence.mark(self.afd_runner.connector, "proposal")
+            """            if (
+                not dummy_run and not is_profile and num_speculative_tokens != 0
+            ):
+                if result.ndim != 2 or not result.numel():
+                    raise RuntimeError("DSpark returned no draft tokens")
+                evidence.mark(self.afd_runner.connector, "proposal", list(result.shape))
             return result""",
         ),
     ],
@@ -293,6 +297,57 @@ P5_EDITS = {
 }
 
 
+P9_EDITS = {
+    "connectors/npu/async_cam.py": [
+        (
+            "        self._session.dispatch((context, topk_ids, topk_weights), **args)",
+            """        self._session.dispatch((context, topk_ids, topk_weights), **args)
+        evidence.hold_draft(self, states.layer_idx)""",
+        ),
+    ],
+    WORKER + "attention_model_runner_v2.py": [
+        (
+            "            self.output_copy_stream.synchronize()",
+            """            self.output_copy_stream.synchronize()
+            if "_a3_cancel_change" in vars(self.connector):
+                evidence.cam_stage(
+                    self.connector, self.connector._a3_cancel_change, "draft_copy_done"
+                )""",
+        ),
+    ],
+    WORKER + "dspark_speculator.py": EDITS[WORKER + "dspark_speculator.py"],
+    WORKER + "attention_worker.py": [
+        (
+            """        return self._run_afd_step(
+            state, partial(super().execute_model, scheduler_output)
+        )""",
+            """        result = self._run_afd_step(
+            state, partial(super().execute_model, scheduler_output)
+        )
+        if state.command is None and any(
+            scheduler_output.scheduled_spec_decode_tokens.values()
+        ):
+            evidence.emit(state.connector, "verify_drafts")
+        return result""",
+        ),
+    ],
+    WORKER + "async_ffn_model_runner.py": [
+        (
+            "            return self._mega_executor()",
+            """            result = self._mega_executor()
+            evidence.experts(self, self._mega_executor.batch_info)
+            return result""",
+        ),
+        (
+            "        self.connector.send_ffn_output(output, payload.context)",
+            """        self.connector.send_ffn_output(output, payload.context)
+        if self.effective_mode == "eager":
+            evidence.experts(self, states.token_nums_rankid_layeridx)""",
+        ),
+    ],
+}
+
+
 def main():
     if sys.argv[1:2] not in (["--check"], ["--container"]) or sys.argv[2:] not in (
         [],
@@ -300,18 +355,24 @@ def main():
         ["--p3"],
         ["--p5"],
         ["--p6"],
+        ["--p9"],
     ):
-        sys.exit("需要 --check 或 --container，可选 --shutdown、--p3、--p5 或 --p6")
+        sys.exit(
+            "需要 --check 或 --container，可选 --shutdown、--p3、--p5、--p6 或 --p9"
+        )
     install = sys.argv[1] == "--container"
     if install and (
         Path.cwd() != Path("/opt/afd-plugin") or not Path("/.dockerenv").exists()
     ):
         sys.exit("仅容器内可注入")
     edits_by_file = SHUTDOWN_EDITS if "--shutdown" in sys.argv else EDITS
-    if sys.argv[2:] and sys.argv[2] in ("--p3", "--p5", "--p6"):
+    if sys.argv[2:] and sys.argv[2] in ("--p3", "--p5", "--p6", "--p9"):
         edits_by_file = P3_EDITS.copy()
         if "--p3" not in sys.argv:
             for file, edits in P5_EDITS.items():
+                edits_by_file[file] = [*edits_by_file.get(file, []), *edits]
+        if "--p9" in sys.argv:
+            for file, edits in P9_EDITS.items():
                 edits_by_file[file] = [*edits_by_file.get(file, []), *edits]
         if "--p6" in sys.argv:
             for file in (

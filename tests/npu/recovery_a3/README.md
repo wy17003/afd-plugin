@@ -1,4 +1,59 @@
-# A3 P8：MegaPull 本地接收槽与 A 退出
+# A3 P9：DSpark 服务恢复
+
+使用匹配固定版本的 DeepSeek-V4-Flash ModelSlim **三层 DSpark、五 token 块、
+per-channel W4A8** 权重。普通单层 MTP 目录不能替代，不要补写 token ID。
+先确认实际权重目录及空闲 DIE。使用当前测试提交构建，所有场景共用同一个新 OUT。
+
+```bash
+cd /home/cyz/afd-plugin-a3-step21/
+git log -2 --oneline
+export BASE=afd-a3:recovery-pinned IMAGE="afd-a3:recovery-$(git rev-parse --short=12 HEAD)"
+export DSPARK_MODEL=/new_data/weight/DeepSeek-V4-Flash-DSpark-w4a8
+export IFACE=eth0 TP1_DIES=8,9,10,11,12,13 TP2_DIES=8,9,10,11,12,13,14,15
+export OUT="$PWD/afd-results/$(git rev-parse --short HEAD)-p9-$(date +%Y%m%d-%H%M%S)"
+A3=tests/npu/recovery_a3
+npu-smi info
+bash "$A3/build.sh" && bash "$A3/run.sh" preflight-dspark
+```
+
+预检核对原始配置、上游并行草拟 token ID、分词器、目标层、草稿头、两套专家投影、
+量化、索引与分片头，以及 P9 插桩位置。未通过则停止，不注入故障。每项启动前重检
+同一份权重清单；清单不是全量权重内容校验。预检通过后依次执行：
+
+```bash
+bash "$A3/run.sh" p9-push p9-pull
+bash "$A3/run.sh" p9-target p9-graphs
+tar -czf "$OUT.tar.gz" -C "$OUT" .
+```
+
+每项独立容器、冷启动、2A2F、F TP1 总 EP4、同步调度。前三项六张 DIE，最后一项八张。
+批内首个失败即停，保留目录；先检查上批通过再执行下一批。连续替换均先 A1
+（`pause=false`），再 F1（Push Eager 显式 true，其余省略取默认值）。
+
+| 场景 | 通信 | A TP / Target / Draft | F | 变更 |
+| --- | --- | --- | --- | --- |
+| p9-push | AsyncPush | 1 / Eager / Eager | Eager | 连续替换，生成同批对照 |
+| p9-pull | MegaPull | 1 / Eager / Eager | Eager | 连续替换，F1 在 A0 草稿发布后故障 |
+| p9-target | AsyncPush | 1 / FULL_DECODE_ONLY / Eager | Eager | 带载建组前拒绝、旧图续服、新 UUID 和 Store 换组 |
+| p9-graphs | AsyncPush | 2 / FULL_DECODE_ONLY / 图 | FULL | 连续替换，重捕并验证三类 replay |
+
+四项共七轮成功切换，另含一次预期拒绝。每项要求 `exit-code=0`、
+`check/run.json` 内 `acceptance_passed=true` 和外层清理无异常。检查 `check/<场景>/`：
+
+- `features.json`：冷启动及各新 epoch 每个 A rank 均有业务 proposal 和含草稿的
+  Target 验证批次，排除 dummy、Profile 和跳过提议。每个 F 为 W4A8；Eager F
+  从真实事务头读到三层非空草稿路由后停止采样。FULL F 以执行器层表、实际 replay
+  和 A 业务证据联合判断，不声称逐层采集图内数据。
+- `stages.json`、`metrics.json`：核对目标与草稿权重、执行器和原生组复用，旧流隔离、
+  短请求和 SSE 进展。延迟暂停还要求每个健康 A rank 准备期间实际提议和验证草稿；
+  图场景另查 `replays.json`。拒绝重试含人为推迟 F1 下发的时间。
+- Pull 冷启动及两轮恢复的文本、token ID、结束原因均逐项对照同一 OUT 下 Push
+  Eager 冷启动；每项还要完整复现自身基线。第二轮查看 `selected` 和
+  `draft_cancel → draft_copy_done → draft_synced → drained`。在业务 Dispatch
+  完成后暂缓进入 Combine，真实 STOP 发出后放行；不代表在原生 DMA 中途注入。
+  固定请求与路由证据不等于全量精度或接受率评测。
+
+## P8：MegaPull 本地接收槽与 A 退出
 
 必须使用本轮测试提交完整重建原生算子和绑定，不复用 P7 镜像。沿用 P7 的输入、
 权重和服务参数。先核对空闲 DIE。算子和服务分开设置
@@ -499,7 +554,7 @@ bash "$A3/build.sh"
 bash "$A3/run.sh" preflight-dspark
 ```
 
-同一会话和 OUT 中依次执行，每项独立冷启动，失败即停止后续注入。若尚未预检，也可用无参数的 `bash "$A3/run.sh"` 一次执行 DSpark 预检和三项补测。
+以下为历史 Step 2.1 入口。预检通过后使用同一会话和 OUT，每项独立冷启动，失败即停。
 
 ```bash
 bash "$A3/run.sh" dspark-eager dspark-target push-dspark
