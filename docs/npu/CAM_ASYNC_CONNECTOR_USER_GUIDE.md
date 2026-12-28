@@ -326,7 +326,9 @@ actual vendor library path. Missing source operators fail startup.
   recovery configuration above, including the draft capture restrictions.
   For TP4 or W8A8 recovery, use the separate plain AsyncPush graph
   profiles in [configuration](../configuration.md#fixed-slot-recovery).
-  MegaPull recovery is eager TP1 only.
+  MegaPull recovery is eager TP1 only. Online preparation is experimental
+  for W4A8 with uni on both roles. Use the default pause for an unavailable
+  expert or when access to the old Attention windows is uncertain.
   For eligible Push profiles (including TP4 W4A8 dual graphs, plain TP2
   W8A8 graphs and W4A8 DBO, SP or async scheduling),
   the launcher can defer cancellation with

@@ -54,15 +54,20 @@ ModelSlim W4A8, AsyncPush targets Attention TP1/TP2 eager or decode graphs;
 FFN independently targets eager or FULL at TP1 with EP. MegaPull recovery
 is eager TP1 on both roles. Separate experimental AsyncPush graph profiles
 admit TP4 W4A8 and TP1/TP2 W8A8 without advanced Attention features.
-Online candidate preparation targets AsyncPush with FFN TP1 (uni). The
+Online candidate preparation targets AsyncPush and experimental W4A8
+MegaPull with FFN TP1 (uni). The
 TP1 W4A8 service tests on `9013288` with `4bd930e` and `707e630` probes
 covered six scenarios. On `dd3cedb`, A3 eager tests (probes through
 `a002b6c`) covered TP1 regression, four TP2 switches including rejection
 and retry, and one expected isolation. On `17947cfc`, A3 W4A8 probes
 at `4237420a` passed five graph switches (independent or dual graph
 execution) and one expected recapture isolation. This does not qualify
-graceful FULL FFN shutdown. Online TP4 W4A8, TP2 W8A8, DBO, FlashComm1/SP
-and async scheduling await A3 validation. MegaPull is immediate-pause only.
+graceful FULL FFN shutdown. On `92548986`, A3 probes through `be38dedc`
+covered six AsyncPush profiles: TP4 W4A8, TP2 W8A8, DBO, FlashComm1/SP,
+async scheduling and DBO with async scheduling. Two four-rank synthetic
+MegaPull probes verified concurrent construction and independent STOP words
+on a healthy group. Pull activation, service cutover and continued inference
+after Attention loss still await A3 validation.
 Cutover can abort active requests. Resizing and expert
 redistribution are unsupported.
 

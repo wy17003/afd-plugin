@@ -449,9 +449,17 @@ Mega launches and aborts busy streams. A surviving FFN does not consult
 the old Store during normal recovery-enabled polling. The quiet/drain
 handshake still applies to ordinary shutdown.
 
+An eligible W4A8 Pull candidate uses the same native initialization as a
+replacement, including the device fence, status check and `pull-initialized`.
+It owns a separate epoch, state tensor and STOP word. The old fused executor
+is not rebound during preparation. After cancellation and device completion
+the old Attention publication can be discarded. Before voting quiescent,
+reject non-cancellation errors and any unresolved FFN source. Do not replay
+an old transaction against a missing peer to clear source state.
+
 ### Rebuild and verification
 
-The experimental Push connector (Attention TP1/TP2/TP4, FFN TP1) also exposes
+The Async CAM connector (eligible Push profiles and eager TP1 MegaPull) exposes
 `prepare_online_session` and `activate_online_session` for fixed-slot
 recovery. Peers negotiate capability in the existing plan and validate
 independent candidate windows **before** quiescence on eligible groups.
@@ -464,7 +472,7 @@ order synchronously with a single session. A deterministic FFN plan rejection
 before PG creation is terminal for this attempt. Only on rejection, the
 Store owner waits for all ranks to acknowledge reading the rejected plan.
 Preparation runs on a separate worker
-thread with its own stream; a pinned host zero initializes the candidate
+thread with its own stream; on Push a pinned host zero initializes the candidate
 cancel word before the stream fence. Only the old session handles traffic.
 The caller stops submissions, joins old execution and synchronizes the device
 before activation. Activation checks the change ID and local fence, publishes

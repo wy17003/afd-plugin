@@ -164,17 +164,23 @@ are identical, including on retries. Use one value for all survivors:
 - `true`: stop admission and cancel old work before preparing the new group.
   Use this when required experts are unavailable.
 - `false`: continue serving while the new group is prepared. Use AsyncPush
-  with FFN TP1 (uni) and Attention TP1 (uni) or local TP2/TP4 (mp).
+  with FFN TP1 (uni) and Attention TP1 (uni) or local TP2/TP4 (mp), or
+  experimental W4A8 MegaPull with synchronous eager TP1 (uni) on both roles.
   Unsupported groups return 409. The final switch can abort requests.
   No commit POST is needed.
 
-For online W4A8 TP1/TP2, choose eager or `FULL_DECODE_ONLY` on Attention
+For online AsyncPush W4A8 TP1/TP2, choose eager or `FULL_DECODE_ONLY` on Attention
 and eager or `FULL` on FFN independently. The restrictions above still apply
 to DBO, FlashComm1/SP, async scheduling and DBO with async scheduling.
 Keep SP separate from DBO and async scheduling. For TP4 W4A8 use decode
 graphs with FULL FFN. W8A8 graph preparation requires TP2. Both of these
 profiles use synchronous Attention without advanced features.
-Use immediate pause for MegaPull, draft decoding and other combinations.
+Use immediate pause for draft decoding and other combinations.
+
+MegaPull FFN reads peer Attention windows during source selection. A failed
+process can invalidate those mappings. Keep the default immediate pause after
+peer loss unless continued operation of that group has been established.
+Building a candidate on a healthy group alone does not establish this.
 
 Only communication resources overlap. The old graphs serve until the local
 execution fence. Graph owners release them before retiring the old group and

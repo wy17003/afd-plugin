@@ -231,13 +231,14 @@ class AsyncNPUFFNModelRunner:
             signature = self._initialize_ffn_executor()
         except Exception as exc:
             executor_error = str(exc) or type(exc).__name__
+        executor = self._mega_executor or self._layered_executor
         self.connector.graph_startup.plan = FFNGraphPlan(
             requested=self.requested_mode,
             executor_error=executor_error,
             signature=signature,
             layer_ids=self.layer_ids,
-            quantization=self._layered_executor.quantization
-            if self.afd_recovery is not None and self._layered_executor is not None
+            quantization=executor.quantization
+            if self.afd_recovery is not None and executor is not None
             else None,
         )
         try:

@@ -122,6 +122,11 @@ class _RecoverableCAMSession(FFNExecutionSession):
                 self._condition.wait(remaining)
             return time.monotonic() < deadline
 
+    def _require_cancelled_idle(self) -> None:
+        # The executor separately joins execution and fences the device.
+        if not self._stopped or not self._copy_issued or self._active:
+            raise RuntimeError("Cannot discard live CAM transactions")
+
 
 class PushCAMSession(_RecoverableCAMSession):
     """Push owns per-stage routing queues; FFN uses separate receive/send calls."""
@@ -215,8 +220,7 @@ class PushCAMSession(_RecoverableCAMSession):
     def discard_cancelled_attention(self) -> None:
         """Worker has joined execution, isolated outputs and synchronized the device."""
         with self._condition:
-            if not self._stopped or not self._copy_issued or self._active:
-                raise RuntimeError("Cannot discard live CAM transactions")
+            self._require_cancelled_idle()
             self.pending.clear()
 
     def confirm_shutdown(self) -> None:
@@ -373,6 +377,24 @@ class PullCAMSession(_RecoverableCAMSession):
 
         assert self.comm_args is not None
         return int(self.comm_args.view(torch.int64)[PULL_SOURCE_INDEX].item()) >= 0
+
+    def discard_cancelled_attention(self) -> None:
+        """A cancelled Combine may never consume its matching publication."""
+        with self._condition:
+            self._require_cancelled_idle()
+            self._pending = None
+
+    def validate_retirement(self) -> None:
+        """After device sync, never reissue a fused launch against an old peer."""
+        attention = self.startup.world_rank < self.startup.attn_size
+        try:
+            self.check_pull_status()
+        except CAMReceiverStoppedError:
+            # Only Attention's fenced Combine reports STOP as -10.
+            if not attention:
+                raise
+        if not attention and self.pull_has_active_source():
+            raise RuntimeError("Pull source still active at CAM retirement")
 
     def prepare_close(self, initialized: bool) -> None:
         if self.has_pending_attention:

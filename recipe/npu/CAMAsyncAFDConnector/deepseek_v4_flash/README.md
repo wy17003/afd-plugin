@@ -194,8 +194,10 @@ meet the linked online preparation requirements. For AsyncPush use FFN TP1
 uni and Attention TP1 uni or local TP2/TP4 mp. Use both graphs for TP4 W4A8;
 keep TP2 W8A8 separate from DBO, SP and async scheduling. On W4A8 TP1/TP2
 choose `FULL_DECODE_ONLY` on Attention and `FULL` on FFN independently,
-keeping DBO on eager Attention.
-Allow for recapture in the pause. Launch each replacement with its original model and rank
+keeping DBO on eager Attention. Allow for recapture in the pause.
+For experimental W4A8 MegaPull use eager TP1 uni and synchronous scheduling
+on both roles. Defer cancellation only while the old windows remain usable.
+Launch each replacement with its original model and rank
 interval and the same new round UUID and Store. For an experimental pair,
 start both before waiting for readiness. No role changes its worker count
 or reloads surviving weights.

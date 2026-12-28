@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Protocol, TypeAlias, cast, runtime_checkable
 from afd_plugin.config import ordered_attention_finish
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_session import (
     CAMReceiverStoppedError,
+    PullCAMSession,
     PushCAMSession,
 )
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
@@ -401,7 +402,7 @@ def finish_afd_execution(worker: NPUWorker, command: RecoverCommand) -> int:
                 raise RuntimeError("stale AFD preparation")
             if (
                 not state.ordered_finish
-                and isinstance(session, PushCAMSession)
+                and isinstance(session, (PushCAMSession, PullCAMSession))
                 and session.has_pending_attention
             ):
                 session.discard_cancelled_attention()

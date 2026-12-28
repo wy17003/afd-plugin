@@ -326,8 +326,13 @@ class AsyncCAMGraphStartup:
                         "Async CAM recovery graph modes differ within role"
                     )
                 self.uses_graph = any(modes)
-                if self.uses_graph and transport_signature.startswith("pull_v1:"):
-                    raise ValueError("Async CAM graph recovery requires AsyncPush")
+                if transport_signature.startswith("pull_v1:"):
+                    if self.uses_graph:
+                        raise ValueError("Async CAM graph recovery requires AsyncPush")
+                    if any(plan.quantization != "W4A8" for plan in plans):
+                        self.online_capable = False
+                        if self.pause is not None:
+                            raise ValueError("Online MegaPull recovery requires W4A8")
                 features = [
                     entry.get("attention_features", [])
                     for entry in entries[: self.attn_size]

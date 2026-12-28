@@ -586,8 +586,9 @@ thread joins the receiver under the original deadline while keeping the old
 session open. Unrelated device and receiver errors still fail the round.
 After successful local group retirement the worker refreshes the runner's
 session and starts one new receiver before verifying traffic. For MegaPull
-the runner keeps the loaded expert weights and binds the existing Mega
-executor to the new communication tensor and group name. It checks for a
+the runner keeps the loaded expert weights and scratch workspace. Only
+after installation does it bind the existing Mega executor to the new
+communication tensor and group name. It checks for a
 stop before each fused launch. A successful Pull probe retires the recovery
 deadline; normal quiet/stopped waits use their own shutdown budget.
 For recovery-enabled eager Push, normal shutdown cancels pending receives,
