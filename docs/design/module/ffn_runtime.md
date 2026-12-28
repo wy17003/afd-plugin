@@ -595,8 +595,10 @@ For recovery-enabled eager Push, normal shutdown cancels pending receives,
 drains submissions, joins the receiver and synchronizes the device before
 closing the session. A failed fence retains the communicator.
 For DSpark, both target and draft expert
-weights use the same fixed EP interval. The existing layered executor retains
-the combined, non-overlapping layer table across session changes.
+weights use the same fixed EP interval. The layered or Mega executor retains
+the combined, non-overlapping layer table across session changes. Mega
+uses the same single outstanding publication for target and draft, with
+the selected global layer ID indexing its resident weight table.
 
 Recoverable FULL Push admits each replay separately. A fence shortens a batch
 without dropping completion of its submitted prefix. After receiver exit and

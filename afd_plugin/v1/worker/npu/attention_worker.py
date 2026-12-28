@@ -290,7 +290,11 @@ class AFDNPUAttentionWorker(NPUWorker):
                 self.model_runner.draft_tokens_handler.copy_stream,
                 output_session=state.session,
             ):
-                return super().take_draft_token_ids()
+                tokens = super().take_draft_token_ids()
+                # Ordered cancellation can begin while D2H is completing.
+                # Do not pass that generation's drafts back to the scheduler.
+                with state.condition:
+                    return tokens if state.command is None else None
         except recovery.StepCancelledError:
             return None
         # ### PATCH END: reject reads from the retired draft stream.

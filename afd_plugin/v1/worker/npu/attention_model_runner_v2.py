@@ -39,6 +39,9 @@ from afd_plugin.connectors import (
     AFDConnectorFactory,
     AFDForwardContextMetadata,
 )
+from afd_plugin.connectors.npu.async_cam_runtime.async_cam_session import (
+    CAMReceiverStoppedError,
+)
 from afd_plugin.forward_context import use_afd_metadata_provider
 from afd_plugin.v1.worker.attention_metadata import (
     AFDMetadataProviderMixin,
@@ -291,6 +294,11 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
                 use_afd_metadata_provider(self.install_afd_metadata_on_forward_context),
             ):
                 yield
+        except CAMReceiverStoppedError:
+            # MRV2 constructs AsyncOutput before proposing. Its tensors still
+            # belong to the caller's frame until the exception unwinds it.
+            self.output_copy_stream.synchronize()
+            raise
         finally:
             self._afd_pending_metadata = previous_metadata
             self._afd_suppress_metadata_send = previous_suppress_send
@@ -566,8 +574,7 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
         self._afd_pending_metadata = None
         for graph in manager.graphs.values():
             graph.reset()
-        # Keep the descriptor plan, global pool, KV/input storage and the
-        # once-initialized Ascend manager. Drop only capture-owned outputs.
+        # Keep the descriptor plan, KV/input storage and the Ascend manager.
         manager.release_graphs()
         manager.hidden_states = None
         manager.aux_hidden_states.clear()
@@ -577,9 +584,17 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
         # Recovery runs as an executor utility, outside model initialization.
         from vllm.config import set_current_vllm_config
 
+        manager = self.cudagraph_manager
         draft = self._draft_graph_manager()
-        if self.cudagraph_manager.graphs or (draft is not None and draft.graphs):
+        if manager.graphs or (draft is not None and draft.graphs):
             raise RuntimeError("Old Attention graph still installed")
+        # The last NPUGraph.reset() retires the allocator pool even if some
+        # allocations still exist. release_graphs() keeps the old ID, which
+        # torch-npu cannot reacquire while that pool is awaiting reclamation.
+        # Share a fresh handle within this capture only, not across sessions.
+        manager.pool = torch.npu.graph_pool_handle()
+        if draft is not None:
+            draft.pool = manager.pool
         with (
             set_current_vllm_config(self.vllm_config),
             torch.npu.stream(self.main_stream),

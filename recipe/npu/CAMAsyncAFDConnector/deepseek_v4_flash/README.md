@@ -195,7 +195,11 @@ uni and Attention TP1 uni or local TP2/TP4 mp. Use both graphs for TP4 W4A8;
 keep TP2 W8A8 separate from DBO, SP and async scheduling. On W4A8 TP1/TP2
 choose `FULL_DECODE_ONLY` on Attention and `FULL` on FFN independently,
 keeping DBO on eager Attention. Allow for recapture in the pause.
-For experimental W4A8 MegaPull use eager TP1 uni and synchronous scheduling
+For [experimental DSpark recovery](../../../../docs/configuration.md#fixed-slot-recovery)
+use the same DSpark checkpoint on all ranks and both generations. Check
+[recovery evidence](../../../../docs/support.md) before selecting graph modes.
+Both pause policies apply. Keep DSpark separate from DBO, SP and async
+scheduling. For W4A8 MegaPull use eager TP1 uni and synchronous scheduling
 on both roles. Check [FFN window sizing](../../../../docs/design/npu/async_ffn_runtime.md#opt-in-pull-execution-session)
 and rebuild the native stack on every rank. Defer cancellation only while the old windows remain usable.
 Launch each replacement with its original model and rank

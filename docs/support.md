@@ -80,6 +80,19 @@ not every combination admitted by the configuration:
   during preparation and paused admission for 8.225 s on A1 replacement.
   Neither this run nor the operator checks establish safe result writeback
   to a lost peer or exclude address reuse races.
+- DSpark W4A8: four synchronous profiles passed seven changes. With the
+  three-layer draft checkpoint, TP1 eager AsyncPush and MegaPull each
+  replaced A1 then F1 (`f399f6cf`). The original AsyncPush TP1 target-only
+  graph run served after plan rejection but failed on recapture: both
+  workers reused a retired pool ID.
+- With the fresh-pool fix (`7bc183f5`, probes `4ad3728b` on the same image),
+  TP1 target graphs with eager draft and FFN survived rejection and rotated.
+  TP2 target and draft graphs with FULL FFN replaced A1 then F1. All 42
+  post-switch completions matched the original TP1 graph baseline. Each
+  surviving A0 worker shared one pool across target and draft and changed
+  pools twice. The two snapshots showed no accumulation, not a long-term
+  leak test. A separate non-DSpark TP2 dual-graph A1 replacement matched
+  all 14 baseline completions.
 
 Historical A3 evidence covers TP1 eager Push (`8fb1914`, `bfdcf55`), Pull
 (`7514a33`), experimental pairs (`0afed8b`), and TP2 eager Push (`a3e1a69`,

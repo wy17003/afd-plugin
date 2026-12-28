@@ -110,6 +110,18 @@ class AFDRecoveryState:
     def reply_rank(self) -> int:
         return self.rank if self.tp_rank is None else self.tp_rank
 
+    @property
+    def cancelling_pull(self) -> bool:
+        # Only single-rank eager Pull may unwind a draft instead of completing
+        # it. The executor still owns the ordered output and device fence.
+        return (
+            self.ordered_finish
+            and self.command is not None
+            and self.discarded_outputs is not None
+            and self.tp_rank is None
+            and isinstance(self.session, PullCAMSession)
+        )
+
     def check_running(self) -> None:
         with self.condition:
             if self.stopped:
@@ -118,7 +130,7 @@ class AFDRecoveryState:
     def _cancelled(self, exc: Exception, stream: torch.npu.Stream) -> bool:
         with self.condition:
             command = self.command
-            if not self.stopped:
+            if not self.stopped and not self.cancelling_pull:
                 return False
             if isinstance(exc, CAMReceiverStoppedError):
                 return exc.session is self.session
@@ -143,7 +155,7 @@ class AFDRecoveryState:
     ) -> Iterator[None]:
         """Track a producer or a later get_output on the executor output thread."""
         with self.condition:
-            if self.stopped:
+            if self.stopped or self.cancelling_pull:
                 raise StepCancelledError
             if output_session is None:
                 self.streams = (stream, *dependencies)
@@ -384,7 +396,8 @@ def finish_afd_execution(worker: NPUWorker, command: RecoverCommand) -> int:
         command.remaining()
         state.stage = "wait for execution exit"
         worker.wait_afd_execution_exit(command)
-        if state.ordered_finish and state.connector.has_pending_attention:
+        allow_discard = not state.ordered_finish or state.cancelling_pull
+        if not allow_discard and state.connector.has_pending_attention:
             raise RuntimeError("Unpaired CAM receive after Attention drain")
         state.stage = "synchronize device"
         command.remaining()
@@ -401,7 +414,7 @@ def finish_afd_execution(worker: NPUWorker, command: RecoverCommand) -> int:
             if state.command != command or state.generation != command.generation:
                 raise RuntimeError("stale AFD preparation")
             if (
-                not state.ordered_finish
+                allow_discard
                 and isinstance(session, (PushCAMSession, PullCAMSession))
                 and session.has_pending_attention
             ):

@@ -420,8 +420,9 @@ expected shape. The worker discards this output.
 Push recovery negotiates a common transport revision and one execution mode
 per role. The existing plan checks Attention feature agreement and homogeneous
 loaded FFN precision before CAM traffic. Advanced execution and TP4 require
-W4A8; plain TP1/TP2 graphs also admit W8A8. DSpark peers agree on the draft token count and layer
-range and check it against the loaded FFN table before CAM traffic.
+W4A8; plain TP1/TP2 graphs also admit W8A8. Both Push and Pull DSpark peers
+agree on the draft count, block size, auxiliary target layers and global
+expert range. The loaded FFN table covers that range before CAM traffic.
 If either role uses graphs, both validate the vendor capability and
 loaded executor plan and watch the new session for failure. Only graph survivors
 release graphs while the old communicator and cancellation tensor are live.
@@ -469,7 +470,7 @@ recovery. Peers negotiate capability in the existing plan and validate
 independent candidate windows **before** quiescence on eligible groups.
 Online graph eligibility uses the loaded FFN precision. TP4 requires both
 roles to run graphs; W8A8 graphs require plain TP2. The existing feature
-agreement covers DBO, SP and async scheduling. Preparing a window never
+agreement covers DBO, SP, async scheduling and DSpark. Preparing a window never
 captures a graph, owns a DBO hook or participates in native TP communication.
 Survivors agree on pause policy and old epoch. Replacements follow that
 order synchronously with a single session. A deterministic FFN plan rejection

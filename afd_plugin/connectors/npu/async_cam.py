@@ -507,7 +507,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 self.tp_size == 1
                 and self.attn_size * self._session.inbox_stride <= limit * MIB
                 and not graph
-                and not recovery_attention_features(self.vllm_config)
+                and recovery_attention_features(self.vllm_config) in ((), ("draft",))
                 and self.vllm_config.parallel_config.distributed_executor_backend
                 == "uni"
             )
@@ -517,7 +517,15 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             return False
         if attention:
             features = recovery_attention_features(self.vllm_config)
-            if features not in ((), ("dbo",), ("sp",), ("async",), ("dbo", "async")):
+            if features not in (
+                (),
+                ("dbo",),
+                ("sp",),
+                ("async",),
+                ("dbo", "async"),
+                ("draft",),
+                ("draft_graph",),
+            ):
                 return False
             if graph and (
                 self.vllm_config.compilation_config.cudagraph_mode.name
@@ -561,8 +569,8 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         signature = self._session.signature_prefix + signature
         if startup.recovery:
             startup.online_capable = self._supports_online()
-        if startup.recovery and not self.extra_info.ffn_mega_moe:
-            signature += ":push_roles_v2"
+            if not self.extra_info.ffn_mega_moe:
+                signature += ":push_roles_v2"
             startup.attention_tp = self.tp_size
             if self.afd_config.is_attention_server:
                 startup.attention_features = recovery_attention_features(
@@ -577,12 +585,18 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
 
                 draft = spec.draft_model_config.hf_text_config
                 start = draft.num_hidden_layers
+                target_depth = (
+                    self.vllm_config.model_config.hf_text_config.num_hidden_layers
+                )
                 startup.draft_layers = tuple(
-                    range(start, start + _get_dspark_num_mtp_layers(draft))
+                    range(
+                        target_depth, target_depth + _get_dspark_num_mtp_layers(draft)
+                    )
                 )
                 signature += (
-                    f":dspark={spec.num_speculative_tokens}:"
-                    f"{draft.dspark_block_size}:{startup.draft_layers}"
+                    f":dspark={spec.num_speculative_tokens}:{start}:"
+                    f"{draft.dspark_block_size}:{startup.draft_layers}:"
+                    f"{tuple(draft.dspark_target_layer_ids)}"
                 )
         if startup.deadline is not None:
             # A peer without the candidate barrier could retire its old group

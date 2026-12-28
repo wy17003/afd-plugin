@@ -460,11 +460,18 @@ def test_online_candidate_waits_for_old_writers_before_activation(push_world):
         (1, 3, True, None, [], True),
     ],
 )
+@pytest.mark.parametrize("dspark", [False, True])
 def test_replacement_joins_candidate_in_normal_startup(
-    monkeypatch, cam, tp, victim, pause, graph_role, released, mega
+    monkeypatch, cam, tp, victim, pause, graph_role, released, mega, dspark
 ):
+    draft = "draft_graph" if graph_role in ("attention", "both") else "draft"
     world = RecoveryTestWorld(
-        monkeypatch, cam.connector_module, tp=tp, graph_role=graph_role, mega=mega
+        monkeypatch,
+        cam.connector_module,
+        tp=tp,
+        graph_role=graph_role,
+        mega=mega,
+        features=(draft,) if dspark else (),
     )
     assert all(member.graph_startup.online_capable for member in world.members)
     change = str(uuid4())
@@ -505,6 +512,8 @@ def test_replacement_joins_candidate_in_normal_startup(
             member.commit_graph_startup()
     assert replacement.ffn_session() is initial
     assert len({m.graph_startup.session_epoch for m in world.members}) == 1
+    if mega and dspark:
+        assert all(m.comm_args.words[10] > 0 for m in world.members)
     assert len(world.torch.destroyed) == 3
 
 
@@ -520,6 +529,11 @@ def test_replacement_joins_candidate_in_normal_startup(
         (1, None, ("async",), "W4A8", True),
         (2, "ffn", ("dbo", "async"), "W4A8", True),
         (2, "both", ("sp", "async"), "W4A8", False),
+        (1, "ffn", ("draft",), "W4A8", True),
+        (1, "attention", ("draft_graph",), "W4A8", True),
+        (2, None, ("draft",), "W4A8", True),
+        (2, "both", ("draft_graph",), "W4A8", True),
+        (2, "both", ("async", "draft_graph"), "W4A8", False),
     ],
 )
 def test_online_profile_agreement_across_local_tp_and_ffn_workers(
@@ -560,6 +574,26 @@ def test_online_profile_agreement_across_local_tp_and_ffn_workers(
     if graphs:
         for member in world.members:
             member.commit_graph_startup()
+
+
+@pytest.mark.parametrize("mega", [False, True])
+def test_dspark_candidate_rejects_mismatched_aux_layers_before_group(
+    monkeypatch, cam, mega
+):
+    world = RecoveryTestWorld(
+        monkeypatch, cam.connector_module, mega=mega, features=("draft",)
+    )
+    spec = world.members[-1].vllm_config.speculative_config
+    spec.draft_model_config.hf_text_config.dspark_target_layer_ids = [2]
+    change = str(uuid4())
+    deadline = monotonic() + 5
+
+    def attempt(member):
+        with pytest.raises((ValueError, RuntimeError), match="Inconsistent online CAM"):
+            member.prepare_online_session(change, "fresh", 1234, deadline)
+
+    world.run(attempt)
+    assert not world.torch.destroyed
 
 
 def test_graph_release_failure_prevents_peer_retirement(monkeypatch, cam):
