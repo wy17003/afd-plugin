@@ -19,6 +19,8 @@ from multiprocessing.reduction import ForkingPickler
 from threading import Lock, Thread
 from typing import TYPE_CHECKING, Literal, Protocol, cast
 
+from afd_plugin.v1.fault_tolerance import REJECTED_EPOCH
+
 if sys.platform == "win32":
     from multiprocessing.connection import PipeConnection as Connection
 else:
@@ -61,7 +63,7 @@ class CandidateCommand:
 class CandidateReply:
     command: RecoverCommand
     pid: int
-    epoch: int | None  # None: failed; zero: agreed pre-PG rejection.
+    epoch: int | None  # None: failed; REJECTED_EPOCH: pre-PG rejection.
 
 
 class RecoveryWorker(Protocol):
@@ -223,10 +225,8 @@ class _Replies:
 class AFDWorkerControlChannel:
     """Keep cancellation and acknowledgements off both ordinary RPC queues."""
 
-    def __init__(
-        self, channels: dict[Connection, int], ordered_finish: bool = False
-    ) -> None:
-        self._ordered_finish = ordered_finish or len(channels) > 1
+    def __init__(self, channels: dict[Connection, int], ordered_finish: bool) -> None:
+        self._ordered_finish = ordered_finish
         self._channels = channels
         self._lock = Lock()
         self._replies: _Replies | None = None
@@ -237,7 +237,7 @@ class AFDWorkerControlChannel:
         executor: Executor,
         rank: int,
         worker_pids: tuple[int, ...],
-        ordered_finish: bool = False,
+        ordered_finish: bool,
     ) -> AFDWorkerControlChannel:
         """Transfer one pipe per executor rank with one broadcast setup RPC."""
         if not worker_pids or len(set(worker_pids)) != len(worker_pids):
@@ -257,7 +257,7 @@ class AFDWorkerControlChannel:
             )
             pids = executor.collective_rpc(
                 _start_worker_control,
-                args=(rank, endpoints, ordered_finish or len(worker_pids) > 1),
+                args=(rank, endpoints, ordered_finish),
             )
             if pids != list(worker_pids):
                 raise RuntimeError("unexpected AFD worker identity")
@@ -368,7 +368,7 @@ class AFDWorkerControlChannel:
                         continue
                     if (
                         type(reply.epoch) is not int
-                        or reply.epoch < 0
+                        or reply.epoch < REJECTED_EPOCH
                         or (epoch is not None and epoch != reply.epoch)
                     ):
                         candidate.set_exception(

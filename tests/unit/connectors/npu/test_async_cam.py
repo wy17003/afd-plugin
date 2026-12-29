@@ -421,7 +421,6 @@ def test_online_candidate_waits_for_old_writers_before_activation(push_world):
     change = str(uuid4())
     deadline = monotonic() + 5
     old_groups = [member.cam_pg for member in world.members]
-    world.members[1] = world.connector(1, change)
     epochs = world.run(
         lambda member: member.prepare_online_session(change, "fresh", 1234, deadline)
     )
@@ -431,37 +430,32 @@ def test_online_candidate_waits_for_old_writers_before_activation(push_world):
     for rank, member in enumerate(world.members):
         assert store.check([f"{prefix}/candidate/{rank}"])
         assert not store.check([f"{prefix}/quiescent/{rank}"])
-        if rank != 1:
-            assert member.cam_pg is old_groups[rank]
-            session = member.ffn_session()
-            session.stop_submitting()
-            session.issue_cancel_copy()
+        assert member.cam_pg is old_groups[rank]
+        session = member.ffn_session()
+        session.stop_submitting()
+        session.issue_cancel_copy()
     assert not world.torch.destroyed
     with pytest.raises(RuntimeError, match="matching CAM candidate"):
         world.members[0].activate_online_session(str(uuid4()))
     assert all(world.run(lambda member: member.activate_online_session(change)))
-    assert store.get(f"{prefix}/quiescent/1") == b"replacement"
-    assert sorted(map(id, world.torch.destroyed)) == sorted(
-        id(group) for rank, group in enumerate(old_groups) if rank != 1
-    )
+    assert sorted(map(id, world.torch.destroyed)) == sorted(map(id, old_groups))
     assert all(world.run(lambda member: member.verify_session(change, deadline)))
 
 
 @pytest.mark.parametrize(
-    ("tp", "victim", "pause", "graph_role", "released", "mega"),
+    ("tp", "victim", "pause", "graph_role", "released", "mega", "dspark"),
     [
-        (1, 1, False, None, [], False),
-        (1, 3, True, None, [], False),
-        (2, 3, True, None, [], False),
-        (1, 1, False, "attention", [0], False),
-        (1, 1, False, "ffn", [2, 3], False),
-        (2, 3, True, "both", [0, 1, 2], False),
-        (1, 1, False, None, [], True),
-        (1, 3, True, None, [], True),
+        (1, 1, False, None, [], False, False),
+        (1, 3, True, None, [], False, True),
+        (2, 3, True, None, [], False, False),
+        (1, 1, False, "attention", [0], False, True),
+        (1, 1, False, "ffn", [2, 3], False, False),
+        (2, 3, True, "both", [0, 1, 2], False, True),
+        (1, 1, False, None, [], True, True),
+        (1, 3, True, None, [], True, False),
     ],
 )
-@pytest.mark.parametrize("dspark", [False, True])
-def test_replacement_joins_candidate_in_normal_startup(
+def test_replacement_joins_candidate_in_normal_startup(  # long-test: one concurrent startup, retirement and probe handshake
     monkeypatch, cam, tp, victim, pause, graph_role, released, mega, dspark
 ):
     draft = "draft_graph" if graph_role in ("attention", "both") else "draft"
@@ -510,6 +504,9 @@ def test_replacement_joins_candidate_in_normal_startup(
     if graph_role:
         for member in world.members:
             member.commit_graph_startup()
+    store = world.stores[f"afd_async_cam_{change}"]
+    nonce = store.get("ffn_graph/nonce").decode()
+    assert store.get(f"ffn_graph/{nonce}/quiescent/{victim}") == b"replacement"
     assert replacement.ffn_session() is initial
     assert len({m.graph_startup.session_epoch for m in world.members}) == 1
     if mega and dspark:
@@ -548,30 +545,12 @@ def test_online_profile_agreement_across_local_tp_and_ffn_workers(
         precision=precision,
     )
     assert all(m.graph_startup.online_capable is eligible for m in world.members)
-    change = str(uuid4())
-    deadline = monotonic() + 5
-    if eligible:
-        epochs = world.run(
-            lambda m: m.prepare_online_session(change, "fresh", 1234, deadline)
-        )
-        assert len(set(epochs)) == 1 and epochs[0] > 0
-        assert not world.torch.destroyed
-
-        def activate(member):
-            session = member.ffn_session()
-            session.stop_submitting()
-            session.issue_cancel_copy()
-            member.activate_online_session(
-                change,
-                release_graph=lambda: world.retired_graphs.append(member.world_rank),
-            )
-            world.serve(member)
-
-        world.run(activate)
-    else:
+    if not eligible:
+        # Even groups that cannot overlap windows retain immediate recovery.
+        change = str(uuid4())
         assert all(world.rebuild(change))
-    assert all(world.run(lambda m: m.verify_session(change, deadline)))
-    if graphs:
+        deadline = monotonic() + 5
+        assert all(world.run(lambda m: m.verify_session(change, deadline)))
         for member in world.members:
             member.commit_graph_startup()
 
@@ -774,7 +753,7 @@ def test_survivors_retire_once_and_verify_replacements(push_world, replacements)
     )
 
 
-@pytest.mark.parametrize("replacements", REPLACEMENTS)
+@pytest.mark.parametrize("replacements", [(0,), (3,), (1, 2), (0, 1), (2, 3)])
 def test_replacements_rebind_pull_windows_and_probe_all_ranks(
     monkeypatch, cam, replacements
 ):

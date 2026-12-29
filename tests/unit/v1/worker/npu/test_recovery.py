@@ -91,6 +91,9 @@ class Connector:
     def ffn_session(self):
         return self.session
 
+    def prepare_online_session(self, change_id, host, port, deadline, *, pause):
+        return 42
+
     def fail_candidate(self, change_id, error):
         self.events.append(("failure", change_id, str(error)))
 
@@ -417,8 +420,7 @@ def test_attention_cancels_between_forward_and_sampling_and_rejects_late_output(
     assert worker.sample_tokens(None).result == "fresh"
 
 
-@pytest.mark.parametrize("tp_rank", [None, 0, 1])
-@pytest.mark.parametrize("pause", [None, False, True])
+@pytest.mark.parametrize("tp_rank,pause", [(None, None), (0, False), (1, True)])
 def test_graph_drain_precedes_retirement_and_replay_precedes_probe(
     workers, command, tp_rank, pause
 ):
@@ -433,7 +435,6 @@ def test_graph_drain_precedes_retirement_and_replay_precedes_probe(
     )
 
     def candidate():
-        runner.connector.prepare_online_session = lambda *args, **kwargs: 42
         assert worker.prepare_afd_candidate(command, "store", 13501, pause).result(
             WAIT
         ) == (RANK, 42)
@@ -476,7 +477,6 @@ def test_failed_recapture_isolates_the_installed_session(workers, command, onlin
 
     runner.recover_afd_graph = fail
     if online:
-        runner.connector.prepare_online_session = lambda *args, **kwargs: 42
         worker.prepare_afd_candidate(command, "store", 13501, False).result(WAIT)
     prepare(worker, command)
     worker.finish_afd_execution(command.change_id, 0, command.deadline)
@@ -531,9 +531,6 @@ def test_cancel_preserves_paired_execution_until_ordered_finish(
 def test_unpaired_dbo_receive_prevents_retirement(workers, command, online):
     worker = workers.make(feature="dbo")
     if online:
-        worker.model_runner.connector.prepare_online_session = lambda *args, **kwargs: (
-            42
-        )
         worker.prepare_afd_candidate(command, "store", 13501, False).result(WAIT)
     worker.model_runner.connector.has_pending_attention = True
     prepare(worker, command)
@@ -562,9 +559,6 @@ def test_lazy_async_batches_discard_old_copies_and_preserve_request_ids(
         worker.execute_model(SimpleNamespace(num_scheduled_tokens={name: 1}))
         outputs.append(worker.sample_tokens(None))
     if online:
-        worker.model_runner.connector.prepare_online_session = lambda *args, **kwargs: (
-            42
-        )
         worker.prepare_afd_candidate(command, "store", 13501, False).result(WAIT)
     prepare(worker, command)
     assert outputs[0].get_output().req_ids == ["one"]

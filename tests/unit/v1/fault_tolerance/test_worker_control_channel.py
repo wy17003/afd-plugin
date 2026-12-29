@@ -110,7 +110,9 @@ def blocked_executor(request):
     pids = tuple(process.pid for process in processes) or (os.getpid(),)
     with ThreadPoolExecutor(max_workers=1) as pool:
         try:
-            control = AFDWorkerControlChannel.bind(executor, 1, pids)
+            control = AFDWorkerControlChannel.bind(
+                executor, 1, pids, ordered_finish=len(pids) > 1
+            )
             if not processes:
                 pool.submit(
                     executor.collective_rpc, Worker.execute_model, (blocked[0], unblock)
@@ -135,7 +137,9 @@ def test_worker_binding_failure_stops_startup():
 
     worker = SimpleNamespace(bind_afd_recovery=unsupported)
     with pytest.raises(RuntimeError, match="unsupported connector"):
-        AFDWorkerControlChannel.bind(Executor(worker, None), 0, (os.getpid(),))
+        AFDWorkerControlChannel.bind(
+            Executor(worker, None), 0, (os.getpid(),), ordered_finish=False
+        )
 
 
 def test_blocked_rpc_cannot_delay_recover_or_either_acknowledgement(blocked_executor):
@@ -185,7 +189,7 @@ def test_candidate_requires_consistent_epoch_from_every_worker(second):
     left, a = multiprocessing.Pipe()
     right, b = multiprocessing.Pipe()
     with left, right, a, b:
-        control = AFDWorkerControlChannel({left: 11, right: 12})
+        control = AFDWorkerControlChannel({left: 11, right: 12}, ordered_finish=True)
         command = RecoverCommand(str(CHANGE), 0, 1, time.monotonic() + WAIT)
         result = control.prepare_candidate(command, "store", 12502, False)
         for peer in (a, b):
@@ -205,7 +209,7 @@ def test_failed_candidate_leaves_cancellation_reachable_despite_late_peer():
     left, a = multiprocessing.Pipe()
     right, b = multiprocessing.Pipe()
     with left, right, a, b:
-        control = AFDWorkerControlChannel({left: 11, right: 12})
+        control = AFDWorkerControlChannel({left: 11, right: 12}, ordered_finish=True)
         command = RecoverCommand(str(CHANGE), 0, 1, time.monotonic() + WAIT)
         candidate = control.prepare_candidate(command, "store", 12502, False)
         a.send(CandidateReply(command, 11, None))
@@ -225,7 +229,7 @@ def test_failed_candidate_leaves_cancellation_reachable_despite_late_peer():
 def test_disconnected_candidate_never_authorizes_cutover(local_close):
     channel, peer = multiprocessing.Pipe()
     with channel, peer:
-        control = AFDWorkerControlChannel({channel: 11})
+        control = AFDWorkerControlChannel({channel: 11}, ordered_finish=False)
         command = RecoverCommand(str(CHANGE), 0, 1, time.monotonic() + WAIT)
         candidate = control.prepare_candidate(command, "store", 12502, False)
         assert peer.poll(WAIT) and isinstance(peer.recv(), CandidateCommand)
@@ -250,7 +254,7 @@ def test_stale_replies_cannot_mask_the_active_workers_failure():
     with channel, peer:
         pid = os.getpid()
         command = RecoverCommand(str(CHANGE), 2, 1, time.monotonic() + WAIT)
-        control = AFDWorkerControlChannel({channel: pid})
+        control = AFDWorkerControlChannel({channel: pid}, ordered_finish=False)
         result = control.recover(command, Event().set)
         assert peer.poll(WAIT) and peer.recv() == command
         peer.send(WorkerReply(command, pid, "ACCEPTED"))
@@ -281,7 +285,9 @@ def test_accepted_cannot_extend_the_deadline(monkeypatch):
     )
     channel, peer = multiprocessing.Pipe()
     with channel, peer:
-        result = AFDWorkerControlChannel({channel: pid}).recover(command, accepted)
+        result = AFDWorkerControlChannel({channel: pid}, ordered_finish=False).recover(
+            command, accepted
+        )
         assert peer.poll(WAIT) and peer.recv() == command
         peer.send(WorkerReply(command, pid, "ACCEPTED"))
         peer.send(WorkerReply(command, pid, "PREPARED"))

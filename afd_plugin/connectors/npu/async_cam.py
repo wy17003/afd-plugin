@@ -29,6 +29,7 @@ import torch
 from torch import Tensor
 from vllm.logger import init_logger
 
+from afd_plugin.compat.npu.ops import ensure_push_graph_recovery_available
 from afd_plugin.config import (
     AFDConfig,
     recovery_attention_features,
@@ -44,7 +45,6 @@ from afd_plugin.config_utils import (
 from afd_plugin.connectors.base import (
     AFDConnectorBase,
     ConnectorExtraInfo,
-    FFNExecutionSession,
 )
 from afd_plugin.connectors.metadata import (
     AFDA2FTransferPayload,
@@ -276,8 +276,6 @@ def _cam_recovery(config: AFDConfig, vllm_config: VllmConfig) -> _CAMRecovery | 
     validate_recovery_runtime(vllm_config, config)
     graph = not vllm_config.model_config.enforce_eager
     if graph:
-        from afd_plugin.compat.npu.ops import ensure_push_graph_recovery_available
-
         ensure_push_graph_recovery_available()
     return _CAMRecovery(config.change_id, graph)
 
@@ -625,8 +623,6 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             startup.confirm_retirement(previous, startup.deadline)
         if startup.uses_graph and not startup.graph_recovery:
             # The eager peer still emits or receives cancellable Push traffic.
-            from afd_plugin.compat.npu.ops import ensure_push_graph_recovery_available
-
             ensure_push_graph_recovery_available()
             validate_recovery_runtime(
                 self.vllm_config, self.afd_config, graph_peer=True
@@ -730,7 +726,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             self.graph_startup.fail(exc)
             raise
 
-    def ffn_session(self) -> FFNExecutionSession:
+    def ffn_session(self) -> PushCAMSession | PullCAMSession:
         return self._session
 
     def attention_step(self) -> AbstractContextManager[None]:
@@ -796,10 +792,8 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         *,
         pause: bool = False,
     ) -> int:
-        """Build on a worker control thread while the data thread keeps serving.
+        """Prepare a survivor's candidate on its background stream.
 
-        The caller owns the device context and the round deadline. A fresh
-        replacement joins directly here, before ordinary connector startup.
         The returned epoch is not authorization to use or retire either group.
         """
         change_id = str(UUID(change_id))
@@ -825,13 +819,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         release_graph: Callable[[], None] | None = None,
     ) -> int:
         with recovery.lock:
-            replacement = (
-                online
-                and recovery.stage == "starting"
-                and recovery.change_id == change_id
-                and (host, port) == (self.afd_config.host, self.afd_config.port)
-            )
-            if not replacement and (
+            if (
                 recovery.stage != "serving"
                 or recovery.change_id == change_id
                 or self.cam_pg is None
@@ -848,18 +836,13 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             deadline=deadline,
         )
         startup.plan = self.graph_startup.plan
-        if not replacement:
-            startup.previous_epoch = self.graph_startup.session_epoch
-            if online:
-                startup.pause = pause
+        startup.previous_epoch = self.graph_startup.session_epoch
+        if online:
+            startup.pause = pause
         session = self._new_session(startup)
         recovery.candidate_session = session
         try:
-            old_window = (
-                None
-                if replacement
-                else query_hccl_window(self.group_name, self.world_rank)
-            )
+            old_window = query_hccl_window(self.group_name, self.world_rank)
             if not online:
                 logger.info(
                     "AFD retirement change=%s rank=%d epoch=%d stage=prepared",
@@ -873,8 +856,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             name = self._comm_name(group)
             remaining_seconds(deadline)
             window = query_hccl_window(name, self.world_rank)
-            if old_window is not None:
-                ensure_independent_windows(old_window, window)
+            ensure_independent_windows(old_window, window)
             remaining_seconds(deadline)
             if online and isinstance(session, PushCAMSession):
                 session.initialize(f"npu:{self.local_rank}", name, online=True)
@@ -950,6 +932,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             if (
                 recovery.change_id != change_id
                 or recovery.stage != expected
+                or self.cam_pg is None
                 or recovery.prepared is None
             ):
                 raise RuntimeError("No matching CAM candidate")
@@ -962,52 +945,49 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         old_session = self._session
         try:
             if online:
-                previous = None
-                if self.cam_pg is not None:
-                    if (
-                        not old_session.wait_submissions_stopped(deadline)
-                        or self.has_pending_attention
-                    ):
-                        raise RuntimeError("Online CAM session has not drained")
-                    if isinstance(old_session, PullCAMSession):
-                        old_session.validate_retirement()
-                    if recovery.graph:
-                        # Only the executor may reset a drained graph. Keep its
-                        # old window live until every peer confirms this fence.
-                        startup.check_failure()
-                        self._retire_graph(release_graph, deadline)
-                    previous = self.graph_startup.session_epoch
-                    logger.info(
-                        "AFD retirement change=%s rank=%d epoch=%d stage=prepared",
-                        change_id,
-                        self.world_rank,
-                        previous,
-                    )
+                if (
+                    not old_session.wait_submissions_stopped(deadline)
+                    or self.has_pending_attention
+                ):
+                    raise RuntimeError("Online CAM session has not drained")
+                if isinstance(old_session, PullCAMSession):
+                    old_session.validate_retirement()
+                if recovery.graph:
+                    # Only the executor may reset a drained graph. Keep its
+                    # old window live until every peer confirms this fence.
+                    startup.check_failure()
+                    self._retire_graph(release_graph, deadline)
+                previous = self.graph_startup.session_epoch
+                logger.info(
+                    "AFD retirement change=%s rank=%d epoch=%d stage=prepared",
+                    change_id,
+                    self.world_rank,
+                    previous,
+                )
                 startup.confirm_retirement(previous, deadline)
             # No further queries or submissions to the old communicator.
             # Never retry an ambiguous HCCL shutdown, including from close().
-            if self.cam_pg is not None:
-                recovery.stage = "retiring old group"
-                logger.info(
-                    "AFD retirement change=%s rank=%d epoch=%d stage=destroying",
-                    change_id,
-                    self.world_rank,
-                    self.graph_startup.session_epoch,
-                )
-                remaining_seconds(deadline)
-                torch.distributed.destroy_process_group(self.cam_pg)
-                self.cam_pg = None
-                self._initialized = False
-                recovery.stage = "old group retired"
-                remaining_seconds(deadline)
-                recovery.stage = "releasing old session"
-                old_session.release()
-                logger.info(
-                    "AFD retirement change=%s rank=%d epoch=%d stage=released",
-                    change_id,
-                    self.world_rank,
-                    self.graph_startup.session_epoch,
-                )
+            recovery.stage = "retiring old group"
+            logger.info(
+                "AFD retirement change=%s rank=%d epoch=%d stage=destroying",
+                change_id,
+                self.world_rank,
+                self.graph_startup.session_epoch,
+            )
+            remaining_seconds(deadline)
+            torch.distributed.destroy_process_group(self.cam_pg)
+            self.cam_pg = None
+            self._initialized = False
+            recovery.stage = "old group retired"
+            remaining_seconds(deadline)
+            recovery.stage = "releasing old session"
+            old_session.release()
+            logger.info(
+                "AFD retirement change=%s rank=%d epoch=%d stage=released",
+                change_id,
+                self.world_rank,
+                self.graph_startup.session_epoch,
+            )
             self.cam_pg, self.group_name = group, name
             self.graph_startup, self._session = startup, session
             recovery.candidate_pg = recovery.candidate_session = None

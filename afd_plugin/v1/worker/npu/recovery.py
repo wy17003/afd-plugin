@@ -20,6 +20,7 @@ from afd_plugin.connectors.npu.async_cam_runtime.async_cam_session import (
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
     CandidatePlanRejectedError,
 )
+from afd_plugin.v1.fault_tolerance import REJECTED_EPOCH
 from afd_plugin.v1.fault_tolerance.worker_control_channel import RecoverCommand
 from afd_plugin.v1.worker.npu import recovery_streams
 
@@ -27,7 +28,6 @@ if TYPE_CHECKING:
     import torch
     from vllm.v1.outputs import AsyncModelRunnerOutput
 
-    from afd_plugin.connectors.npu.async_cam import CAMAsyncAFDConnector
     from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
         AsyncCAMGraphStartup,
     )
@@ -58,6 +58,22 @@ class RecoveryConnector(Protocol):
 
     def commit_graph_startup(self) -> None: ...
     def ffn_session(self) -> RecoverySession: ...
+
+    def prepare_online_session(
+        self,
+        change_id: str,
+        host: str,
+        port: int,
+        deadline: float,
+        *,
+        pause: bool = False,
+    ) -> int: ...
+
+    def activate_online_session(
+        self, change_id: str, *, release_graph: Callable[[], None] | None = None
+    ) -> bool: ...
+
+    def fail_candidate(self, change_id: str, error: Exception) -> None: ...
 
     def rebuild_session(
         self,
@@ -203,9 +219,7 @@ class AFDRecoveryState:
             self.condition.notify_all()
             candidate = self.candidate
         if candidate is not None:
-            cast("CAMAsyncAFDConnector", self.connector).fail_candidate(
-                candidate[0].change_id, exc
-            )
+            self.connector.fail_candidate(candidate[0].change_id, exc)
 
 
 def bind_afd_recovery(worker: NPUWorker, rank: int) -> AFDRecoveryState:
@@ -257,7 +271,7 @@ def prepare_afd_candidate(
     import torch
 
     state = state_for(worker)
-    connector = cast("CAMAsyncAFDConnector", state.connector)
+    connector = state.connector
     future: Future[tuple[int, int]] = Future()
     with state.condition:
         command.remaining()
@@ -293,7 +307,7 @@ def prepare_afd_candidate(
                     command.change_id, host, port, command.deadline, pause=pause
                 )
             except CandidatePlanRejectedError:
-                epoch = 0  # Reserved for a unanimous pre-PG rejection.
+                epoch = REJECTED_EPOCH
             if not pause:
                 worker.check_afd_execution()
             with state.condition:
@@ -309,7 +323,7 @@ def prepare_afd_candidate(
                     or connector.ffn_session() is not state.session
                 ):
                     raise RuntimeError("Stale AFD candidate result")
-                if epoch == 0:
+                if epoch == REJECTED_EPOCH:
                     state.candidate = None
         except Exception as exc:
             connector.fail_candidate(command.change_id, exc)
@@ -465,11 +479,15 @@ def rebuild_afd_group(
             release_graph = runner.release_afd_graph
         if state.candidate is not None:
             attempt, future = state.candidate
-            if attempt != command or not future.done() or future.result()[1] <= 0:
+            if (
+                attempt != command
+                or not future.done()
+                or future.result()[1] <= REJECTED_EPOCH
+            ):
                 raise RuntimeError("No matching prepared CAM candidate")
-            rebuilt = cast(
-                "CAMAsyncAFDConnector", state.connector
-            ).activate_online_session(change_id, release_graph=release_graph)
+            rebuilt = state.connector.activate_online_session(
+                change_id, release_graph=release_graph
+            )
         else:
             rebuilt = state.connector.rebuild_session(
                 change_id, host, port, deadline, release_graph=release_graph

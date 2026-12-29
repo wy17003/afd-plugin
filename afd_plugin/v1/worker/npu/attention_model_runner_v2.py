@@ -11,7 +11,12 @@ from types import MethodType
 from typing import TYPE_CHECKING
 
 import torch
-from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig
+from vllm.config import (
+    CUDAGraphMode,
+    ParallelConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.forward_context import ForwardContext
 from vllm.sequence import IntermediateTensors
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -582,8 +587,6 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
 
     def recover_afd_graph(self) -> None:
         # Recovery runs as an executor utility, outside model initialization.
-        from vllm.config import set_current_vllm_config
-
         manager = self.cudagraph_manager
         draft = self._draft_graph_manager()
         if manager.graphs or (draft is not None and draft.graphs):
@@ -603,8 +606,6 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
 
     def verify_afd_graph(self) -> None:
         """A real native decode dispatch, never a bare replay or eager probe."""
-        from vllm.config import set_current_vllm_config
-
         manager = self.cudagraph_manager
         expected = set(manager._capture_descs[CUDAGraphMode.FULL])
         if not expected or manager.graphs.keys() != expected:

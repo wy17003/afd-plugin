@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Literal
 from uuid import UUID
 
 from afd_plugin.config import AFDConfig, validate_recovery_config
-from afd_plugin.v1.fault_tolerance import RECOVER
+from afd_plugin.v1.fault_tolerance import RECOVER, REJECTED_EPOCH
 from afd_plugin.v1.fault_tolerance.replacement import ReplacementBudget
 from afd_plugin.v1.fault_tolerance.topology import (
     AttentionTarget,
@@ -279,7 +279,7 @@ class AFDTopologyManager:
                             change.pause,
                         )
                         epoch = self._consensus("afd_prepare_candidate", replies, int)
-                        if epoch < 0:
+                        if epoch < REJECTED_EPOCH:
                             raise RuntimeError("Invalid candidate epoch")
                     except Exception:
                         # Some peers may already be cancelling. Do not leave an
@@ -287,7 +287,7 @@ class AFDTopologyManager:
                         if self._accepting and self._clock() < self._deadline:
                             await self._stop_execution(change_id)
                         raise
-                    if epoch == 0:
+                    if epoch == REJECTED_EPOCH:
                         self._changes[change_id] = replace(
                             change,
                             status="failed",
