@@ -52,6 +52,31 @@ unit-test suite. The three 910C dispatcher modules share the optional
 `ascend_ops_runtime` fixture in `conftest.py`; requesting it loads the compiled
 extension, while collection and host-only tests stay independent of torch-npu.
 
+## Temporary A3 recovery review
+
+On the original A3 host, run [the launcher](run_step22_review.sh) from a
+clean checkout with DIEs 8–15 free. It verifies the pinned image, native
+tree and reviewed Python trees, then extracts the committed sources into a
+disposable container. The original image supplies the W4A8 preflight and
+native libraries. No rebuild or production instrumentation is needed.
+
+```bash
+bash tests/npu/run_step22_review.sh all
+```
+
+The [review driver](step22_review.py) reuses the [eager service case](../e2e/README.md#async-cam-service-recovery-local-a3).
+TP1 starts only F0 with MP. The initial online request must return 409 and
+leave no change. Replace F0 with UniProc under default pause, then replace A1
+online and F1 under default pause in the same deployment. TP2 runs the
+original paired replacement. Each round checks survivor order in `order.json`,
+identities and cold outputs. Online A0 must serve a matching request while
+pending; interrupted streams must abort and terminate.
+
+Each invocation creates a new directory and archive under `afd-results/`.
+Require exit code 0, `check/run.json` with `acceptance_passed=true`, all
+selected rounds complete and no forced cleanup. Stop on first failure.
+Use `tp1` (six DIEs) or `tp2` (eight) to repeat only the affected deployment.
+
 ## Runtime contract checks
 
 Use the pinned [Ascend stack](../../docs/installation.md#ascend-npu-installation).
