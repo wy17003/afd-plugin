@@ -5,6 +5,8 @@ Device tests run outside CI; CPU harness checks also
 run in the PR and merge unit-test jobs. Each entry states whether it needs a
 device, a multi-rank launch, or only a host Python environment.
 
+Temporary integrated A3 checks: [A3 recovery regression](recovery_a3/README.md).
+
 | File | Needs | Purpose |
 | --- | --- | --- |
 | `afd_async_precision.py` | torchrun, 2 or 4 ranks | Independent dispatch and weighted-combine reference |
