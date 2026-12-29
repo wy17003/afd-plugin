@@ -57,7 +57,7 @@ class Worker:
     def rebuild_afd_group(self, *args):
         self.rebuilds.append(args)
         self.afd_generation += 1
-        return 1
+        return 1, False
 
     def verify_afd_replacement(self, *args):
         return 1
@@ -169,7 +169,7 @@ def test_progress_is_independent_and_rebuild_waits_for_the_main_loop(engine):
     assert engine.kv_replies == [kv]
     assert engine.afd_barrier(*args) == 1
 
-    assert engine.afd_rebuild(*args, "store", 12502) == 1
+    assert engine.afd_rebuild(*args, "store", 12502) == (1, False)
     with pytest.raises(RuntimeError, match="not prepared"):
         engine.afd_rebuild(*args, "store", 12502)
     assert worker.rebuilds == [(str(CHANGE), 0, "store", 12502, deadline)]
@@ -194,9 +194,12 @@ def test_failed_queued_execute_blocks_rebuild_even_if_sampling_returns_none(engi
         engine.afd_barrier(str(CHANGE), 0, deadline)
 
 
-@pytest.mark.parametrize("replies", [[0, 1], [0], [1, 1], [False, 1]])
+@pytest.mark.parametrize(
+    ("replies", "online"),
+    [([0, 1], True), ([0, 1], False), ([0], True), ([1, 1], True), ([False, 1], True)],
+)
 def test_tp_fence_orders_both_executor_rpcs_and_requires_every_rank(
-    engine, monkeypatch, replies
+    engine, monkeypatch, replies, online
 ):
     wire = []
 
@@ -208,6 +211,8 @@ def test_tp_fence_orders_both_executor_rpcs_and_requires_every_rank(
 
     def broadcast(method, args, timeout):
         wire.append((method, args))
+        if method == "rebuild_afd_group":
+            return [(0, True), (1, online)]
         return replies
 
     monkeypatch.setattr(
@@ -234,7 +239,13 @@ def test_tp_fence_orders_both_executor_rpcs_and_requires_every_rank(
             sentinel.rebuild(*args, "store", 12502)
         return
     assert sentinel.barrier(*args) == 1
-    assert sentinel.rebuild(*args, "store", 12502) == 1
+    if not online:
+        with pytest.raises(RuntimeError, match="inconsistent AFD worker"):
+            sentinel.rebuild(*args, "store", 12502)
+        with pytest.raises(RuntimeError, match="not ready"):
+            sentinel.resume(*args)
+        return
+    assert sentinel.rebuild(*args, "store", 12502) == (1, True)
     assert wire == [
         ("finish_afd_execution", args),
         ("rebuild_afd_group", (*args[:2], "store", 12502, args[-1])),

@@ -158,11 +158,26 @@ async def test_conflicts_leave_admission_open(manager, fields):
     assert manager.get_change(CHANGE) is None
 
 
-async def test_replacement_can_survive_the_next_change(core, replacement_service):
-    config = parse_afd_config(replacement_service())
-    manager = await AFDTopologyManager.connect(config, 2, core)
+@pytest.mark.parametrize("pause", [True, False])
+async def test_survivor_and_replacement_use_new_group_capability(
+    core, replacement_service, pause
+):
+    survivor = await AFDTopologyManager.connect(
+        parse_afd_config(service_config()), 2, core
+    )
+    # Replacing the only MP service with UniProc enables online preparation.
+    core.online = True
     core.release.set()
+    survivor.on_topology(target())
     await core.finished.wait()
+    assert survivor.get_change(CHANGE).status == "ready"
+
+    config = parse_afd_config(replacement_service())
+    new_core = PausedClient()
+    new_core.online = True
+    new_core.release.set()
+    manager = await AFDTopologyManager.connect(config, 2, new_core)
+    await new_core.finished.wait()
     assignment = {
         "host": "a0",
         "port": 12502,
@@ -172,12 +187,39 @@ async def test_replacement_can_survive_the_next_change(core, replacement_service
     }
     startup = TargetTopology(change_id=CHANGE, target=FFNTarget(**assignment))
     assert manager.on_topology(startup).status == "ready"
-    core.finished.clear()
     assignment["port"] = 12503
-    manager.on_topology(TargetTopology(change_id=NEXT, target=FFNTarget(**assignment)))
+    for service, client, local in (
+        (survivor, core, target(port=12503).target),
+        (manager, new_core, FFNTarget(**assignment)),
+    ):
+        client.finished.clear()
+        client.messages.clear()
+        service.on_topology(TargetTopology(change_id=NEXT, target=local, pause=pause))
+        await client.finished.wait()
+        assert service.get_change(NEXT).status == "ready"
+        assert service.accepting_requests
+        expected = [
+            "handle_fault_tolerance",
+            "afd_barrier",
+            "afd_rebuild",
+            "afd_resume",
+        ]
+        expected.insert(2 if pause else 0, "afd_prepare_candidate")
+        assert [m[0] for m in client.messages] == expected
+
+
+@pytest.mark.parametrize("capability", [False, 1])
+async def test_inconsistent_rebuilt_capability_never_resumes(capability):
+    core = PausedClient(fail_at="afd_rebuild", failure=[(0, True), (1, capability)])
+    manager = await AFDTopologyManager.connect(
+        parse_afd_config(service_config()), 2, core
+    )
+    core.release.set()
+    manager.on_topology(target())
     await core.finished.wait()
-    assert manager.get_change(NEXT).status == "ready"
-    assert manager.accepting_requests
+    assert manager.get_change(CHANGE).status == "failed"
+    assert not manager.accepting_requests
+    assert core.messages[-1][0] == "afd_rebuild"
 
 
 @pytest.mark.parametrize(

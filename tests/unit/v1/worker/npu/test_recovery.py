@@ -273,7 +273,7 @@ def test_candidate_build_keeps_old_model_runnable(workers, command):
             release.set()
     assert future.result(WAIT) == (RANK, 42)
     prepare(worker, command)
-    assert rebuild(worker, command) == RANK
+    assert rebuild(worker, command) == (RANK, True)
     assert worker.afd_generation == 1
 
 
@@ -298,7 +298,7 @@ def test_worker_can_replace_rejected_candidate_under_new_id(workers, command, pa
     )
     if not pause:
         prepare(worker, retry)
-    assert rebuild(worker, retry) == RANK
+    assert rebuild(worker, retry) == (RANK, True)
     assert worker.afd_generation == 1
 
 
@@ -320,7 +320,7 @@ def test_concurrent_workers_do_not_share_locks_or_consume_prepared_twice(
             with pytest.raises(RuntimeError, match="PREPARED"):
                 rebuild(one, command)
             pool.submit(prepare, two, command).result(WAIT)
-            assert rebuild(two, command) == RANK
+            assert rebuild(two, command) == (RANK, True)
         finally:
             release.set()
         first.result(WAIT)
@@ -411,7 +411,7 @@ def test_attention_cancels_between_forward_and_sampling_and_rejects_late_output(
         SimpleNamespace(num_scheduled_tokens={"queued": 1})
     ).req_ids == ["queued"]
     assert worker.sample_tokens(None).req_ids == ["queued"]
-    assert rebuild(worker, command) == RANK
+    assert rebuild(worker, command) == (RANK, True)
     assert runner.execute_model_state is None
     assert not runner.req_states.req_id_to_index
     assert worker.sample_tokens(None).result == "fresh"
@@ -450,7 +450,7 @@ def test_graph_drain_precedes_retirement_and_replay_precedes_probe(
     assert worker.finish_afd_execution(command.change_id, 0, command.deadline) == rank
     if pause is True:
         candidate()
-    assert rebuild(worker, command) == rank
+    assert rebuild(worker, command) == (rank, True)
     assert [e[0] if isinstance(e, tuple) else e for e in events] == [
         "fence",
         "accepted",
@@ -523,7 +523,7 @@ def test_cancel_preserves_paired_execution_until_ordered_finish(
     assert events[-1] == "sync"
     with pytest.raises(RuntimeError, match="matching cancellation"):
         worker.finish_afd_execution(*args)
-    assert rebuild(worker, command) == reply
+    assert rebuild(worker, command) == (reply, True)
     assert worker.sample_tokens(None).sampled_token_ids == [[7]]
 
 
@@ -569,7 +569,7 @@ def test_lazy_async_batches_discard_old_copies_and_preserve_request_ids(
     prepare(worker, command)
     assert outputs[0].get_output().req_ids == ["one"]
     assert worker.finish_afd_execution(command.change_id, 0, command.deadline) == RANK
-    assert rebuild(worker, command) == RANK
+    assert rebuild(worker, command) == (RANK, True)
     late = outputs[1].get_output()
     assert late.req_ids == ["two"] and late.kv_connector_output == "complete"
 
@@ -631,7 +631,7 @@ def test_receiver_exits_without_close_then_restarts_once_on_new_session(
             "idle",
             "sync",
         ]
-        assert rebuild(worker, command) == RANK
+        assert rebuild(worker, command) == (RANK, True)
         assert connector.session is not old and connector.session.entered.wait(WAIT)
         with pytest.raises(RuntimeError, match="PREPARED"):
             rebuild(worker, command)
@@ -988,7 +988,7 @@ def test_unclaimed_output_does_not_wait_on_a_retired_copy_event(workers, command
     worker.execute_model(SimpleNamespace(num_scheduled_tokens={"old": 1}))
     pending = worker.sample_tokens(None)
     prepare(worker, command)
-    assert rebuild(worker, command) == RANK
+    assert rebuild(worker, command) == (RANK, True)
     worker.execute_model(SimpleNamespace(num_scheduled_tokens={"fresh": 1}))
     assert pending.get_output().req_ids == ["old"]
 

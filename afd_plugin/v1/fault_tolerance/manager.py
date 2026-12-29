@@ -219,17 +219,22 @@ class AFDTopologyManager:
         self._check_ranks(method, [r[0] for r in replies])
         return replies[0][1]
 
-    async def _call_all(
+    async def _request_all(
         self, method: str, *args: str | float | FaultToleranceRequest
-    ) -> None:
-        ranks = await self._client.call_utility_all_async(method, *args)
+    ) -> list:
+        replies = await self._client.call_utility_all_async(method, *args)
         # A late acknowledgement must not advance an expired round to resume.
         if self._clock() >= self._deadline or (
             self._current is not None
             and self._changes[self._current].status != "pending"
         ):
             raise TimeoutError
-        self._check_ranks(method, ranks)
+        return replies
+
+    async def _call_all(
+        self, method: str, *args: str | float | FaultToleranceRequest
+    ) -> None:
+        self._check_ranks(method, await self._request_all(method, *args))
 
     async def _stop_execution(self, change_id: UUID) -> None:
         # Load vLLM only inside the engine frontend.
@@ -266,7 +271,7 @@ class AFDTopologyManager:
                     change = replace(change, phase="candidate")
                     self._changes[change_id] = change
                     try:
-                        replies = await self._client.call_utility_all_async(
+                        replies = await self._request_all(
                             "afd_prepare_candidate",
                             *args,
                             store.host,
@@ -282,11 +287,6 @@ class AFDTopologyManager:
                         if self._accepting and self._clock() < self._deadline:
                             await self._stop_execution(change_id)
                         raise
-                    if (
-                        self._clock() >= self._deadline
-                        or self._changes[change_id].status != "pending"
-                    ):
-                        raise TimeoutError
                     if epoch == 0:
                         self._changes[change_id] = replace(
                             change,
@@ -302,8 +302,14 @@ class AFDTopologyManager:
                         await self._stop_execution(change_id)
                 change = replace(change, phase="rebuild")
                 self._changes[change_id] = change
-                await self._call_all("afd_rebuild", *args, store.host, store.port)
+                # A replacement can change the negotiated capability. Check it
+                # before resuming any engine, then use it for the next round.
+                replies = await self._request_all(
+                    "afd_rebuild", *args, store.host, store.port
+                )
+                online = self._consensus("afd_rebuild", replies, bool)
                 await self._call_all("afd_resume", *args)
+                self._online = online is True
                 self._generation += 1
         except TimeoutError:
             change = replace(change, status="failed", error="recovery deadline expired")

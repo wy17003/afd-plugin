@@ -438,7 +438,7 @@ def rebuild_afd_group(
     host: str,
     port: int,
     deadline: float,
-) -> int:
+) -> tuple[int, bool]:
     state = state_for(worker)
     command = RecoverCommand(change_id, generation, state.rank, deadline)
     with state.condition:
@@ -495,7 +495,7 @@ def rebuild_afd_group(
                 "AFDNPUAttentionModelRunnerV2", worker.model_runner
             ).recover_afd_graph()
         _verify(worker, state, command)
-        return state.reply_rank
+        return state.reply_rank, state.connector.graph_startup.online_capable
 
 
 @contextmanager

@@ -110,7 +110,7 @@ class UtilityClient:
             if isinstance(self.failure, BaseException):
                 raise self.failure
             return self.failure
-        if method == "afd_recovery_rank":
+        if method in ("afd_recovery_rank", "afd_rebuild"):
             return [(rank, self.online) for rank in self.engine_ranks_managed]
         if method == "afd_prepare_candidate":
             return [(rank, self.epoch) for rank in self.engine_ranks_managed]
