@@ -266,9 +266,13 @@ class Services:
         save(path / "processes.json", result)
         return result
 
-    async def answers(self, client: httpx.AsyncClient, path: Path) -> dict:
+    async def answers(
+        self, client: httpx.AsyncClient, path: Path, *, only: str | None = None
+    ) -> dict:
         results = {}
         for name, slot in self.slots.items():
+            if only is not None and name != only:
+                continue
             (await client.get(self.url(name, "/health"))).raise_for_status()
             if not slot.attention:
                 continue
@@ -335,6 +339,8 @@ class Services:
                         break
                     for choice in json.loads(line[6:])["choices"]:
                         if choice.get("token_ids") or choice.get("text"):
+                            if reason == "abort":
+                                raise AssertionError(f"{name}: output after abort")
                             first.set()
                         reason = choice.get("finish_reason") or reason
         raise AssertionError(f"{name}: expected abort and [DONE], got {reason}")
@@ -366,7 +372,7 @@ class Services:
         }
         if (await client.post(endpoint, json=conflict)).status_code != 409:
             raise AssertionError(f"{name} accepted conflicting assignment")
-        if self.slots[name].attention:
+        if self.slots[name].attention and payload.get("pause", True):
             require(
                 await client.post(self.url(name, "/v1/completions"), json=REQUEST),
                 503,
@@ -409,6 +415,8 @@ class Services:
         path: Path,
         port: int,
         streaming: bool,
+        *,
+        online_baseline: dict | None = None,
     ) -> dict:
         path.mkdir()
         change = str(uuid4())
@@ -419,6 +427,9 @@ class Services:
             }
             for name, slot in self.slots.items()
         }
+        if online_baseline is not None:
+            for name in self.processes.keys() - set(victims):
+                targets[name]["pause"] = False
         save(path / "targets.json", targets)
         save(path / "before.json", before)
         with socket.socket() as check:
@@ -426,7 +437,7 @@ class Services:
             check.bind((self.env.afd_host, port))
         streams: list[asyncio.Task[None]] = []
         try:
-            if streaming:
+            if streaming or online_baseline is not None:
                 concurrency = (
                     4 if self.profile.dbo or self.profile.async_scheduling else 1
                 )
@@ -457,10 +468,27 @@ class Services:
             await asyncio.gather(
                 *(self.notify(client, n, targets[n], deadline) for n in survivors)
             )
-            print(f"Survivors paused: {survivors}; starting replacements", flush=True)
+            print(f"Survivors notified: {survivors}; starting replacements", flush=True)
             self.start(victims, path, port, change)
+            if online_baseline is not None:
+                # A new request after notification cannot be a buffered SSE
+                # token. The old stream must still be live at its completion.
+                pending = path / "pending"
+                pending.mkdir()
+                if await self.answers(client, pending, only="A0") != online_baseline:
+                    raise AssertionError("A0 output changed during online preparation")
+                status = await client.get(self.url("A0", f"/afd/changes/{change}"))
+                save(pending / "status.json", status.json())
+                require(status, 200, {"change_id": change, "status": "pending"})
+                if any(task.done() for task in streams):
+                    raise AssertionError("Old stream ended during online preparation")
             if streams:
-                await asyncio.wait_for(asyncio.gather(*streams), STREAM_TIMEOUT)
+                timeout = (
+                    deadline - time.monotonic()
+                    if online_baseline is not None
+                    else STREAM_TIMEOUT
+                )
+                await asyncio.wait_for(asyncio.gather(*streams), timeout)
             after = await self.ready(client, path, deadline, change)
             elapsed = time.monotonic() - started
             save(path / "elapsed.json", {"seconds": elapsed})
