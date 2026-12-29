@@ -11,7 +11,6 @@ from dataclasses import dataclass, field
 from threading import Condition, Event, Thread
 from typing import TYPE_CHECKING, Protocol, TypeAlias, cast, runtime_checkable
 
-from afd_plugin.config import ordered_attention_finish
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_session import (
     CAMReceiverStoppedError,
     PullCAMSession,
@@ -23,6 +22,7 @@ from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
 from afd_plugin.v1.fault_tolerance import REJECTED_EPOCH
 from afd_plugin.v1.fault_tolerance.worker_control_channel import RecoverCommand
 from afd_plugin.v1.worker.npu import recovery_streams
+from afd_plugin.validation import ordered_attention_finish
 
 if TYPE_CHECKING:
     import torch

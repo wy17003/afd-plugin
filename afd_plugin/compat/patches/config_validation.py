@@ -20,7 +20,7 @@ import vllm.engine.arg_utils as arg_utils_module
 from afd_plugin.compat.vllm import (
     is_target_vllm_compatible as _is_target_vllm_compatible,
 )
-from afd_plugin.config import parse_optional_afd_config
+from afd_plugin.config import AFDConfig, parse_optional_afd_config
 from afd_plugin.validation import (
     afd_worker_qualname_for_platform_default,
     validate_afd_world_size,
@@ -107,8 +107,8 @@ def create_engine_config(
                 "AFD rank offsets require a frontend owning native DP ranks starting at 0"
             )
         validate_afd_world_size(config, afd)
-    if worker_cls_was_auto:
-        _select_afd_worker_for_auto(config)
+    if worker_cls_was_auto and afd is not None:
+        _select_afd_worker_for_auto(config, afd)
     # Preserve the actual backend before serializing the child config.
     if is_afd_npu:
         from afd_plugin.compat.npu import fix_all2all_backend_for_afd
@@ -196,11 +196,7 @@ def _uses_auto_worker_value(worker_cls: str | type[Any]) -> bool:
     return isinstance(worker_cls, str) and worker_cls.strip() == "auto"
 
 
-def _select_afd_worker_for_auto(vllm_config: VllmConfig) -> None:
-    afd_config = parse_optional_afd_config(vllm_config)
-    if afd_config is None:
-        return
-
+def _select_afd_worker_for_auto(vllm_config: VllmConfig, afd_config: AFDConfig) -> None:
     from vllm.platforms import current_platform
 
     platform_worker_qualname = vllm_config.parallel_config.worker_cls

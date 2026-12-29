@@ -15,12 +15,13 @@ from starlette.datastructures import State
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from afd_plugin.config import parse_optional_afd_config, validate_recovery_runtime
+from afd_plugin.config import parse_optional_afd_config
 from afd_plugin.v1.fault_tolerance.manager import (
     AFDTopologyManager,
     TopologyConflictError,
 )
 from afd_plugin.v1.fault_tolerance.topology import TargetTopology
+from afd_plugin.validation import validate_recovery_runtime
 
 if TYPE_CHECKING:
     from vllm.engine.protocol import EngineClient

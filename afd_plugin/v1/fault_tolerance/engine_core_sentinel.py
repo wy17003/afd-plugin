@@ -23,13 +23,13 @@ from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 from vllm.v1.serial_utils import UtilityResult
 
-from afd_plugin.config import ordered_attention_finish
 from afd_plugin.v1.fault_tolerance import RECOVER
 from afd_plugin.v1.fault_tolerance.attention_output_queue import AFDAttentionOutputQueue
 from afd_plugin.v1.fault_tolerance.worker_control_channel import (
     AFDWorkerControlChannel,
     RecoverCommand,
 )
+from afd_plugin.validation import ordered_attention_finish
 
 if TYPE_CHECKING:
     from vllm.v1.engine.core import EngineCoreProc

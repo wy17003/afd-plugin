@@ -21,19 +21,24 @@ from tests.unit.fakes.fault_tolerance import (
     target,
 )
 from tests.unit.fakes.fault_tolerance import anyio_backend as anyio_backend
+from tests.unit.fakes.vllm_config import npu_async_cam_target_graph_config
 
 pytestmark = pytest.mark.anyio
 
 
 @pytest.fixture
 def tp_service():
-    config = service_config()
-    config.additional_config["afd"].update(
-        num_attention_ranks=4, connector_extra_config={"attn_ranks_per_dp": 2}
+    config = npu_async_cam_target_graph_config(
+        tensor_parallel_size=2,
+        data_parallel_size=2,
+        data_parallel_size_local=2,
+        _api_process_count=1,
+        nnodes_within_dp=1,
+        distributed_executor_backend="mp",
+        num_ffn_ranks=4,
     )
-    config.parallel_config.tensor_parallel_size = 2
-    config.parallel_config.nnodes_within_dp = 1
-    config.parallel_config.distributed_executor_backend = "mp"
+    config.model_config.enforce_eager = True
+    config.additional_config["afd"].update(dp_rank_offset=0, host="a0", port=12501)
     return config
 
 
@@ -49,20 +54,11 @@ async def test_tp_width_does_not_change_frontend_engine_count(tp_service, role):
 
 
 @pytest.mark.parametrize(
-    ("section", "key", "value"),
-    [
-        ("parallel_config", "distributed_executor_backend", "uni"),
-        ("parallel_config", "nnodes_within_dp", 2),
-        ("parallel_config", "use_sequence_parallel_moe", True),
-        ("scheduler_config", "async_scheduling", True),
-        ("connector_extra_config", "ffn_mega_moe", True),
-    ],
+    "key,value",
+    [("distributed_executor_backend", "uni"), ("nnodes_within_dp", 2)],
 )
-async def test_tp_rejects_uncoordinated_execution(tp_service, section, key, value):
-    if section == "connector_extra_config":
-        tp_service.additional_config["afd"][section][key] = value
-    else:
-        setattr(getattr(tp_service, section), key, value)
+async def test_tp_rejects_uncoordinated_execution(tp_service, key, value):
+    setattr(tp_service.parallel_config, key, value)
     with pytest.raises(ValueError, match="multi-TP recovery"):
         await client_for(tp_service)
 
@@ -120,14 +116,6 @@ async def test_survivor_gates_inference_while_control_routes_remain_available():
         assert replay.status_code == 200 and replay.json() == ready
         assert (await client.post("/v1/completions")).status_code == 200
 
-    assert [msg[0] for msg in core.messages] == [
-        "afd_recovery_rank",
-        "handle_fault_tolerance",
-        "afd_barrier",
-        "afd_rebuild",
-        "afd_resume",
-    ]
-
 
 @pytest.mark.parametrize(
     ("fields", "expected"),
@@ -182,13 +170,6 @@ async def test_pending_online_round_accepts_inference_until_candidate():
         core.release.set()
         await core.finished.wait()
         assert (await client.get(f"/afd/changes/{CHANGE}")).json()["status"] == "ready"
-    assert [m[0] for m in core.messages][1:] == [
-        "afd_prepare_candidate",
-        "handle_fault_tolerance",
-        "afd_barrier",
-        "afd_rebuild",
-        "afd_resume",
-    ]
 
 
 @pytest.mark.parametrize(

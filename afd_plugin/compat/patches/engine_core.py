@@ -33,8 +33,8 @@ from afd_plugin.config import (
     AFDConfig,
     parse_optional_afd_config,
     validate_recovery_config,
-    validate_recovery_runtime,
 )
+from afd_plugin.validation import validate_recovery_runtime
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig

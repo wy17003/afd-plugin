@@ -32,9 +32,7 @@ from vllm.logger import init_logger
 from afd_plugin.compat.npu.ops import ensure_push_graph_recovery_available
 from afd_plugin.config import (
     AFDConfig,
-    recovery_attention_features,
     validate_recovery_config,
-    validate_recovery_runtime,
 )
 from afd_plugin.config_utils import (
     coerce_extra_bool,
@@ -74,7 +72,12 @@ from afd_plugin.distributed import (
     init_afd_process_group,
 )
 from afd_plugin.v1.fault_tolerance.replacement import ReplacementBudget
-from afd_plugin.validation import CAM_MAX_SOURCE_ROWS, cam_receive_capacity
+from afd_plugin.validation import (
+    CAM_MAX_SOURCE_ROWS,
+    cam_receive_capacity,
+    recovery_attention_features,
+    validate_recovery_runtime,
+)
 
 if TYPE_CHECKING:
     from torch.distributed import Store
