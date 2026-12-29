@@ -455,7 +455,7 @@ def test_online_candidate_waits_for_old_writers_before_activation(push_world):
         (1, 3, True, None, [], True, False),
     ],
 )
-def test_replacement_joins_candidate_in_normal_startup(  # long-test: one concurrent startup, retirement and probe handshake
+def test_replacement_joins_via_startup(  # long-test: concurrent cutover handshake
     monkeypatch, cam, tp, victim, pause, graph_role, released, mega, dspark
 ):
     draft = "draft_graph" if graph_role in ("attention", "both") else "draft"

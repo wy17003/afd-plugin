@@ -420,7 +420,7 @@ class Services:
     ) -> dict:
         path.mkdir()
         change = str(uuid4())
-        targets = {
+        targets: dict[str, dict] = {
             name: {
                 "change_id": change,
                 "target": self.profile.target(slot, self.env.afd_host, port),
