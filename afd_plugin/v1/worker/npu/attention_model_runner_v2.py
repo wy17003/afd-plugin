@@ -584,6 +584,15 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
             set_current_vllm_config(self.vllm_config),
             torch.npu.stream(self.main_stream),
         ):
+            # torch_npu keeps stale C++ block references in the shared
+            # graph pool after resetting DSpark graphs, so recapturing
+            # into that pool trips NPUCachingAllocator use_count > 0.
+            # Retire the poisoned pool and recapture into a fresh one;
+            # the retired pool stays allocated until process exit.
+            fresh_pool = torch.npu.graph_pool_handle()
+            self.cudagraph_manager.pool = fresh_pool
+            if draft is not None:
+                draft.pool = fresh_pool
             self.capture_model(profile_only=False)
 
     def verify_afd_graph(self) -> None:
