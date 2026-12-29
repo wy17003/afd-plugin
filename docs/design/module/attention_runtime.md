@@ -348,9 +348,10 @@ remaining MRV2 request slots before the next session starts. A cleanup-only
 batch may have been fenced before reaching the model runner.
 DBO keeps receive hooks and stage-local FIFOs through the native thread join.
 SP keeps the model-owned shard, padding and final TP gather; the CAM
-boundary never adds a gather for those rows. Draft proposals finish inside
-sampling; old input references, token-copy events and draft output storage
-are retired before reuse.
+boundary never adds a gather for those rows. Draft proposals run during sampling. TP1 MegaPull can interrupt a proposal
+without skipping a collective; its error path fences the caller's output
+copy. Both transports discard draft tokens read across cancellation and
+retire old input references, copy events and output storage before reuse.
 
 After device synchronization, the executor resets each old FULL graph and
 releases the graph table and captured outputs. It retains the MRV2 manager,
@@ -359,15 +360,13 @@ not an owning reference. After the last native graph resets, the allocator
 can still track outstanding allocations under a retired ID. Before recapture
 the runner gives the target and any graphed draft one fresh, shared NPU pool
 handle. It does not replace the platform global pool or clear allocator caches.
-With the new FFN receivers live it runs native capture again without repeating
-model loading or memory profiling.
-Only graph Attention verifies the complete descriptor set and dispatches
-a uniform dummy decode through the normal metadata and replay hooks. Eager
-fallback or non-finite hidden states fail verification. Replay descriptors
-are recorded only during this check. Eager Attention still participates in
-FULL FFN warmup and the final CAM probe. For DSpark the same native capture
-also rebuilds the draft query graph table when enabled. A uniform decode
-uses whole speculative queries and verifies both replay paths independently.
+After [CAM installation](connector_contracts.md#rebuild-and-verification),
+native capture reuses weights and memory planning. Graph Attention checks
+the complete descriptor set and dispatches a uniform dummy decode through
+the normal metadata and replay hooks. DSpark uses whole speculative queries
+and verifies target and any graphed draft independently. Replay descriptors
+are recorded only during this check. Eager fallback or non-finite hidden
+states fail verification.
 
 Initialization fails early for a missing or role-mismatched AFD config, an
 unsupported connector/feature combination, an implicit or incorrect worker

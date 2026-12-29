@@ -80,40 +80,31 @@ transport and topology semantics.
 ## NPU worker recovery
 
 The [worker control channel](plugin_boundary.md#engine-recovery-control)
-binds a separate [recovery state](../../../afd_plugin/v1/worker/npu/recovery.py)
-to each explicitly enabled Async CAM worker before serving. Binding checks the
-local DP rank, session and connector capabilities, and direct device launch.
-The [Async CAM connector](connector_contracts.md#cam-session-recovery) implements
-the host contract. The [native Push receivers](../npu/cam_async_routed_ops.md#push-receive-cancellation)
-check cancellation after an unsuccessful scan. All vector cores reach the
-same barrier even when some skip their rows. The
+binds [recovery state](../../../afd_plugin/v1/worker/npu/recovery.py) to each
+opted-in Worker. It validates the local DP rank and the private cancellation,
+candidate, activation and verification protocols. The [Async CAM connector](connector_contracts.md#cam-session-recovery)
+owns window negotiation, graph retirement ordering and verification. The
 [stream adapter](../../../afd_plugin/v1/worker/npu/recovery_streams.py)
 requires `torch_npu.npu.get_task_queue_enable()` to return zero. An enabled
 host queue could post old operations after a stream abort. Recovery leaves
 this setting unchanged.
 
-The worker calls `session.stop_submitting()` before
-acknowledging acceptance. It rechecks the deadline before cancellation. A delayed control thread
-cannot issue a late copy or report preparation after expiry.
-The session's `issue_cancel_copy()` starts an
-asynchronous write and returns its dedicated stream.
+A candidate Future is separate from the execution fence. Before cancellation,
+DBO hooks, SP shards and queued async outputs use the active session.
+The Worker stops submissions before acknowledging acceptance and checks
+the deadline before issuing the cancel copy on its dedicated stream.
 
-On plain synchronous eager TP1, Prepare also fences model execution, aborts each distinct busy or
-unconfirmed execution stream except the cancellation stream and finishes
-inline. Attention using graphs, TP, DBO, asynchronous scheduling or DSpark
-uses ordered finish. On Push, Prepare leaves already broadcast
-model work runnable, even when cancellation fails locally. It never aborts
-execution or HCCL streams. Only the ordered `finish_afd_execution` RPC
-fences the Worker. DBO threads join in the native forward; a pending receive
-after this fence fails preparation. No control thread issues a compensating collective.
+- Plain synchronous eager TP1 fences model execution and aborts distinct
+  busy or unconfirmed execution streams, never the cancellation stream.
+- Attention with TP, graphs, DBO, async scheduling, SP or DSpark finishes
+  in executor order, including eager fallback. Already broadcast steps
+  follow the native collective sequence even on local cancellation failure.
+  Only `finish_afd_execution` fences the Worker. DBO threads join in forward;
+  an unmatched ordered Push receive fails preparation. The control thread
+  never issues a compensating collective.
+- Graph receivers drain the submitted replay prefix. A MegaPull TP2 receiver
+  finishes any selected source. Neither path aborts streams.
 
-Graph workers never abort streams. FFN fences each replay, drains the admitted
-prefix of its batch and joins the receiver before reporting preparation.
-A graph-capable Attention step follows the ordered path even on native eager
-fallback. The worker supplies a local graph release callback inside rebuild.
-For a prepared candidate the connector invokes it after the execution fence,
-before the existing quiescence vote. Immediate-only profiles release after
-window validation and before candidate publication.
 When either role uses graphs, a new-session watcher on both roles can
 cancel blocked CAM waits on shared failure or timeout;
 it never releases resources. It exits before successful admission.
@@ -124,35 +115,17 @@ under the same local lock used to record receiver failures. Only then can the
 connector admit normal close or another rebuild and the Worker return success.
 This is a local commit, not an atomic cluster-wide transition.
 
-Both paths wait for producers to leave, require
-`session.wait_submissions_stopped(deadline)` to return true and recheck
-direct launch. After [Attention output waits](attention_runtime.md#failure-and-cleanup-behavior)
-or the [FFN receiver](ffn_runtime.md#failure-propagation-and-shutdown) exit,
-the worker synchronizes its device once. Preparation remains invalid until
-the original deadline, command, generation and session have been checked
-again. Blocking operations run outside the per-worker condition.
+All paths wait for producers and submissions to stop, recheck direct launch
+and wait for [Attention output copies](attention_runtime.md#failure-and-cleanup-behavior)
+or [FFN receiver exit](ffn_runtime.md#failure-propagation-and-shutdown).
+Only after device synchronization can the Worker discard cancelled eager
+records, including a Pull publication interrupted before Combine. It
+rechecks the deadline, command, generation and session before reporting
+preparation. Blocking work stays outside the Worker condition.
 
-On eligible Push or synchronous W4A8 Pull (Attention TP1 uni or TP2 mp),
-the Worker owns one candidate Future separate
-from the execution fence. Preparation can precede or follow cancellation.
-Until cancellation, DBO hooks, SP shards and queued async outputs continue
-to use the active session. Every local TP worker contributes its candidate
-result before its engine votes; all local DP engines agree before cutover.
-Only after local execution and device synchronization may the worker discard
-unpaired cancelled eager records, including a Pull publication interrupted
-before Combine. Ordered Push still rejects unpaired receives. Eager TP1
-Pull with DSpark can interrupt an in-flight proposal without skipping a
-TP collective. Only matching session cancellation is expected. The draft
-scope fences the caller's outstanding output copy before unwinding; the
-ordered finish retains a cancelled publication through device synchronization.
-Draft token reads racing cancellation are discarded on both transports.
-A rebuild consumes preparation before calling `activate_online_session`
-for a matching candidate or `rebuild_session` on ineligible paths. Success requires
-a distinct session and explicit confirmation of old-group retirement.
-After rebinding the runner, `verify_session(change_id, deadline)` confirms
-traffic on the new group. A replacement performs only verification. A
-failed round keeps its command and failure stage, preventing another
-attempt to retire the same resources. The
+Rebuild consumes the fence once. The Worker requires a distinct session
+and confirmed old-group retirement before rebinding the runner. A failed
+round retains its command and failure stage. The
 [worker tests](../../../tests/unit/v1/worker/npu/test_recovery.py) and
 [stream tests](../../../tests/unit/v1/worker/npu/test_recovery_streams.py)
 cover host ordering, races and error handling. Stream cancellation,

@@ -184,9 +184,8 @@ stores before the owner publishes counts and header, with COMMIT last even
 for empty destinations. An interrupted publication can commit on a subset
 of FFNs. Each FFN selects only its own committed slots; it never reads peer
 Attention memory for control, metadata or inputs. Return rows, errors and
-flags are still stores to Attention. The [A3 loss test](../../support.md)
-failed after a complete TP2 publication and peer exit; local inboxes do not
-protect the return path. Legacy sessions keep Attention-local publication.
+flags are still stores to Attention. Local slots do not protect writes to a lost
+peer; see [known limitations](../../support.md). Legacy sessions keep Attention-local publication.
 
 Attention fences pending dispatch at `attention_step()` exit. FFN keeps serving
 until every Attention source is quiet, drains active work, then publishes stopped;

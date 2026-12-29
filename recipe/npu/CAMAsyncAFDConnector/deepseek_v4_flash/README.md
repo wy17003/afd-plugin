@@ -186,23 +186,10 @@ For plain graph recovery with one Attention replica, use offset zero and
 set the global Attention rank count to its TP width. For TP4 W4A8 use two
 EP2 shards (offsets 0 and 2); for TP2 W8A8 use two EP4 shards (offsets 0
 and 4) to accommodate the larger expert weights. Keep these profiles separate.
-After all failed process trees exit, send the
-[local target](../../../../docs/configuration.md#fixed-slot-recovery) to
-each survivor. Use the default immediate pause for missing experts. Only
-request `pause=false` when the existing group can serve and all services
-meet the linked online preparation requirements. For AsyncPush use FFN TP1
-uni and Attention TP1 uni or local TP2/TP4 mp. Use both graphs for TP4 W4A8;
-keep TP2 W8A8 separate from DBO, SP and async scheduling. On W4A8 TP1/TP2
-choose `FULL_DECODE_ONLY` on Attention and `FULL` on FFN independently,
-keeping DBO on eager Attention. Allow for recapture in the pause.
-For [experimental DSpark recovery](../../../../docs/configuration.md#fixed-slot-recovery)
-use the same DSpark checkpoint on all ranks and both generations. Check
-[recovery evidence](../../../../docs/support.md) before selecting graph modes.
-Both pause policies apply. Keep DSpark separate from DBO, SP and async
-scheduling. For W4A8 MegaPull use synchronous eager TP1 uni on both roles.
-Without DSpark, plain Attention TP2 mp is also experimental. Keep FFN
-TP1 uni. Check [FFN window sizing](../../../../docs/design/npu/async_ffn_runtime.md#opt-in-pull-execution-session)
-and rebuild the native stack on every rank. Defer cancellation only while the old windows remain usable.
+After all failed process trees exit, send each survivor its own assignment
+using the pause policy and request format in the linked configuration.
+For MegaPull check [FFN window sizing](../../../../docs/design/npu/async_ffn_runtime.md#opt-in-pull-execution-session)
+and the [peer loss limitation](../../../../docs/support.md) first.
 Launch each replacement with its original model and rank
 interval and the same new round UUID and Store. For an experimental pair,
 start both before waiting for readiness. No role changes its worker count

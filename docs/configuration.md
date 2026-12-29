@@ -77,40 +77,45 @@ one or two Attention and two FFN services, with native vLLM fault
 tolerance disabled. TP1 supports local `uni` or
 `mp` executors. FFN remains TP1 with EP.
 
-For experimental multi-TP Attention use AsyncPush or plain W4A8 MegaPull TP2, a complete local TP
-domain per EngineCore and `--distributed-executor-backend mp`.
-Disable PP, CP and KV transfer.
-Set `connector_extra_config.attn_ranks_per_dp` to the Attention TP width on
-both roles. The Attention offset counts DP replicas, not devices:
-`CAM rank = (dp_rank_offset + local DP rank) × TP + TP rank`.
-Keep offsets, widths and global role totals fixed on restart.
-The launcher owns membership, validates full rank coverage and serializes rounds.
+Keep the checkpoint, global worker totals, offsets and execution modes fixed
+across replacements. The launcher validates full rank coverage and serializes
+changes. Set `connector_extra_config.attn_ranks_per_dp` to the Attention TP
+width on both roles. Each multi-TP Attention domain runs in one local
+EngineCore with `--distributed-executor-backend mp`. Disable PP, CP, KV
+transfer, prefix caching, LoRA and EPLB. Use the same plugin revision,
+rebuilt native packages and `TASK_QUEUE_ENABLE=0` on all participants.
 
-For experimental A3 DeepSeek-V4-Flash ModelSlim W4A8 advanced or graph recovery,
-use AsyncPush with `dynamicQuant=1`, A TP1 or TP2 and F TP1 with EP.
-Two additional experimental graph profiles use synchronous Attention without
-DBO, SP or draft decoding: TP4 with W4A8, or TP1/TP2 with W8A8. All loaded
-FFN ranks must agree on the expert precision. Keep the checkpoint unchanged
-on replacement.
-Choose execution independently per role. Use `--enforce-eager` or compilation
-mode 0 with `FULL` on FFN and `FULL_DECODE_ONLY` on Attention (DSV4 also
-resolves a request for `FULL` to this mode). All services of a role use the
-same mode and Attention features across replacements. Disable prefix caching,
-LoRA and EPLB. Reserve time for all graph buckets. Use identical rebuilt
-extension and vendor packages on all participants.
+For DeepSeek-V4-Flash ModelSlim use `dynamicQuant=1` and the same expert
+precision on all FFNs. Choose `--enforce-eager` or compilation mode 0 with
+`FULL_DECODE_ONLY` on Attention (DeepSeek-V4 also resolves `FULL` to this
+mode) and `FULL` on FFN. These are configuration limits, not hardware results.
+
+| Transport | Recovery profiles | Additional conditions for online preparation |
+| --- | --- | --- |
+| AsyncPush W4A8 | Attention TP1/TP2; each role independently eager or graph | DBO, SP, async scheduling or DSpark as described below |
+| AsyncPush plain graphs | TP4 W4A8 or TP1/TP2 W8A8; synchronous, no advanced features | TP4 needs both graphs; W8A8 needs TP2 |
+| MegaPull W4A8 | Synchronous eager TP1 (optional DSpark) or plain Attention TP2; no DBO, SP or async scheduling | Sufficient FFN inbox capacity |
+
+Online preparation requires `uni` for FFN and TP1 Attention. For MegaPull,
+rebuild both kernels and the binding. Each FFN window needs one
+[slot per Attention rank](design/npu/async_ffn_runtime.md#opt-in-pull-execution-session).
+Insufficient capacity limits TP1 to immediate recovery and prevents TP2
+recovery under either policy. See [peer loss limitations](support.md).
+Use the default pause for other accepted groups.
 
 - For Attention DBO use `--enable-dbo` with eager execution, two native
   microbatches and no speculative decoding. FFN may still use FULL.
 - For Attention-local FlashComm1 enable `enable_flashcomm1` in the Ascend
   additional config, TP2, local DP greater than one, EP and
   `--all2all-backend allgather_reducescatter`. Separate DP1 services do not
-  activate model SP. Leave FFN at TP1.
-- Select `--async-scheduling` on Attention for pipelined output. Use
-  `--no-async-scheduling` for the synchronous baseline and MegaPull.
-- For DSpark use the same `--speculative-config` method, checkpoint and
-  speculative token count on both roles. Draft TP matches local target TP.
-  Set draft `enforce_eager` on FFN and on eager Attention. A graph target
-  may use eager or graph draft; include a full speculative decode bucket.
+  activate model SP. Keep SP separate from DBO and async scheduling.
+- Select `--async-scheduling` on Attention for pipelined output, optionally
+  with DBO. Use `--no-async-scheduling` for synchronous operation.
+- For DSpark use synchronous scheduling without DBO or SP. Match the
+  `--speculative-config` method, checkpoint and speculative token count
+  across roles. Draft TP matches local target TP. Set draft `enforce_eager`
+  on FFN and eager Attention. An AsyncPush graph target may use eager or
+  graph draft; include a full speculative decode bucket.
 
 For a replacement, `control_timeout_s` starts when its first local Worker
 enters CAM rendezvous. Connection, warmup, capture, the frontend startup
@@ -123,18 +128,10 @@ Restrict access to `/afd/topology` and `/afd/changes/` to Motor at the
 network or proxy boundary. The plugin does not authenticate these routes
 and vLLM's inference API key does not protect them.
 
-On independently numbered Async CAM services, opting in also selects the
-[connector recovery protocol](design/module/connector_contracts.md#cam-session-recovery).
-Set `ffn_mega_moe=false` for AsyncPush or `true` for MegaPull in
-`connector_extra_config` on all four services. Eager Push synchronizes receives
-before consuming metadata. Graph Push uses a device-side empty transaction.
-Pull uses the STOP field in the session state. Use direct NPU launch (`TASK_QUEUE_ENABLE=0`) for recovery.
-Each survivor needs memory for two independent HCCL windows. Use the same
-recovery protocol revision on all services: every rank, including replacements,
-must validate its new window before any survivor retires the old group. Before resuming
-traffic, each Attention rank must complete a round trip through every FFN
-rank with finite results within the recovery deadline. See the
-[local E2E suite](../tests/e2e/README.md#async-cam-service-recovery-local-a3).
+Set `connector_extra_config.ffn_mega_moe` to `false` for AsyncPush or `true`
+for MegaPull on every service. Each survivor needs memory for two independent
+HCCL windows. Budget for [session verification](design/module/connector_contracts.md#cam-session-recovery)
+and any warmup and graph recapture during the pause.
 
 Identify all failed slots before submitting a round. By default stop dispatch
 to the affected group immediately. If the old group can still serve, the
@@ -163,50 +160,13 @@ are identical, including on retries. Use one value for all survivors:
 
 - `true`: stop admission and cancel old work before preparing the new group.
   Use this when required experts are unavailable.
-- `false`: continue serving while the new group is prepared. Use AsyncPush
-  with FFN TP1 (uni) and Attention TP1 (uni) or local TP2/TP4 (mp), or
-  experimental W4A8 MegaPull with synchronous eager Attention TP1 (uni)
-  or TP2 (mp) and FFN TP1 (uni).
-  Unsupported groups return 409. The final switch can abort requests.
-  No commit POST is needed.
-
-For online AsyncPush W4A8 TP1/TP2, choose eager or `FULL_DECODE_ONLY` on Attention
-and eager or `FULL` on FFN independently. The restrictions above still apply
-to DBO, FlashComm1/SP, async scheduling and DBO with async scheduling.
-Keep SP separate from DBO and async scheduling. For TP4 W4A8 use decode
-graphs with FULL FFN. W8A8 graph preparation requires TP2. Both of these
-profiles use synchronous Attention without advanced features.
-For experimental W4A8 DSpark, both pause policies use the same target and
-draft weights. Use synchronous scheduling without DBO or SP. AsyncPush
-admits Attention TP1/TP2 with both models eager, a decode graph target
-with eager draft, or both graphed. FFN TP1 may independently use eager
-or FULL. MegaPull requires TP1 uni with both models and FFN eager.
-Draft-only graphs are unsupported. Use immediate pause for other
-accepted combinations. These are admission rules, not hardware results.
-
-For online MegaPull rebuild both native kernels and the binding on every
-rank. Each FFN window needs one [publication slot per Attention rank](design/npu/async_ffn_runtime.md#opt-in-pull-execution-session).
-If the configured window cannot hold all slots, TP1 retains legacy
-immediate recovery. TP2 requires inboxes for both pause policies and
-rejects insufficient capacity. Use TP2 without DBO, SP, graphs, async
-scheduling or speculation. For a missing expert use immediate pause. See the
-[A3 evidence and loss boundaries](support.md) before deferring pause:
-an in-flight result can still target the lost rank. Neither pause policy
-guarantees safe writeback after complete publication and Attention loss.
-
-Only communication resources overlap. The old graphs serve until the local
-execution fence. Graph owners release them before retiring the old group and
-recapture after installation; warmup, recapture and verification remain
-inside the pause. Attention uses a fresh pool per recapture, shared with
-the draft when graphed. A pre-group plan rejection never releases a graph.
+- `false`: keep admission open while preparing the new group. Unsupported
+  groups return 409. AFD coordinates cutover without another POST.
 
 During `pending`, inference may still be available. Neither policy preserves
-requests across cutover. Changing `pause` under the same UUID returns 409.
-Use the same plugin revision throughout the group.
-
-Counts are global worker totals. Include exactly one offset, even at zero:
-Attention uses `dp_rank_offset` (DP replicas), FFN uses `ep_rank_offset`
-(EP shards). The counts and offset must match startup. A missing or malformed
+in-flight requests across cutover. Changing `pause` under the same UUID
+returns 409. The target repeats the startup counts and exactly one role
+offset, including zero. A missing or malformed
 target or malformed UUID returns 400 via vLLM's request validation handler.
 A valid but unknown GET UUID returns 404. Explicit `null` means removal and returns 409, as do
 changes to the assignment. These rejections do not pause inference.

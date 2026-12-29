@@ -466,83 +466,48 @@ an old transaction against a missing peer to clear source state.
 
 ### Rebuild and verification
 
-The Async CAM connector (eligible Push profiles and eager TP1/TP2 MegaPull) exposes
-`prepare_online_session` and `activate_online_session` for fixed-slot
-recovery. Peers negotiate capability in the existing plan and validate
-independent candidate windows **before** quiescence on eligible groups.
-Online graph eligibility uses the loaded FFN precision. TP4 requires both
-roles to run graphs; W8A8 graphs require plain TP2. The existing feature
-agreement covers DBO, SP, async scheduling and DSpark. Preparing a window never
-captures a graph, owns a DBO hook or participates in native TP communication.
-Survivors agree on pause policy and old epoch. Replacements follow that
-order synchronously with a single session. A deterministic FFN plan rejection
-before PG creation is terminal for this attempt. Only on rejection, the
-Store owner waits for all ranks to acknowledge reading the rejected plan.
-Preparation runs on a separate worker
-thread with its own stream; on Push a pinned host zero initializes the candidate
-cancel word before the stream fence. Only the old session handles traffic.
-The caller stops submissions, joins old execution and synchronizes the device
-before activation. Activation checks the change ID and local fence, publishes
-the old epoch (or replacement), then reuses retirement and verification under
-the original deadline. An unconfirmed candidate grants no retirement rights.
-The new receiver and probe are required before reopening traffic.
+The new Store and group use the change UUID; phase keys also include the
+session nonce. All steps share the original deadline. The plan exchange
+intersects online capabilities, checks transport revision (`candidate_v2`),
+and requires survivors to agree on pause policy and previous epoch. Only
+a deterministic FFN plan rejection before group creation allows a fresh
+attempt. The Store owner waits for all ranks to acknowledge that rejection.
 
-Survivors use the original deadline for a fresh Store, startup negotiation,
-process group and verification. The group name includes the change UUID.
-The HCCL backend supplies the communicator name for operators and for the
-[local window query](../../../afd_plugin/connectors/npu/async_cam_runtime/async_cam_window.py).
-Before retiring the old group (before PG creation on non-candidate paths,
-after candidate confirmation on online paths), each rank publishes a quiescence record on
-the new Store under the change UUID and session nonce. A survivor can enter
-this handshake only through rebuild after device synchronization and local
-engine preparation. It reports its old session epoch. A replacement reports
-no old session; the launcher has already confirmed all failed process trees
-exited. Several ranks, including an entire role, can report replacement in
-one round. The remaining ranks have to agree on one nonzero old epoch.
-An all-replacement world has no such epoch and uses cold startup instead.
-With unchanged numbering this accounts for the host state of each slot.
-Missing records, inconsistent survivor epochs or timeout prevent retirement.
-The replacement record is not an acknowledgement from the failed device.
-Neither Store phase controls the lifetime of a mapping owned by a killed
-process. Local range checks cannot detect reuse of a peer's backing memory.
-The [Push cancellation contract](../npu/cam_async_routed_ops.md#push-receive-cancellation)
-describes the transport guarantees needed before qualifying device reuse.
+The connector requires both of these confirmations before destroying a group:
 
-The replacement's `store_connected` log identifies its UUID and rank on
-entry to the Store callback, before negotiation. This distinguishes a
-partial join from a launch failure even if the API never starts. It does
-not imply candidate readiness. Survivor logs identify the change UUID,
-CAM rank and old session epoch.
-The connector uses the vLLM logger hierarchy so the normal INFO events and
-the retained-window WARNING reach the same worker log. Capture at INFO for
-retirement validation; a missing event is incomplete evidence.
-`prepared` follows local synchronization and a valid old window query.
-`destroying` records the attempted retirement after the handshake, and
-`released` follows successful destruction and session release. A join failure
-before retirement emits `retained`. These markers describe host control flow;
-they do not establish the completion time of remote device writes.
+- `candidate`: every rank has initialized its new session. Each survivor
+  verifies disjoint old and new [local HCCL windows](../../../afd_plugin/connectors/npu/async_cam_runtime/async_cam_window.py)
+  using the backend communicator names. Replacements validate just the new window.
+- `quiescent`: after local engine preparation, submission drain and device
+  synchronization, each survivor reports the same nonzero old epoch.
+  A replacement reports `replacement` after the launcher confirms predecessor
+  exit. Any subset, including a whole role, can be replaced. With no survivor,
+  use cold startup. Missing or inconsistent records block retirement.
 
-Each survivor holds both groups until it has two valid disjoint ranges.
-After local session initialization and window validation, every rank,
-including every replacement rank, publishes `candidate` on the new Store.
-The barrier uses the original deadline. Quiescence alone does not authorize
-destruction: a failed window query or a missing candidate keeps the old
-groups on all survivors. The recovery transport signature includes
-`candidate_v2` to reject peers with incompatible phase ordering.
-Each survivor then destroys its own old group once and releases the old session after
-successful retirement. A replacement only joins the new group. A failed or
-late operation retains the outstanding resources and its local stage.
-Neither a duplicate command nor shutdown retries an uncertain destruction.
+For online-capable groups, `candidate` precedes `quiescent`. A survivor's
+`prepare_online_session` runs on a background stream without capturing
+graphs, taking DBO hooks or issuing native TP collectives. Push initializes
+the new cancel word from pinned host memory before fencing the stream.
+Only the old session serves until cancellation. `activate_online_session`
+checks the UUID and execution fence before voting quiescent. Immediate-only
+profiles confirm quiescence before group creation and publish `candidate`
+last. Replacements follow the negotiated order during normal initialization,
+never owning two sessions.
 
-Each FFN rank starts its receiver, announces service readiness on the new
-Store and enters `phase("probe", deadline)`. Once all receivers are ready,
-each Attention rank dispatches to every FFN rank and waits for the device
-event after combine receive. It then joins the same phase. All ranks wait
-for every `ready` marker under the new session nonce before serving traffic.
-For graph recovery, FFN serves immediately after enqueue but withholds its
-probe marker until all Attention probe markers exist. Attention publishes
-first, so this reuses the same keys without a second barrier. The startup
-object latches the first local failure and wakes local waiters before any
+After both confirmations, each survivor destroys its old group once and
+releases that session only after successful destruction. Uncertain or late
+operations retain outstanding resources; neither shutdown nor duplicate
+commands retry an uncertain destruction. A replacement declaration does not
+acknowledge the failed device. Neither Store votes nor local range checks
+guarantee [remote mapping lifetime](../npu/cam_async_routed_ops.md#push-receive-cancellation).
+
+Each FFN announces service on the new Store. Attention waits for all
+receivers, dispatches to every FFN and checks the device event and finite
+combine result. All ranks wait for every rank's `probe` key under the new
+nonce. For graph recovery, FFN publishes only after all Attention probe keys
+exist. `ready` is the default value, not another Store phase.
+
+The startup object latches the first local failure and wakes local waiters before any
 Store write. The shared error uses first-writer semantics; the per-rank
 signal remains for older peers. Neither peer errors nor broken Store reads
 are echoed back. Publication and cancellation failures are secondary errors.

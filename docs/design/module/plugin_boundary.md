@@ -99,46 +99,26 @@ backend.
 
 ## Recovery endpoint lifecycle
 
-The opt-in `afd_recovery` plugin loads `AFDTopologyEndpoints` on the existing
-vLLM HTTP server. It handles `POST /afd/topology`, `GET /afd/changes/{change_id}`
-and HTTP admission. [Recovery configuration](../../configuration.md#fixed-slot-recovery)
-describes activation limits and deployment access controls. Ordinary services
-without the plugin retain their existing behavior.
+The opt-in `afd_recovery` plugin attaches `AFDTopologyEndpoints` to the
+existing vLLM HTTP server. [Recovery configuration](../../configuration.md#fixed-slot-recovery)
+defines deployment, requests, idempotency, conflicts and access controls.
+Motor owns group assignments, process exit checks, routing and retries.
 
-Each service owns one `AFDTopologyManager` on its API event loop. The manager
-tracks topology changes and addresses the local EngineCores directly through
-vLLM's async client. It retains targets, results and Store addresses for the
-frontend lifetime. The launcher persists group assignments, confirms failed
-process exit and owns traffic and retries. The manager accepts only an
-unchanged local assignment and a fresh Store. It compares the role-specific
-offset and both worker counts against the validated startup layout. It never
-requests peer identities or orders UUIDs. Removal and resizing are conflicts.
-An identical retry returns the recorded result, including for a replacement
-initialized from startup arguments. A different target or normalized pause
-policy under the same ID, a competing change or an unresolved failure
-returns 409. Phase and error
-details remain local. The server's native request validation handler maps
-malformed bodies and UUIDs to HTTP 400. A valid unknown change ID returns
-404. Neither rejection creates a change or closes admission.
+One `AFDTopologyManager` per API event loop serializes local changes and
+retains targets, results and Store addresses for the frontend lifetime.
+It separates admission from change status: deferred cancellation keeps the
+old service open until candidate consensus. Only unanimous pre-group plan
+rejection preserves the prior admission state and permits a fresh attempt.
+An already fenced retry reuses the completed fence without advancing the
+generation. Ambiguous failures and expiry close admission, even if a pending
+RPC cannot be cancelled.
 
-The manager checks each reply against the ordered local ranks starting at zero.
-The worker control channel filters stale PIDs and generations. Preparation completes
-after every local rank reports `PREPARED` and the engine loop is available.
-Rebuilding completes after old resource retirement and new group verification.
-A replacement only verifies its startup. All phases share a monotonic deadline.
+All phases share one monotonic deadline.
 Each replacement Worker writes an exclusive [local record](../../../afd_plugin/v1/fault_tolerance/replacement.py)
 before CAM rendezvous, keyed by change UUID, role, slot and rank. The existing
 plan exchange precedes reading the minimum across local DP and TP Workers.
 After engine startup the frontend consumes the same records before probing.
 Missing, duplicate or invalid records reject startup. No remote clock is read.
-Expiration publishes failure even if an RPC cannot immediately be cancelled.
-Admission is independent of change status. With deferred cancellation
-the manager keeps admission open while all local engines prepare the same
-candidate epoch. A unanimous pre-PG plan rejection alone permits a fresh
-attempt and preserves the existing admission state. A fenced retry reuses
-the completed cancellation without changing generation. An incomplete
-result or ambiguous failure closes admission. Motor handles
-cluster routing separately and waits for all services in the same round.
 
 ### Engine recovery control
 
@@ -153,12 +133,14 @@ the socket threads start. An opted-in NPU worker binds its
 RPC and rejects connectors lacking cancellation support. A failed Worker
 binding stops startup.
 
-In `init_state`, `AFDTopologyEndpoints` calls `AFDTopologyManager.connect` with
-the AFD configuration, local rank count and `engine_client.engine_core`.
-The manager probes all local engines with an ordinary utility before sending
-the reserved fault tolerance method. Only cold startup gets a fresh probe budget.
-Missing or mismatched replies stop startup. Only a replacement starts a
-verification round at this point. Native vLLM fault tolerance stays off.
+The frontend probes every local engine before sending any reserved fault
+tolerance instruction. Only cold startup gets a fresh probe budget.
+Replacements verify their startup session without rebuilding. Native vLLM
+fault tolerance stays off. The startup probe and each successful rebuild
+return the negotiated online capability with the EngineCore rank. Workers
+must agree within each engine, and the manager checks the ordered local
+ranks and capability before resume. After resume, survivors use the new
+value for the next change, just like replacements.
 
 The ordinary `afd_prepare_candidate` utility sends the plan over the existing
 control pipes for both uni and mp. Each worker starts a background task and
@@ -183,28 +165,25 @@ descriptors for mp. Each Worker opens only its executor rank's descriptor.
 The sentinel checks the ordered PID list against the executor at startup
 and closes all pipes before executor shutdown.
 
-For ordered Attention (TP, graphs, DBO, async scheduling or DSpark)
+For ordered Attention (multi-TP, graphs, DBO, SP, async scheduling or DSpark)
 the sentinel stops new steps at the native step entry,
 never between forward and sampling. The channel sends the same command to
 all Workers before waiting on any of them. It matches the entire command
 and PID on each pipe, reports ACCEPTED after all old CAM submissions are
 fenced, and completes the utility after every Worker reports CANCEL_ISSUED.
-Other eager TP1 Attention and FFN workers complete preparation on their control threads and
-report PREPARED.
+Other Attention Workers and all FFN Workers complete preparation on their
+control threads and report PREPARED.
 Neither path waits on the blocked inference RPC to deliver cancellation.
 
-The ordinary `afd_pause` utility runs after the admitted step and pauses
-the scheduler. Drain queued outputs oldest first under the original deadline.
-MP polls the native FIFO; UniProc can discard lazy copies after cancellation.
-A missing sample exposes its execute error. Keep the failed batch fenced.
-The existing manager barrier then runs the first of two
-ordered executor broadcasts, `finish_afd_execution`. FIFO ordering places
-it after all admitted execute/sample RPCs, even on non-output ranks.
-All ranks must finish device synchronization before the barrier succeeds.
-Only then may `rebuild_afd_group` consume preparation. Each broadcast
-requires the local DP rank for TP1 or the ordered TP ranks and returns one EngineCore rank to
-the manager. Replacements only verify their new session. No round retries
-partial retirement.
+The engine loop pauses the scheduler after the admitted step and drains
+queued outputs oldest first under the original deadline. MP polls the
+native FIFO; UniProc can discard lazy copies after cancellation. A missing
+sample exposes its execute error and leaves the batch fenced. For ordered
+execution, the barrier broadcasts `finish_afd_execution` behind all admitted
+execute/sample RPCs, including on non-output ranks. All Workers synchronize
+their devices before rebuild consumes the fence. Executor replies must
+identify the local DP rank for TP1 or the ordered TP ranks otherwise.
+Partial retirement is never retried.
 
 ## Registration lifecycle
 

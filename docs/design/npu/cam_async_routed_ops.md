@@ -219,8 +219,7 @@ old mapping until peer stores complete or are irrevocably revoked. This
 applies to both surviving writers targeting a killed receiver and writes
 issued by a writer that dies. A local MTE3 event, a completed replay or a
 replacement joining the new Store alone is not evidence of that guarantee.
-This is an existing platform dependency at peer failure. There is no evidence
-that service recovery introduces or increases this exposure.
+See the [deployment limits](../../support.md).
 
 In recovery mode the DR leader selects a complete TP source or cancellation
 for all cores. A selected transaction completes its reads; a later cancel is

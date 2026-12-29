@@ -318,35 +318,14 @@ actual vendor library path. Missing source operators fail startup.
 
 ## Current limitations
 
-- [Fixed-slot recovery](../configuration.md#fixed-slot-recovery) restarts an
-  Attention or FFN service at its original rank interval. Survivors discard
-  interrupted requests, rebuild CAM and recapture session-bound graphs.
-  AsyncPush allows either role to stay eager while the other recaptures.
-  For DSpark with either pause policy, use the experimental
-  [synchronous W4A8 profiles](../configuration.md#fixed-slot-recovery).
-  Only AsyncPush admits draft graph recovery. See the [A3 results](../support.md)
-  for the tested eager and graph combinations and their limits.
-  For eager DBO, Attention SP or async scheduling follow the
-  recovery configuration above, including the draft capture restrictions.
-  For TP4 or W8A8 recovery, use the separate plain AsyncPush graph
-  profiles in [configuration](../configuration.md#fixed-slot-recovery).
-  MegaPull recovery is eager only. Online preparation is experimental
-  for W4A8 with Attention TP1 uni or plain TP2 mp, FFN TP1 uni and enough window space for the
-  [FFN-local slots](../design/npu/async_ffn_runtime.md#opt-in-pull-execution-session).
-  Rebuild both Mega operators and the binding together. Use the default pause for an unavailable
-  expert or when access to the old Attention windows is uncertain.
-  Pausing cannot retract a write already in flight. Review the
-  [MegaPull loss boundary](../support.md) before relying on continued service.
-  For eligible Push profiles (including TP4 W4A8 dual graphs, plain TP2
-  W8A8 graphs and W4A8 DBO, SP or async scheduling),
-  the launcher can defer cancellation with
-  [`pause=false`](../configuration.md#fixed-slot-recovery). This requires
-  memory for both windows during live inference. W4A8 TP1/TP2 decode graphs on
-  Attention and FULL on FFN can be selected independently. Only the old
-  graphs run during preparation; the pause includes recapture and replay
-  checks on the new session. Keep ambiguous failures
-  isolated. See [qualified scope](../support.md#tested-runtime-matrix).
-
+- Use [fixed-slot recovery](../configuration.md#fixed-slot-recovery) to
+  replace a service at its original rank interval. Reserve memory for two
+  HCCL windows per survivor and deploy matching rebuilt bindings and kernels.
+  Use the default immediate pause if any required expert is unavailable.
+  Set `pause=false` only while the old group can serve. Cutover can abort
+  requests and includes any graph recapture and replay checks. Isolate
+  ambiguous failures. Review [known limitations](../support.md), especially
+  MegaPull writes to a lost peer and FULL FFN shutdown.
 - Attention is eager except for the DeepSeek-V4 native decode graph profile above.
   FFN FULL targets homogeneous W4A8 or W8A8 layers on A3/910C;
   see [supported configuration](../design/npu/async_ffn_runtime.md#selection-and-startup)
