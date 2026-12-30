@@ -175,7 +175,9 @@ ports. Add `dp_rank_offset` of 0 or 2 to the respective Attention service's
 [recovery fields](../../../../docs/configuration.md#fixed-slot-recovery)
 and leave `afd_recovery` out of the plugin list for these commands.
 
-For a recovery run, enable the endpoint on all services from cold start.
+Before enabling recovery, enforce and verify
+[control plane isolation](../../../../docs/configuration.md#control-plane-isolation)
+for every service. Then enable the endpoint on all services from cold start.
 For the experimental eight-DIE AsyncPush TP2 layout, change each Attention
 service to DP1/TP2 (local DP1, offsets 0 and 1), use
 `--distributed-executor-backend mp --no-async-scheduling` on Attention and

@@ -132,9 +132,32 @@ ordinary cold starts keep their existing startup timeouts. The single frontend
 and its Workers need the same local temporary directory and user. A deadline
 closes admission; it cannot preempt a blocked driver call.
 
-Restrict access to `/afd/topology` and `/afd/changes/` to Motor at the
-network or proxy boundary. The plugin does not authenticate these routes
-and vLLM's inference API key does not protect them.
+### Control plane isolation
+
+Enable `afd_recovery` only where the deployment can enforce both controls:
+
+- **Callers.** Allow only Motor or an authorized launcher to submit
+  `POST /afd/topology` and query `GET /afd/changes/{change_id}` on every
+  Attention and FFN service. Use an identity-aware gateway, proxy or isolated
+  control network and block direct client access to the backend. Inference and control
+  share a port, so a port rule alone cannot separate them. Neither the
+  plugin nor vLLM's inference API key authenticates `/afd/` requests.
+- **Store destinations.** The launcher selects a fresh Store from the
+  cluster's approved nodes and port ranges for each round. Reject other
+  targets before forwarding the change and restrict actual Store connections
+  from the services to those destinations. The plugin checks the assignment
+  and address format, not whether the host and port are authorized.
+
+Verify the deployed policy before use. Save the active rules, access logs
+and connection logs. Show that the launcher can submit and query a change
+using an approved Store and that out-of-policy Store destinations are blocked.
+From an inference client, confirm that ordinary inference works but both
+control routes and direct backend access are denied. Confirm that denied
+requests leave the topology unchanged.
+Treat isolation as unverified without this evidence: direct local tests and
+application validation errors (400 or 409) do not prove access control.
+
+### Submitting a change
 
 Set `connector_extra_config.ffn_mega_moe` to `false` for AsyncPush or `true`
 for MegaPull on every service. Each survivor needs memory for two independent
