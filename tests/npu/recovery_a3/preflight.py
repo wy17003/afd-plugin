@@ -13,14 +13,11 @@ import sys
 from importlib import metadata
 from importlib.util import find_spec
 from pathlib import Path
-from types import SimpleNamespace
 
 import acl
 import setproctitle  # noqa: F401
 import torch
 import torch_npu  # noqa: F401
-from vllm.tokenizers.deepseek_v4 import DeepseekV4Tokenizer
-from vllm.v1.worker.gpu.spec_decode.utils import get_parallel_drafting_token_id
 
 from afd_plugin.compat.npu.ops import (
     ensure_afd_async_ops_available,
@@ -31,7 +28,6 @@ from afd_plugin.connectors.npu.async_cam_runtime.backend import (
     select_cam_backend,
 )
 from afd_plugin.v1.worker.npu.recovery_streams import ensure_host_queue_drained
-from tests.npu.recovery_a3.weights import check_checkpoint, check_quantization
 
 if not __debug__:
     raise RuntimeError("预检不支持 python -O")
@@ -116,33 +112,17 @@ for op in (
     "afd_mega_moe_pull_native",
 ):
     print(getattr(torch.ops.afd_ascend, op))
-family = sys.argv[1]
 root = Path("/model")
-if family == "w4a8":
-    check_quantization(root)
-    files = ("config.json", "quant_model_description.json")
-    info = {
-        name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in files
-    }
-elif family == "dspark":
-    info = check_checkpoint(root)
-    config = json.loads(Path("/model/config.json").read_bytes())
-    try:
-        noise = get_parallel_drafting_token_id(SimpleNamespace(**config))
-    except (TypeError, ValueError) as exc:
-        raise ValueError(
-            "DSpark 缺少有效的并行草拟 token ID，请核对原始 config.json"
-        ) from exc
-    if not 0 <= noise < config["vocab_size"]:
-        raise ValueError(f"DSpark 噪声 token 越界: {noise}")
-    print("DSpark 并行草拟 token ID", noise)
-    tokenizer = DeepseekV4Tokenizer.from_pretrained("/model", local_files_only=True)
-    prompt = "17 + 25 ="
-    ids = tokenizer.encode(prompt, add_special_tokens=False)
-    if not ids or tokenizer.decode(ids) != prompt or max(ids) >= config["vocab_size"]:
-        raise ValueError(f"分词器预检失败: {ids}")
-    print("DeepSeek-V4 分词器预检通过", ids)
-else:
-    raise ValueError(f"Unknown checkpoint family: {family}")
+config = json.loads((root / "config.json").read_bytes())
+quant = json.loads((root / "quant_model_description.json").read_bytes())
+types = {v for k, v in quant.items() if ".experts." in k and k.endswith(".weight")}
+if config.get("model_type") != "deepseek_v4" or config["num_hidden_layers"] <= 0:
+    raise ValueError(f"需要 DeepSeek-V4，实际为 {config.get('model_type')}")
+if types != {"W4A8_DYNAMIC"} or str(quant.get("group_size", 0)) != "0":
+    raise ValueError(f"需要 per-channel W4A8_DYNAMIC 路由专家，实际为 {types}")
+info = {
+    name: hashlib.sha256((root / name).read_bytes()).hexdigest()
+    for name in ("config.json", "quant_model_description.json")
+}
 Path("/results/weights.json").write_text(json.dumps(info, indent=2) + "\n")
-print("Push、Pull、图恢复和权重预检通过", family, info)
+print("Push、Pull、图恢复和 W4A8 权重预检通过", info)

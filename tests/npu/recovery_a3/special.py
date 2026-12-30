@@ -1,19 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Cross-generation capability promotion and deadline isolation on real A3 services."""
+"""Only the TP1 MP variants and the missing-A1 failure need local extensions."""
+
+from __future__ import annotations
 
 import asyncio
 import json
+import re
 import socket
 import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
 import httpx
 
-from tests.e2e.case import CaseEnvironment
-from tests.e2e.recovery.config import Profile
+from tests.e2e.case import NPU_ASYNC_TERMINATION_TIMEOUT_S, CaseEnvironment
+from tests.e2e.process_utils import terminate_process_groups
+from tests.e2e.recovery.config import Profile, Slot
 from tests.e2e.recovery.recovery import (
     POLL_INTERVAL,
+    REAP_TIMEOUT,
     REQUEST,
     STREAM_TIMEOUT,
     Services,
@@ -23,32 +31,117 @@ from tests.e2e.recovery.recovery import (
 )
 
 CONTROL_TIMEOUT = 60
-OBSERVATION_GRACE = 60
-LONG_CONTEXT = 32768
-PROMPT_AND_DRAFT_RESERVE = 128
+OBSERVATION_GRACE = 30
+MAX_STREAM_TOKENS = 3968  # Leave 128 positions in the formal 4096-token TP1 context.
+MP_OPT_IN = "AFD_EXPERIMENTAL_FFN_MP_ONLINE"
+PROCESS = r"\((?:Worker|EngineCore)\S* pid=(\d+)\) [^\n]*?"
+STARTUP = (
+    PROCESS + r"CAM version=v1 role=(attention|ffn) rank=(\d+) "
+    r"backend=native mode=native dispatch=dynamicQuant=1 transport=PUSH\b"
+)
 
 
-class LongPreparation(Profile):
-    """Size one request to outlive loading the replacement TP domain."""
+@dataclass(frozen=True)
+class A3Profile(Profile):
+    mp_at: Literal["cold", "replacement"] | None = None
+    abort_on_shutdown: bool = False
 
-    def command(self, env, slot, port, change=None):
+    def command(
+        self, env: CaseEnvironment, slot: Slot, port: int, change: str | None = None
+    ) -> list[str]:
         cmd = super().command(env, slot, port, change)
-        cmd[cmd.index("--max-model-len") + 1] = str(LONG_CONTEXT)
+        if slot.name == "F0" and self.mp_at == ("replacement" if change else "cold"):
+            cmd[cmd.index("--distributed-executor-backend") + 1] = "mp"
+        if self.abort_on_shutdown and slot.name == "A0":
+            # vLLM aborts unfinished scheduler requests on SIGTERM. The worker
+            # teardown budget is independent of the request drain timeout.
+            cmd[cmd.index("--shutdown-timeout") + 1] = "0"
         return cmd
 
+    def environment(self, env: CaseEnvironment, slot: Slot) -> dict[str, str]:
+        settings = super().environment(env, slot)
+        settings[MP_OPT_IN] = "1" if self.mp_at else "0"
+        return settings
 
-class LongPreparationServices(Services):
-    """A task represents exactly one SSE request, including its terminal abort."""
 
-    async def stream(self, client, name, first, path, index):
+class A3Services(Services):
+    profile: A3Profile
+    f0_log: Path
+
+    def close(self) -> None:
+        # Only after the isolation assertions: a frontend abort does not
+        # stop old device work. Keep both FFNs alive through A0's final step.
+        a0 = self.processes.get("A0")
+        if not self.profile.abort_on_shutdown or a0 is None or a0.poll() is not None:
+            return super().close()
+        forced: list[int] = []
+        errors: list[str] = []
+        try:
+            errors = terminate_process_groups(
+                [a0],
+                termination_timeout_s=NPU_ASYNC_TERMINATION_TIMEOUT_S,
+                poll_interval_s=POLL_INTERVAL,
+                reap_timeout_s=REAP_TIMEOUT,
+                forced_pgids_out=forced,
+            )
+        finally:
+            try:
+                super().close()
+            finally:
+                self.cleanup.setdefault("forced", []).extend(forced)
+                self.cleanup.setdefault("errors", []).extend(errors)
+        if errors:
+            raise RuntimeError("; ".join(errors))
+
+    def start(
+        self, names: tuple[str, ...], path: Path, port: int, change: str | None = None
+    ) -> None:
+        if "F0" in names:
+            self.f0_log = path / "F0.log"
+        super().start(names, path, port, change)
+
+    def identities(self) -> dict:
+        result = super().identities()
+        for name, proc in self.processes.items():
+            members = group_members(proc.pid)
+            named = {p for p, (_, title) in members.items() if "::Worker" in title}
+            generation = (
+                "cold" if self.generations[name] == "F0-cold" else "replacement"
+            )
+            if name != "F0" or self.profile.mp_at != generation:
+                if named:
+                    raise AssertionError(f"{name}: unexpected MP workers: {named}")
+                continue
+            # Process titles alone missed F0 in the original cold-start audit.
+            # Identify live group members by the PIDs that actually opened CAM.
+            startup = re.findall(STARTUP, self.f0_log.read_text(errors="replace"))
+            pids = {int(pid) for pid, _, _ in startup}
+            if (
+                len(pids) != self.slots[name].dp
+                or not named <= pids <= members.keys()
+                or pids.intersection(result[name]["engines"])
+                or proc.pid in pids
+            ):
+                raise AssertionError(
+                    f"F0: expected distinct live MP workers: {startup=}, {members=}"
+                )
+            result[name]["workers"] = {p: members[p][0] for p in sorted(pids)}
+        return result
+
+    async def stream(
+        self,
+        client: httpx.AsyncClient,
+        name: str,
+        first: asyncio.Event,
+        path: Path,
+        index: int,
+    ) -> None:
         payload = dict(
-            REQUEST,
-            stream=True,
-            ignore_eos=True,
-            max_tokens=LONG_CONTEXT - PROMPT_AND_DRAFT_RESERVE,
+            REQUEST, stream=True, ignore_eos=True, max_tokens=MAX_STREAM_TOKENS
         )
         completion_id = None
-        reason = None
+        aborted = done = False
+        tokens = 0
         async with client.stream(
             "POST",
             self.url(name, "/v1/completions"),
@@ -56,194 +149,151 @@ class LongPreparationServices(Services):
             timeout=STREAM_TIMEOUT,
         ) as response:
             response.raise_for_status()
+            if response.status_code != 200 or not response.headers[
+                "content-type"
+            ].startswith("text/event-stream"):
+                raise AssertionError(f"Expected SSE, got {response}")
             with (path / f"{name}-{index}.sse").open("w") as log:
+                # Consume through normal HTTP EOF. Returning on [DONE] would
+                # mask a second terminal, late token or truncated HTTP body.
                 async for line in response.aiter_lines():
                     log.write(line + "\n")
-                    if not line.startswith("data: "):
+                    if not line or line.startswith(":"):
                         continue
+                    if done or not line.startswith("data: "):
+                        raise AssertionError(f"Unexpected SSE event: {line}")
                     if line == "data: [DONE]":
-                        if first.is_set() and reason == "abort":
-                            return
-                        break
+                        if not aborted:
+                            raise AssertionError("[DONE] before abort")
+                        done = True
+                        continue
                     chunk = json.loads(line[6:])
                     if completion_id is None:
                         completion_id = chunk["id"]
-                    if not completion_id or chunk["id"] != completion_id:
-                        raise AssertionError(f"{name}: stream changed completion ID")
-                    for choice in chunk["choices"]:
-                        if reason is not None:
-                            raise AssertionError(f"{name}: output after {reason}")
-                        if choice.get("token_ids") or choice.get("text"):
+                    if not completion_id or completion_id != chunk["id"] or aborted:
+                        raise AssertionError(
+                            "Changed completion ID or data after abort"
+                        )
+                    (choice,) = chunk["choices"]
+                    if choice["index"] != 0 or choice["finish_reason"] not in (
+                        None,
+                        "abort",
+                    ):
+                        raise AssertionError(f"Unexpected stream choice: {choice}")
+                    aborted = choice["finish_reason"] == "abort"
+                    # vLLM may merge already queued deltas into the final chunk.
+                    # No data chunk may follow it, even with the same ID.
+                    if aborted and not first.is_set():
+                        raise AssertionError("Expected live tokens before abort")
+                    if choice.get("token_ids"):
+                        tokens += len(choice["token_ids"])
+                        if not aborted:
                             first.set()
-                        reason = choice.get("finish_reason")
-                        if reason not in (None, "abort"):
-                            raise AssertionError(f"{name}: stream ended with {reason}")
-        raise AssertionError(f"{name}: expected tokens, abort and [DONE] on one stream")
-
-
-class MixedStart(Profile):
-    def command(self, env, slot, port, change=None):
-        cmd = super().command(env, slot, port, change)
-        if slot.name == "F0" and change is None:
-            cmd[cmd.index("--distributed-executor-backend") + 1] = "mp"
-        return cmd
-
-
-class PromotionServices(Services):
-    def identities(self):
-        # The regular TP1 suite assumes workers run inside EngineCore. Require
-        # separate F0 processes only at cold start, then verify their removal.
-        result = super().identities()
-        for name, proc in self.processes.items():
-            workers = {
-                pid: start
-                for pid, (start, title) in group_members(proc.pid).items()
-                if "::Worker" in title
-            }
-            mp = self.generations[name] == "F0-cold"
-            if len(workers) != (self.slots[name].dp if mp else 0):
-                raise AssertionError(f"Unexpected workers for {name}: {workers}")
-            if mp:
-                result[name]["workers"] = workers
-        return result
-
-
-async def promote(stage, services, record):
-    env = services.env
-    cold = services.path / "cold"
-    cold.mkdir(parents=True)
-    async with httpx.AsyncClient(trust_env=False) as client:
-        services.start(tuple(services.slots), cold, env.afd_port)
-        before = await services.ready(
-            client, cold, time.monotonic() + env.startup_timeout
-        )
-        baseline = await services.answers(client, cold)
-        # Prove that an otherwise valid online request is rejected by the old
-        # group. No fault is injected until the rejection has been confirmed.
-        change = str(uuid4())
-        body = dict(
-            change_id=change,
-            pause=False,
-            target=stage.profile.target(
-                services.slots["A0"], env.afd_host, env.afd_port + 1
-            ),
-        )
-        reply = await client.post(services.url("A0", "/afd/topology"), json=body)
+        if not done:
+            raise AssertionError("HTTP ended without abort and [DONE]")
         save(
-            cold / "online-denied.json", dict(code=reply.status_code, body=reply.json())
-        )
-        require(reply, 409, "online preparation unavailable")
-        require(
-            await client.get(services.url("A0", f"/afd/changes/{change}")),
-            404,
-            "Unknown AFD change",
+            path / f"{name}-{index}.http.json",
+            dict(code=response.status_code, id=completion_id, tokens=tokens, eof=True),
         )
 
-        for index, victims in enumerate(stage.replacements, 1):
-            path = services.path / f"{index}-{'-'.join(victims)}"
-            online = victims == ("A1",)
-            before = await services.replace(
-                client,
-                before,
-                victims,
-                path,
-                env.afd_port + index,
-                streaming=stage.stream_last and index == len(stage.replacements),
-                online_baseline={"A0": baseline["A0"]} if online else None,
-            )
-            if (
-                await services.answers(client, path) != baseline
-                or services.identities() != before
-            ):
-                raise AssertionError(f"Changed output or process identity: {path}")
-            record["completed"].append(victims)
 
-
-async def isolate(env: CaseEnvironment, services: Services, report: dict) -> None:
-    path = services.path
-    cold = path / "cold"
-    cold.mkdir(parents=True)
-    async with httpx.AsyncClient(trust_env=False) as client:
-        services.start(tuple(services.slots), cold, env.afd_port)
-        before = await services.ready(
-            client, cold, time.monotonic() + env.startup_timeout
+async def isolate(
+    client: httpx.AsyncClient,
+    services: A3Services,
+    before: dict,
+    baseline: dict,
+    path: Path,
+) -> None:
+    env = services.env
+    change = str(uuid4())
+    port = env.afd_port + 1
+    with socket.socket() as check:
+        check.bind((env.afd_host, port))
+    path.mkdir()
+    save(path / "before.json", before)
+    survivors = {n: identity for n, identity in before.items() if n != "A1"}
+    targets = {
+        n: dict(
+            change_id=change,
+            target=services.profile.target(services.slots[n], env.afd_host, port),
+            pause=False,
         )
-        await services.answers(client, cold)
-        change = str(uuid4())
-        with socket.socket() as check:
-            check.bind((env.afd_host, env.afd_port + 1))
-        deadline = time.monotonic() + CONTROL_TIMEOUT
-        await services.inject(("F1",), before, deadline)
-        survivors = {n: before[n] for n in services.processes}
-        targets = {
-            n: {
-                "change_id": change,
-                "target": services.profile.target(
-                    services.slots[n], env.afd_host, env.afd_port + 1
-                ),
-            }
-            for n in survivors
-        }
-        report.update(change_id=change, targets=targets)
-        await asyncio.gather(
-            *(services.notify(client, n, targets[n], deadline) for n in survivors)
-        )
-        failed = {"change_id": change, "status": "failed"}
-        pending = {"change_id": change, "status": "pending"}
-        history: list[dict] = []
-        report["transitions"] = history
-        terminal: set[str] = set()
-        while True:
-            if time.monotonic() >= deadline + OBSERVATION_GRACE:
-                raise TimeoutError("Missing explicit failed status from survivors")
-            if services.identities() != survivors:
-                raise AssertionError("Survivor identity changed")
-            states = {}
-            for name in survivors:
-                status = await client.get(services.url(name, f"/afd/changes/{change}"))
-                if status.json() == failed:
-                    require(status, 200, failed)
-                    terminal.add(name)
-                else:
-                    if name in terminal:
-                        raise AssertionError(f"{name} left failed state")
-                    require(status, 200, pending)
-                states[name] = status.json()["status"]
-                if services.slots[name].attention:
-                    require(
-                        await client.post(
-                            services.url(name, "/v1/completions"), json=REQUEST
-                        ),
-                        503,
-                        "AFD service paused",
-                    )
-            if not history or states != history[-1]:
-                history.append(states)
-                save(path / "transitions.json", history)
-            if len(terminal) == len(survivors):
-                break
-            await asyncio.sleep(POLL_INTERVAL)
-        for name in survivors:
-            require(
-                await client.post(
-                    services.url(name, "/afd/topology"), json=targets[name]
-                ),
-                200,
-                failed,
-            )
-            require(
-                await client.get(services.url(name, f"/afd/changes/{change}")),
-                200,
-                failed,
-            )
-            if services.slots[name].attention:
-                require(
-                    await client.post(
-                        services.url(name, "/v1/completions"), json=REQUEST
-                    ),
-                    503,
-                    "AFD service paused",
+        for n in survivors
+    }
+    save(path / "targets.json", targets)
+    pending = path / "pending"
+    pending.mkdir()
+    first = asyncio.Event()
+    async with asyncio.TaskGroup() as group:
+        stream = group.create_task(services.stream(client, "A0", first, path, 0))
+        await asyncio.wait_for(first.wait(), STREAM_TIMEOUT)
+        if stream.done():
+            raise AssertionError("A0 stream ended before fault injection")
+        deadline = time.monotonic() + services.profile.timeout
+        await services.inject(("A1",), before, deadline)
+        # Let A0 own the earliest deadline. A real completion, not a delay,
+        # separates its submission from the two FFN submissions.
+        await services.notify(client, "A0", targets["A0"], deadline)
+        # No replacement is launched. A fresh completion cannot be buffered
+        # data from the stream started before injection.
+        async with asyncio.timeout(services.profile.timeout + OBSERVATION_GRACE):
+            if await services.answers(client, pending, only="A0") != {
+                "A0": baseline["A0"]
+            }:
+                raise AssertionError("A0 changed output during preparation")
+            await asyncio.gather(
+                *(
+                    services.notify(client, n, targets[n], deadline)
+                    for n in ("F0", "F1")
                 )
-        if services.identities() != survivors:
-            raise AssertionError("Survivor restarted during terminal replay")
-        report["isolated"] = sorted(terminal)
+            )
+            if stream.done():
+                raise AssertionError("Stream ended before all survivors were notified")
+            first.clear()
+            await first.wait()
+            status = await client.get(services.url("A0", f"/afd/changes/{change}"))
+            save(pending / "status.json", status.json())
+            require(status, 200, {"change_id": change, "status": "pending"})
+            if stream.done() or services.identities() != survivors:
+                raise AssertionError(
+                    "Lost active stream or survivor during preparation"
+                )
+            await asyncio.wait({stream}, timeout=services.profile.timeout)
+            await check_failed(client, services, targets, path)
+            await stream
+    after = services.identities()
+    save(path / "processes.json", after)
+    if after != survivors:
+        raise AssertionError("Survivor restarted during terminal replay")
+
+
+async def check_failed(
+    client: httpx.AsyncClient, services: A3Services, targets: dict, path: Path
+) -> None:
+    evidence = {}
+    for name, target in targets.items():
+        change = target["change_id"]
+        failed = {"change_id": change, "status": "failed"}
+        query = services.url(name, f"/afd/changes/{change}")
+        # A0 must already be failed when the old stream ends. FFNs were
+        # notified later; only their deadlines can still be outstanding.
+        reply = await client.get(query)
+        pending = {"change_id": change, "status": "pending"}
+        while name != "A0" and reply.json() == pending:
+            require(reply, 200, pending)
+            await asyncio.sleep(POLL_INTERVAL)
+            reply = await client.get(query)
+        require(reply, 200, failed)
+        replay = await client.post(services.url(name, "/afd/topology"), json=target)
+        require(replay, 200, failed)
+        require(await client.get(query), 200, failed)
+        rejected = await client.post(
+            services.url(name, "/v1/completions"), json=REQUEST
+        )
+        require(rejected, 503, "AFD service paused")
+        evidence[name] = {
+            "status": reply.json(),
+            "replay": [replay.status_code, replay.json()],
+            "inference": [rejected.status_code, rejected.json()],
+        }
+        save(path / "status.json", evidence)

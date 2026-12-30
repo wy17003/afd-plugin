@@ -1,8 +1,10 @@
-# A3：FULL_AFD 集成后的服务恢复回归（临时提交）
+# A3：FFN MP 在线切换与准备超时隔离（临时提交）
 
-在原单机 A3 实验主机执行。使用集成分支上紧跟正式终点 `a979c026` 的临时提交和空闲 DIE。
-脚本在 Docker 中安装本次提交、启动真实 V4 Flash 服务，并终止指定的服务进程组。
-不覆盖 A5、V4.1、CAM V2、Persistent MegaFFN、PA/DA 共享 F 或动态扩缩容。
+仅在单机 A3 的 **6 个空闲 DIE** 上运行。脚本会启动多个真实服务并向指定的旧进程组注入故障。
+三项均为 DeepSeek-V4-Flash W4A8、Compact AsyncPush、2A2F、TP1、同步 Eager、
+FFN EP4，关闭前缀缓存和投机解码。前两项给全部服务（含替代端）设置
+`AFD_EXPERIMENTAL_FFN_MP_ONLINE=1`，仅 F0 使用试验性 MP；超时项关闭开关，全员 UniProc。
+此工具不属于正式支持声明或 CI 门禁。
 
 ## 构建和安装
 
@@ -16,9 +18,7 @@ torch `2.10.0+cpu`、torch-npu `2.10.0.post7`、CANN `9.3.0.P257`。
 export A3=tests/npu/recovery_a3
 export BASE=afd-a3:recovery-pinned IFACE=eth0
 export MODEL=/home/cyz/DeepSeek-V4-Flash-w4a8-mtp
-export DSPARK_MODEL=/new_data/weight/DeepSeek-V4-Flash-DSpark-w4a8
 export TP1_DIES=8,9,10,11,12,13
-export TP2_DIES=8,9,10,11,12,13,14,15
 npu-smi info
 bash "$A3/run.sh" list
 bash "$A3/run.sh" build
@@ -30,73 +30,59 @@ bash "$A3/run.sh" build
 安装入口；第二步复用刚编好的扩展。无需在主机安装插件或挂载补丁。
 每次代码或工具提交后重新构建，默认镜像名随提交变化。启动前检查镜像标签、包版本、
 扩展路径、原生库散列、插件入口、两个 A3 后端、图恢复 ABI、DIE 数量及模型量化。
-DSpark 还核对权重索引、分片头和分词器；普通 MTP 权重不能代替 DSpark。
 
-## 分批与单项执行
+## 单项运行与补测
 
-`preview` 需要宿主机 Python 3.11–3.13 和 httpx，仅打印计划，不访问设备。
-`run` 可依次接受多个批名或单项名；按列出的顺序、每项一个新容器，失败即停。
-基础权重跑 core 和 features。DSpark 使用独立权重，不参与前两批。
+`preview` 需要宿主机 Python 3.11–3.13 和 httpx，仅打印计划，不使用设备或 Docker。
+`TP1_DIES` 必须恰好包含六个递增的 DIE 编号。容器内 `IFACE` 要有 IPv4 地址。
 
 ```bash
 bash "$A3/run.sh" preview all
-bash "$A3/run.sh" run core
-bash "$A3/run.sh" run features
-bash "$A3/run.sh" run dspark-tp2
-# 示例：仅复测多实例故障，输出到新目录
-bash "$A3/run.sh" run push-multi
+bash "$A3/run.sh" run all
+# 需要补测时仅执行对应一行，每次都创建独立目录
+bash "$A3/run.sh" run mp-survivor
+bash "$A3/run.sh" run uni-to-mp
+bash "$A3/run.sh" run online-timeout
 ```
 
-也可一次运行 `bash "$A3/run.sh" run all`。一次 Meta 预检和 8 项服务场景，
-共 9 次冷启动、12 轮正向变更、1 轮预期隔离。沿用正式
-[恢复 E2E](../../e2e/recovery/cases.py) 的命令、HTTP、进程身份、输出校验和清理。
-不对生产源码插桩。每项都执行运行时预检；独立 `preflight` 另跑 910C 的
-Push/Pull 注册、通信和取消 Meta 检查，跳过不计通过。
+`all` 按下表顺序每项启一个新容器，失败即停；可传多个不同的单项名。共三次冷启动、
+三轮正向恢复、一次预期隔离。每项独立执行环境和权重预检，复用
+[正式恢复驱动](../../e2e/recovery/recovery.py) 的进程管理、故障注入、HTTP 控制及输出校验。
 
-| 批次 | 单项 | 主要覆盖与资源 |
+| 单项 | 故障与切换 | 关键证据 |
 | --- | --- | --- |
-| core | preflight、cold-start | 6 DIE；全局 DP 对照独立编号，均开启 EP 权重过滤，恢复插件关闭 |
-| core | promotion | 6 DIE；复用 906c205b，冷启 F0 MP 拒绝在线，换 UniProc 后在线 A1、默认暂停 F1 |
-| core | push-multi | 8 DIE；TP2 AsyncPush 同一次部署，双 A、双 F、跨角色双故障 |
-| core | missing-ffn | 8 DIE；TP2 双图，不启动替代 F1，确认三端 failed、幂等重放及 A 持续 503 |
-| features | pull-tp2 | 8 DIE；MegaPull TP2 同步 Eager，在线 A1、带载 F1 连续恢复 |
-| features | dbo-async | 8 DIE；TP2 DBO + 异步调度、F FULL，带载替换 A1 |
-| features | push-sp | 8 DIE；本地 DP2 × TP2 FlashComm1，双图带载替换 F1 |
-| 单独 | dspark-tp2 | 8 DIE；DSpark TP2 双图在线 A1，再带载替换 F1 |
+| `mp-survivor` | F0 以 MP 冷启，在线替换 A1 | A0 续服；F0 的两个独立 Worker 跨轮保持，参与旧组释放和新组 probe |
+| `uni-to-mp` | 全 UniProc 冷启，默认暂停替换 F0 为 MP；同一部署在线替换 A1 | 首轮先关准入再准备，下一轮先准备再关准入，退役 epoch 与首轮候选一致 |
+| `online-timeout` | A0 带载，终止 A1 且不启动替代端，三端均 `pause=false` | A0 明确命中期限，旧流正常中止，三端失败隔离，不能误恢复或释放旧组 |
 
-`push-multi` 采用 2A2F，同一次冷启动后依次替换 `A0+A1`、`F0+F1`、
-`A1+F1`。前两轮空载，第三轮由健康的 A0 保持活跃流。每轮先向两个旧进程组
-发信号，确认两组均退出，再使用同一个变更 UUID 和同一个新 Store 通知两个存活端、
-拉起两个替代端。逐轮核对四端 ready、存活进程身份、故障进程换代、输出与冷启动
-一致，以及本轮退役的旧 epoch 对应上一轮候选 epoch。同轮不要求两个进程同时退出。
+在线轮均要求 A0 在注入前收到首个 token，通知后新发请求与冷启动输出一致、变更仍为
+`pending`、旧流仍活跃。长流保留正式 TP1 的 4096 上下文，最多生成 3968 个 token，
+忽略 EOS。每条流始终使用同一 completion ID，恰好一个 `abort`，其后只有
+`[DONE]` 和正常 HTTP EOF。提前自然结束、重复终态、后续 token 或连接截断均失败。
 
-`TP1_DIES`、`TP2_DIES` 是 6/8 DIE 资源池的名字。
-列表必须严格递增，容器中的 `IFACE` 应有 IPv4 地址。只使用每次挂载的那份权重，
-不自动修改配置。未配置 DSpark 的 MTP 目录不启用投机解码。
-
-仅 `dspark-tp2` 和 `pull-tp2` 将上下文上限调到 32768，长流最多生成 32640 个
-token，给提示词和草稿留出 128 个位置。P9 的 TP2 图模式中，首条 2048-token 流约
-53 秒就到达长度上限，替代实例约 95 秒后才切换。这里要求从注入前首个 token 到
-`abort` 和 `[DONE]` 始终是同一条 HTTP 请求、同一个 completion ID；提前结束即失败，
-不续发替代流。其余场景沿用正式 E2E 的请求和上下文长度。
+超时项的服务期限为 60 秒。先通知 A0，借上述新请求完成后再通知两个 F，使 A0 的期限
+先开始。全部通知后要求旧流再有 token 且 A0 仍为 `pending`。观察侧额外保留 30 秒
+收集响应，不延长服务期限。A0 要有本次 `stage=failed reason=deadline`，不能由提前
+关准入的常规恢复路径代替。各存活端要保持进程身份，查询及原 UUID 原载荷重放均为
+`failed`，新推理返回 503，日志无成功候选、ready、probe 或旧组销毁、释放。
+迟到成功不重开准入由 CPU 回归覆盖。前端中止不代表设备已排空。仅此场景将 A0 的
+`--shutdown-timeout` 设为 0；完成流、HTTP 和进程身份检查后才发送关停信号，
+让 A0 在退出时取消仍在调度的请求，待其进程组退出再关 FFN。保留 Worker 退出预算，
+不以关停触发的中止充当测试结果。
 
 ## 验收与归档
 
-默认输出 `afd-results/<HEAD 前 12 位>/`，可用环境变量 `OUT` 改到其他可写目录。
-每条 build/run 命令创建唯一子目录，并在正常返回或检查失败时打包为同名
-`.tar.gz`。保留构建和各测试批次的压缩包，包括首个失败，外部中断时保留未打包的目录。
-同一批次看 `selection.txt` 和批次、单项两级 `exit-code`；没有执行的项目不计入通过。
-服务驱动直接接收容器信号，完成进程组清理后才执行日志审计。默认 `docker stop`
-为清理预留 360 秒，避免在正式 E2E 的退出和回收期限内强杀驱动。
+默认输出 `afd-results/<HEAD 前 12 位>/`，可用 `OUT` 指定其他可写目录。每次
+`build` 或 `run` 创建独立目录并在退出时打包同名 `.tar.gz`，保留首次失败包和补测包。
+外部中断时保留未打包的目录。批次及单项 `exit-code` 都应为 0，未执行项不计通过。
+每项还要求 `check/run.json` 的 `acceptance_passed=true` 和 `check/audit.json`
+的 `passed=true`；进程清理有强杀或错误均失败。
 
-- 服务项同时要求退出码 0、`check/run.json` 的 `acceptance_passed=true` 和
-  `check/audit.json` 的 `passed=true`。缺失 F1 的成功指按预期隔离，不能计为恢复成功。
-- 查看 `inputs.txt`、`native.sha256`、`weights.json`、`plan.json`、`console.log`，
-  以及 `check/<profile>/` 中的实际命令、进程身份、原始日志、HTTP/SSE 和逐轮状态。
-  正向轮看 `order.json`：所有健康服务的暂停顺序和候选 epoch、每个 rank 的新组 probe、
-  健康 rank 的旧组释放。在线轮同时要求 pending 时新请求有进展、旧流仍活跃，
-  切换时中止并收到 `[DONE]`，恢复后 token ID、文本及结束原因与冷启动一致。
-- `elapsed.json` 是整轮时长，不能作准入暂停时长。外层强杀或残留按失败记录；
-  FFN FULL 内部强制回收仍是已知限制。历史 TP2 MegaPull 完整发布后 A 退出的
-  `507015` 风险未覆盖。该矩阵验证服务行为和日志中可见的执行路径，不证明实际 DBO
-  重叠、每个图桶 replay、权重地址不变、卡间远端写安全或长期无泄漏。
+- `commit.txt`、`selection.txt`、`inputs.txt`、`native.sha256`、`weights.json`、
+  `plan.json` 和 `console.log` 记录环境与计划。
+- `check/tp1/` 下查看 `control.jsonl`、启动命令、服务日志、进程身份、原始 HTTP/SSE、
+  `pending/`、`status.json` 与 `order.json`。正向每轮要求四端就绪、存活进程身份不变、
+  被替换进程换代、两个 A 的 token ID、文本和结束原因与各自冷启动一致。逐 rank 核对
+  CAM 启动 PID、probe 和旧 epoch 释放，替代端不应释放旧 epoch。
+- `elapsed.json` 是正向整轮时长，不是准入暂停时长。超时项检查可观察的旧组退役日志，
+  不能证明设备完全排空、长期无泄漏、部署访问隔离或其他执行组合安全。

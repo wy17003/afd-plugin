@@ -21,23 +21,9 @@ export AFD_E2E_API_PORT_BASE=7100 AFD_E2E_AFD_PORT=12499
 export ASCEND_RT_VISIBLE_DEVICES="$AFD_E2E_DEVICES"
 
 case_id=$1
-family=$2
 cp native.sha256 /results/native.sha256
 sha256sum --check native.sha256
-python -m tests.npu.recovery_a3.preflight "$family"
-if [[ "$case_id" == preflight ]]; then
-    python -m pip freeze > /results/pip-freeze.txt
-    npu-smi info
-    python -m pytest -q tests/npu/test_afd_async_ops.py -k 'not test_950 and not test_native_mega_meta' \
-        --junitxml=/results/meta.xml
-    python - <<'PY'
-from xml.etree import ElementTree
-cases = ElementTree.parse("/results/meta.xml").findall(".//testcase")
-if not cases or any(c.find("skipped") is not None for c in cases):
-    raise SystemExit("Incomplete or skipped A3 Meta checks")
-PY
-    exit 0
-fi
+python -m tests.npu.recovery_a3.preflight
 args=(--scenario "$case_id" --model /model --device-backend npu
     --devices "$AFD_E2E_DEVICES" --afd-host "$HCCL_IF_IP"
     --startup-timeout 1800 --output-path /results/check)
