@@ -23,7 +23,7 @@ export ASCEND_RT_VISIBLE_DEVICES="$AFD_E2E_DEVICES"
 case_id=$1
 cp native.sha256 /results/native.sha256
 sha256sum --check native.sha256
-python -m tests.npu.recovery_a3.preflight
+python -m tests.npu.recovery_a3.preflight "$2"
 args=(--scenario "$case_id" --model /model --device-backend npu
     --devices "$AFD_E2E_DEVICES" --afd-host "$HCCL_IF_IP"
     --startup-timeout 1800 --output-path /results/check)

@@ -3,10 +3,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 set -euo pipefail
 
-all=(mp-survivor uni-to-mp online-timeout)
+all=(mp-dbo-async mp-push-sp mp-dspark-tp2 mp-pull-tp2 promotion pull-tp2 push-multi)
+rechecks=(mp-survivor uni-to-mp online-timeout)
 usage() {
     echo "Usage: bash $0 {list|build|preview all/CASE ...|run all/CASE ...}"
     echo "all: ${all[*]}"
+    echo "Individual rechecks outside all: ${rechecks[*]}"
 }
 
 action=${1:-list}
@@ -22,7 +24,7 @@ for key in "$@"; do
     case "$key" in
         all) selected+=("${all[@]}") ;;
         *)
-            [[ " ${all[*]} " == *" $key "* && "$key" =~ ^[a-z0-9-]+$ ]] || {
+            [[ " ${all[*]} ${rechecks[*]} " == *" $key "* && "$key" =~ ^[a-z0-9-]+$ ]] || {
                 echo "Unknown case: $key" >&2; exit 2
             }
             selected+=("$key") ;;
@@ -75,8 +77,18 @@ for name in "${selected[@]}"; do
     [[ "$seen" != *" $name "* ]] || { echo "Duplicate case: $name" >&2; exit 2; }
     seen+="$name "
     model=${MODEL:-/home/cyz/DeepSeek-V4-Flash-w4a8-mtp}
-    dies=${TP1_DIES:-8,9,10,11,12,13}
-    count=6
+    family=w4a8
+    if [[ "$name" == mp-dspark-tp2 ]]; then
+        family=dspark
+        model=${DSPARK_MODEL:-/new_data/weight/DeepSeek-V4-Flash-DSpark-w4a8}
+    fi
+    case "$name" in
+        promotion|mp-survivor|uni-to-mp|online-timeout)
+            dies=${TP1_DIES:-8,9,10,11,12,13}; count=6 ;;
+        mp-push-sp)
+            dies=${SP_DIES:-4,5,6,7,8,9,10,11,12,13,14,15}; count=12 ;;
+        *) dies=${TP2_DIES:-8,9,10,11,12,13,14,15}; count=8 ;;
+    esac
     IFS=, read -ra ids <<< "$dies"
     [[ ${#ids[@]} == "$count" && "$dies" =~ ^[0-9]+(,[0-9]+)*$ ]] || {
         echo "$name needs $count comma-separated DIEs, got $dies" >&2; exit 2
@@ -93,7 +105,7 @@ for name in "${selected[@]}"; do
         fi
         devices+=(--device "/dev/davinci$id")
     done
-    echo "$name: W4A8 $model $dies"
+    echo "$name: $family $model $dies"
     if [[ "$action" == preview ]]; then
         python -B -m tests.npu.recovery_a3.matrix --scenario "$name" --model "$model" \
             --device-backend npu --devices "$dies" --api-port-base 7100 --afd-port 12499 \
@@ -101,7 +113,7 @@ for name in "${selected[@]}"; do
         continue
     fi
     [[ "$model" == /* && -s "$model/config.json" && -s "$model/quant_model_description.json" ]] || {
-        echo "Missing W4A8 checkpoint: $model" >&2; exit 2
+        echo "Missing $family checkpoint: $model" >&2; exit 2
     }
     folder="$batch/$name"
     mkdir "$folder"
@@ -113,7 +125,7 @@ for name in "${selected[@]}"; do
         -v /etc/ascend_install.info:/etc/ascend_install.info:ro -v "$smi:/usr/local/bin/npu-smi:ro" \
         -v "$model:/model:ro" -v "$folder:/results" \
         -e CANN=9.3.0.P257 -e "AFD_REV=$rev" -e "HCCL_SOCKET_IFNAME=$iface" -e "AFD_E2E_DEVICES=$dies" \
-        "$image_id" "$name" 2>&1 | tee "$folder/console.log"
+        "$image_id" "$name" "$family" 2>&1 | tee "$folder/console.log"
     rc=$?
     set -e
     echo "$rc" > "$folder/exit-code"

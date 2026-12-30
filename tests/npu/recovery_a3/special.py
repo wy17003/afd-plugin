@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Only the TP1 MP variants and the missing-A1 failure need local extensions."""
+"""A3 profiles, live MP identities, strict streaming and missing-A1 isolation."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import json
 import re
 import socket
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
@@ -32,24 +32,64 @@ from tests.e2e.recovery.recovery import (
 
 CONTROL_TIMEOUT = 60
 OBSERVATION_GRACE = 30
-MAX_STREAM_TOKENS = 3968  # Leave 128 positions in the formal 4096-token TP1 context.
+DEFAULT_CONTEXT = 4096
+LONG_CONTEXT = 32768
+PROMPT_AND_DRAFT_RESERVE = 128
+SP_LOCAL_DP = 2
+DBO_MAX_SEQS = 8  # Four live SSE requests plus the largest pending batch.
 MP_OPT_IN = "AFD_EXPERIMENTAL_FFN_MP_ONLINE"
 PROCESS = r"\((?:Worker|EngineCore)\S* pid=(\d+)\) [^\n]*?"
 STARTUP = (
     PROCESS + r"CAM version=v1 role=(attention|ffn) rank=(\d+) "
-    r"backend=native mode=native dispatch=dynamicQuant=1 transport=PUSH\b"
+    r"backend=native mode=native dispatch=dynamicQuant=1 transport=(PUSH|PULL)\b"
 )
 
 
 @dataclass(frozen=True)
 class A3Profile(Profile):
     mp_at: Literal["cold", "replacement"] | None = None
+    mp_trial: bool = False
     abort_on_shutdown: bool = False
+
+    @property
+    def attention_ranks(self) -> int:
+        return super().attention_ranks * (SP_LOCAL_DP if self.sp else 1)
+
+    def layout(self, env: CaseEnvironment) -> tuple[Slot, ...]:
+        slots = super().layout(env)
+        if not self.sp:
+            return slots
+        # The formal SP layout has only one A. Give each independent service
+        # a complete DP2 x TP2 group; separate DP1 services disable model SP.
+        attention, *ffn = slots
+        width = SP_LOCAL_DP * self.tp
+        return (
+            replace(attention, devices=attention.devices[:width]),
+            Slot(
+                "A1",
+                env.api_port_base + 2,
+                attention.devices[width:],
+                SP_LOCAL_DP,
+                self.tp,
+            ),
+            *ffn,
+        )
+
+    @property
+    def context_length(self) -> int:
+        return (
+            LONG_CONTEXT
+            if self.pull or self.dspark or self.sp or self.dbo
+            else DEFAULT_CONTEXT
+        )
 
     def command(
         self, env: CaseEnvironment, slot: Slot, port: int, change: str | None = None
     ) -> list[str]:
         cmd = super().command(env, slot, port, change)
+        cmd[cmd.index("--max-model-len") + 1] = str(self.context_length)
+        if self.dbo and slot.attention:
+            cmd[cmd.index("--max-num-seqs") + 1] = str(DBO_MAX_SEQS)
         if slot.name == "F0" and self.mp_at == ("replacement" if change else "cold"):
             cmd[cmd.index("--distributed-executor-backend") + 1] = "mp"
         if self.abort_on_shutdown and slot.name == "A0":
@@ -60,7 +100,7 @@ class A3Profile(Profile):
 
     def environment(self, env: CaseEnvironment, slot: Slot) -> dict[str, str]:
         settings = super().environment(env, slot)
-        settings[MP_OPT_IN] = "1" if self.mp_at else "0"
+        settings[MP_OPT_IN] = "1" if self.mp_trial else "0"
         return settings
 
 
@@ -103,6 +143,9 @@ class A3Services(Services):
     def identities(self) -> dict:
         result = super().identities()
         for name, proc in self.processes.items():
+            if self.slots[name].tp > 1:
+                # The formal driver already requires all distinct TP workers.
+                continue
             members = group_members(proc.pid)
             named = {p for p, (_, title) in members.items() if "::Worker" in title}
             generation = (
@@ -115,7 +158,7 @@ class A3Services(Services):
             # Process titles alone missed F0 in the original cold-start audit.
             # Identify live group members by the PIDs that actually opened CAM.
             startup = re.findall(STARTUP, self.f0_log.read_text(errors="replace"))
-            pids = {int(pid) for pid, _, _ in startup}
+            pids = {int(pid) for pid, *_ in startup}
             if (
                 len(pids) != self.slots[name].dp
                 or not named <= pids <= members.keys()
@@ -137,7 +180,10 @@ class A3Services(Services):
         index: int,
     ) -> None:
         payload = dict(
-            REQUEST, stream=True, ignore_eos=True, max_tokens=MAX_STREAM_TOKENS
+            REQUEST,
+            stream=True,
+            ignore_eos=True,
+            max_tokens=self.profile.context_length - PROMPT_AND_DRAFT_RESERVE,
         )
         completion_id = None
         aborted = done = False
