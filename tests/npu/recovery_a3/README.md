@@ -63,12 +63,17 @@ bash "$A3/run.sh" run online-timeout
 超时项的服务期限为 60 秒。先通知 A0，借上述新请求完成后再通知两个 F，使 A0 的期限
 先开始。全部通知后要求旧流再有 token 且 A0 仍为 `pending`。观察侧额外保留 30 秒
 收集响应，不延长服务期限。A0 要有本次 `stage=failed reason=deadline`，不能由提前
-关准入的常规恢复路径代替。各存活端要保持进程身份，查询及原 UUID 原载荷重放均为
+关准入的常规恢复路径代替。A0 还应有且仅有一次同一变更的 `AFD online expiry`
+`stage=cancel_issued`，证明本地已提交旧 CAM 停止信号，不代表设备已排空。
+各存活端要保持进程身份，查询及原 UUID 原载荷重放均为
 `failed`，新推理返回 503，日志无成功候选、ready、probe 或旧组销毁、释放。
-迟到成功不重开准入由 CPU 回归覆盖。前端中止不代表设备已排空。仅此场景将 A0 的
+迟到成功不重开准入由 CPU 回归覆盖。仅此场景将 A0 的
 `--shutdown-timeout` 设为 0；完成流、HTTP 和进程身份检查后才发送关停信号，
 让 A0 在退出时取消仍在调度的请求，待其进程组退出再关 FFN。保留 Worker 退出预算，
 不以关停触发的中止充当测试结果。
+
+仅复测超时隔离时，同步最新临时提交，按上面的环境变量重新执行 `build`，然后运行
+`bash "$A3/run.sh" run online-timeout`。该项独立冷启，无需先跑两项 MP 用例。
 
 ## 验收与归档
 
@@ -77,6 +82,11 @@ bash "$A3/run.sh" run online-timeout
 外部中断时保留未打包的目录。批次及单项 `exit-code` 都应为 0，未执行项不计通过。
 每项还要求 `check/run.json` 的 `acceptance_passed=true` 和 `check/audit.json`
 的 `passed=true`；进程清理有强杀或错误均失败。
+
+外层 `cleanup.forced` 为空也可能发生 vLLM 内部强杀。查看 `check/tp1/shutdown.json`：
+按最后一代进程身份核对每个在役 EngineCore 退出主循环，检查 vLLM 进程管理器和
+MP 执行器的强杀记录。故障注入杀掉的旧进程不参与关停检查；替代进程参与。
+普通 SIGTERM 或连接挂断不算强杀，`MPClient: complete` 也不能证明正常退出。
 
 - `commit.txt`、`selection.txt`、`inputs.txt`、`native.sha256`、`weights.json`、
   `plan.json` 和 `console.log` 记录环境与计划。

@@ -11,6 +11,13 @@ from tests.e2e.recovery.recovery import save
 from tests.npu.recovery_a3.special import PROCESS, STARTUP
 
 ROOT = Path("/results/check")
+# Pinned vLLM's process managers, kill_process_tree and MP executor. A
+# transport HUP, normal SIGTERM or "MPClient: complete" is not a kill record.
+FORCED_SHUTDOWN = re.compile(
+    r"\[shutdown\] (?:(?:Process|Subprocess) manager: force killing remaining "
+    r"process(?:es count=[1-9]\d*| .+ pid \d+)|force killing sub process .+ pid \d+|"
+    r"Executor: workers still running after SIGTERM; sending SIGKILL count=[1-9]\d*)\b"
+)
 
 
 def startup(path: Path, name: str, identity: dict, mp: bool) -> dict[str, str]:
@@ -31,6 +38,27 @@ def startup(path: Path, name: str, identity: dict, mp: bool) -> dict[str, str]:
             f"{path} {name}: wrong CAM rank or PID: {matches} {identity}"
         )
     return {rank: pid for pid, _, rank in matches}
+
+
+def check_shutdown(root: Path, logs: dict[str, Path], identities: dict) -> None:
+    evidence = {}
+    for name, log in logs.items():
+        text = log.read_text(errors="replace")
+        exited = re.findall(
+            PROCESS + r"\[shutdown\] EngineCore: exiting busy loop\b", text
+        )
+        evidence[name] = {
+            "forced": [
+                line for line in text.splitlines() if FORCED_SHUTDOWN.search(line)
+            ],
+            "missing_engine_exit": sorted(
+                identities[name]["engines"].keys() - set(exited)
+            ),
+        }
+    save(root / "shutdown.json", evidence)
+    failures = {name: item for name, item in evidence.items() if any(item.values())}
+    if failures:
+        raise AssertionError(f"Forced or incomplete vLLM shutdown: {failures}")
 
 
 def check_stage(case: str, record: dict, output_path: Path) -> None:
@@ -142,7 +170,7 @@ def check_stage(case: str, record: dict, output_path: Path) -> None:
                 )
             old_epochs.update(epoch for _, _, epoch in released)
         if timeout:
-            return
+            break
         if (
             len(old_epochs) != 1
             or "0" in old_epochs
@@ -156,6 +184,14 @@ def check_stage(case: str, record: dict, output_path: Path) -> None:
             raise AssertionError(f"{path}: inconsistent candidate epoch {epochs}")
         previous = epochs
         seen_epochs.update(epochs)
+    # The final generation map excludes every injected victim and includes
+    # its replacement (if any). Only these processes undergo normal cleanup.
+    check_shutdown(root, logs, after)
+    if timeout:
+        (change,) = changes
+        marker = f"AFD online expiry change={change} rank=0 stage=cancel_issued"
+        if logs["A0"].read_text(errors="replace").count(marker) != 1:
+            raise AssertionError("Expected one local A0 CAM cancellation on expiry")
 
 
 def main(case: str, output_path: Path = ROOT) -> None:
