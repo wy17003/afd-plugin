@@ -557,9 +557,13 @@ def test_replacement_joins_via_startup(  # long-test: concurrent cutover handsha
     ("tp", "graphs", "features", "precision", "eligible"),
     [
         (4, "both", (), "W4A8", True),
-        (4, "attention", (), "W4A8", False),
+        (4, "attention", (), "W4A8", True),
+        (4, None, (), "W4A8", True),
+        (4, "both", ("sp",), "W8A8", True),
+        (4, "ffn", ("dbo", "async"), "W4A8", True),
+        (4, "both", ("draft_graph",), "W4A8", True),
         (2, "both", (), "W8A8", True),
-        (1, "both", (), "W8A8", False),
+        (1, "both", (), "W8A8", True),
         (1, "ffn", ("dbo",), "W4A8", True),
         (2, "both", ("sp",), "W4A8", True),
         (1, None, ("async",), "W4A8", True),
@@ -931,12 +935,13 @@ def test_unresolved_pull_receiver_blocks_retirement_on_all_ranks(
     assert error in store.get(f"{prefix}/error").decode()
 
 
-@pytest.mark.parametrize("precision,online", [("W4A8", True), ("W8A8", False)])
+@pytest.mark.parametrize("buffer_mib,online", [("256", True), ("1", False)])
 def test_pull_shutdown_after_recovery_deadline_uses_fresh_budget(
-    monkeypatch, cam, precision, online
+    monkeypatch, cam, buffer_mib, online
 ):
+    monkeypatch.setenv("HCCL_BUFFSIZE", buffer_mib)
     world = RecoveryTestWorld(
-        monkeypatch, cam.connector_module, mega=True, precision=precision
+        monkeypatch, cam.connector_module, mega=True, max_tokens=16 if online else 512
     )
     assert all(m.graph_startup.online_capable is online for m in world.members)
     change = str(uuid4())
@@ -1041,14 +1046,12 @@ def test_pull_tp2_cancellation_preserves_paired_shards_for_gather(
     )
 
 
-@pytest.mark.parametrize(
-    "precision,limit,error", [("W8A8", "256", "W4A8"), ("W4A8", "1", "inbox capacity")]
-)
+@pytest.mark.parametrize("precision", ["W4A8", "W8A8"])
 def test_pull_tp2_never_falls_back_to_attention_owned_inputs(
-    monkeypatch, cam, precision, limit, error
+    monkeypatch, cam, precision
 ):
-    monkeypatch.setenv("HCCL_BUFFSIZE", limit)
-    with pytest.raises((ValueError, RuntimeError), match=error):
+    monkeypatch.setenv("HCCL_BUFFSIZE", "1")
+    with pytest.raises((ValueError, RuntimeError), match="inbox capacity"):
         RecoveryTestWorld(
             monkeypatch,
             cam.connector_module,
@@ -1059,11 +1062,13 @@ def test_pull_tp2_never_falls_back_to_attention_owned_inputs(
         )
 
 
-@pytest.mark.parametrize("pause", [False, True])
+@pytest.mark.parametrize("pause,precision", [(False, "W4A8"), (True, "W8A8")])
 def test_pull_tp2_rebinds_each_physical_slot_after_ordered_drain(
-    monkeypatch, cam, pause
+    monkeypatch, cam, pause, precision
 ):
-    world = RecoveryTestWorld(monkeypatch, cam.connector_module, tp=2, mega=True)
+    world = RecoveryTestWorld(
+        monkeypatch, cam.connector_module, tp=2, mega=True, precision=precision
+    )
     change = str(uuid4())
     deadline = monotonic() + 5
     old = [member.comm_args for member in world.members]

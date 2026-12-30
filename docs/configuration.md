@@ -100,15 +100,16 @@ mode) and `FULL` on FFN. These are configuration limits, not hardware results.
 
 | Transport | Recovery profiles | Additional conditions for online preparation |
 | --- | --- | --- |
-| AsyncPush W4A8 | Attention TP1/TP2; each role independently eager or graph | DBO, SP, async scheduling or DSpark as described below |
-| AsyncPush plain graphs | TP4 W4A8 or TP1/TP2 W8A8; synchronous, no advanced features | TP4 needs both graphs; W8A8 needs TP2 |
-| MegaPull W4A8 | Synchronous eager TP1 (optional DSpark) or plain Attention TP2; no DBO, SP or async scheduling | Sufficient FFN inbox capacity |
+| AsyncPush W4A8 or W8A8 | Attention TP1/TP2/TP4; each role independently eager or graph | DBO, SP, async scheduling or DSpark as described below |
+| MegaPull W4A8 or W8A8 | Synchronous eager TP1 (optional DSpark) or plain Attention TP2; no DBO, SP or async scheduling | Per-channel weights and sufficient FFN inbox capacity |
 
 Online preparation requires `uni` for FFN and TP1 Attention. For MegaPull,
 rebuild both kernels and the binding. Each FFN window needs one
 [slot per Attention rank](design/npu/async_ffn_runtime.md#opt-in-pull-execution-session).
 Insufficient capacity limits TP1 to immediate recovery and prevents TP2
-recovery under either policy. See [peer loss limitations](support.md).
+recovery under either policy. The native inbox layout accepts only TP1/TP2;
+only TP2 implements the cancelled multi-rank shard needed by the TP gather.
+See [peer loss limitations](support.md).
 Use the default pause for groups that only support immediate rebuild.
 Before submitting a change, the launcher must check the replacement's
 executor and profile. An online-capable group prepares a candidate even
@@ -119,7 +120,7 @@ immediate rebuild. The POST does not carry the replacement's executor.
 - For Attention DBO use `--enable-dbo` with eager execution, two native
   microbatches and no speculative decoding. FFN may still use FULL.
 - For Attention-local FlashComm1 enable `enable_flashcomm1` in the Ascend
-  additional config, TP2, local DP greater than one, EP and
+  additional config, TP2 or TP4, local DP greater than one, EP and
   `--all2all-backend allgather_reducescatter`. Separate DP1 services do not
   activate model SP. Keep SP separate from DBO and async scheduling.
 - Select `--async-scheduling` on Attention for pipelined output, optionally

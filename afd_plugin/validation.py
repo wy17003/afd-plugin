@@ -190,7 +190,6 @@ def validate_recovery_runtime(
         modes = {"FULL", "FULL_DECODE_ONLY"} if attention else {"FULL"}
         if (
             width not in (1, 2, 4)
-            or (width == 4 and advanced)
             or (
                 graph
                 and (
@@ -214,7 +213,7 @@ def validate_recovery_runtime(
         ):
             raise ValueError(
                 "advanced, graph or multi-TP recovery requires DeepSeek-V4 "
-                "TP1/TP2 or plain TP4, dynamicQuant=1, mode 0 FULL "
+                "TP1/TP2/TP4, dynamicQuant=1, mode 0 FULL "
                 "(A also FULL_DECODE_ONLY), "
                 "no LoRA, non-DSpark speculation, or EPLB"
             )
@@ -227,7 +226,7 @@ def validate_recovery_runtime(
         or (
             parallel.use_sequence_parallel_moe
             and (
-                width != 2
+                width <= 1
                 or parallel.data_parallel_size <= 1
                 or not parallel.enable_expert_parallel
                 or parallel.all2all_backend != "allgather_reducescatter"
@@ -236,7 +235,7 @@ def validate_recovery_runtime(
     ):
         raise ValueError(
             "multi-TP recovery requires local mp and no PP or CP; "
-            "Attention SP requires TP2, local DP>1 and EP allgather_reducescatter"
+            "Attention SP requires TP>1, local DP>1 and EP allgather_reducescatter"
         )
 
 

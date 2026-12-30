@@ -280,7 +280,8 @@ def test_recovery_negotiates_graph_capability_and_ffn_plan(
     [
         (("async",), "W4A8", None),
         (("dbo",), "W4A8", "features differ"),
-        (("async",), "W8A8", "requires W4A8"),
+        (("async",), "W8A8", None),
+        (("async",), None, "homogeneous"),
     ],
 )
 def test_eager_recovery_negotiates_attention_features_with_loaded_ffn(
@@ -314,8 +315,11 @@ def test_ffn_mp_trial_requires_every_vote_and_loaded_precision(
     plan = full_plan(requested="eager")
     peer = replace(plan, quantization=peer_quantization)
     errors = negotiate(owners, [None, None, plan, peer], ["push"] * 4)
-    assert not any(errors)
-    assert not any(owner.online_capable for owner in owners)
+    if peer_quantization != plan.quantization:
+        assert all("homogeneous" in str(exc) for exc in errors)
+    else:
+        assert not any(errors)
+        assert not any(owner.online_capable for owner in owners)
 
 
 def test_recovery_rejects_missing_draft_layers_before_cam_traffic():
@@ -363,7 +367,7 @@ def test_eager_ffn_cannot_bypass_graph_contract(wire, quantization, reason):
         (2, ("W8A8", "W4A8"), "homogeneous"),
         (2, ("unknown", "unknown"), "homogeneous"),
         (4, ("W4A8", "W4A8"), None),
-        (4, ("W8A8", "W8A8"), "requires W4A8"),
+        (4, ("W8A8", "W8A8"), None),
     ],
 )
 def test_graph_recovery_checks_loaded_ffn_precision_on_every_rank(tp, quants, error):
@@ -378,8 +382,7 @@ def test_graph_recovery_checks_loaded_ffn_precision_on_every_rank(tp, quants, er
         assert all(error in str(exc) for exc in errors)
     else:
         assert not any(errors)
-        expected = tp != 1
-        assert all(owner.online_capable is expected for owner in owners)
+        assert all(owner.online_capable for owner in owners)
 
 
 def test_whole_world_agrees_before_service_readiness():

@@ -373,13 +373,14 @@ class AsyncCAMGraphStartup:
                         "Async CAM recovery graph modes differ within role"
                     )
                 self.uses_graph = any(modes)
+                # The loaded executor selects the math plan. Both precisions
+                # use the same transport and cancellation protocol. Validate
+                # only after collective rejection: a failed build has no dtype.
+                if {plan.quantization for plan in plans} not in ({"W4A8"}, {"W8A8"}):
+                    raise ValueError("CAM recovery requires homogeneous W4A8 or W8A8")
                 if transport_signature.startswith("pull_v1:"):
                     if self.uses_graph:
                         raise ValueError("Async CAM graph recovery requires AsyncPush")
-                    if any(plan.quantization != "W4A8" for plan in plans):
-                        self.online_capable = False
-                        if self.pause is not None or self.attention_tp > 1:
-                            raise ValueError("Online MegaPull recovery requires W4A8")
                     if self.attention_tp > 1 and not self.online_capable:
                         raise ValueError(
                             "MegaPull TP2 recovery requires FFN inbox capacity "
@@ -391,24 +392,6 @@ class AsyncCAMGraphStartup:
                 ]
                 if any(peer != features[0] for peer in features):
                     raise ValueError("Async CAM recovery Attention features differ")
-                if self.uses_graph or features[0]:
-                    # Use the loaded executor, not a model path or CLI label.
-                    # Keep TP4 and advanced execution on the W4A8 path.
-                    quantizations = {plan.quantization for plan in plans}
-                    # Check after deterministic rejection: a failed executor
-                    # may have no precision to report. Only the plain TP2
-                    # W8A8 graph profile can prepare a second window.
-                    if self.attention_tp == 1 and quantizations == {"W8A8"}:
-                        self.online_capable = False
-                        if self.pause is not None:
-                            raise ValueError("Online W8A8 graph recovery requires TP2")
-                    if features[0] or self.attention_tp == 4:
-                        if quantizations != {"W4A8"}:
-                            raise ValueError("TP4 or advanced recovery requires W4A8")
-                    elif quantizations not in ({"W4A8"}, {"W8A8"}):
-                        raise ValueError(
-                            "Graph recovery requires homogeneous W4A8 or W8A8"
-                        )
             validate_transport = (
                 self.recovery
                 or self.mode == "full"

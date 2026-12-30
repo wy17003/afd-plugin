@@ -425,8 +425,9 @@ expected shape. The worker discards this output.
 
 Push recovery negotiates a common transport revision and one execution mode
 per role. The existing plan checks Attention feature agreement and homogeneous
-loaded FFN precision before CAM traffic. Advanced execution and TP4 require
-W4A8; plain TP1/TP2 graphs also admit W8A8. Both Push and Pull DSpark peers
+loaded FFN precision before CAM traffic. W4A8 and W8A8 select different
+compute plans but share the transport, including cancellation. TP4 uses
+the same ordered Attention fence as TP2. Both Push and Pull DSpark peers
 agree on the draft count, block size, auxiliary target layers and global
 expert range. The loaded FFN table covers that range before CAM traffic.
 If either role uses graphs, both validate the vendor capability and
@@ -460,8 +461,11 @@ and fences the device without stream abort. A surviving FFN does not consult
 the old Store during normal recovery-enabled polling. The quiet/drain
 handshake still applies to ordinary shutdown.
 
-An eligible W4A8 Pull candidate uses the same native initialization as a
+An eligible per-channel W4A8 or W8A8 Pull candidate uses the same native initialization as a
 replacement, including the device fence, status check and `pull-initialized`.
+The [native inbox layout](../../../csrc/npu/ascend_kernels/utils/op_kernel/afd_pull_layout.h)
+admits only TP1 and TP2. The [cancelled shard](../../../csrc/npu/ascend_kernels/utils/op_kernel/afd_pull_protocol.h)
+needed to finish a multi-rank gather is implemented only for TP2.
 Recovery signatures distinguish inbox-aware peers before group creation.
 The negotiated online capability selects the [FFN-local slots](../npu/async_ffn_runtime.md#opt-in-pull-execution-session)
 on cold start and every rebuild. Native init resets local commit lines and

@@ -755,10 +755,6 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 and self.vllm_config.parallel_config.distributed_executor_backend
                 == backend
             )
-        # Keep the TP4 profile on dual graphs. The plan exchange takes the
-        # intersection across both roles and validates the loaded precision.
-        if self.tp_size == 4 and not graph:
-            return False
         if attention:
             features = recovery_attention_features(self.vllm_config)
             if features not in (
