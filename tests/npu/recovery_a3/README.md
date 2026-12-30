@@ -1,7 +1,7 @@
 # A3：FFN MP 在线切换与固定拓扑回归（临时提交）
 
-仅在单机 A3 的空闲 DIE 上运行。脚本启动真实服务并向指定的旧进程组注入故障。
-均为 DeepSeek-V4-Flash W4A8、2A2F、FFN TP1 + EP4，关闭前缀缓存。每个 F 服务
+仅在单机 A3 的空闲 DIE 上运行。SP 采用 1A2F 无故障在线换组，其余场景采用
+2A2F 并向指定的旧进程组注入故障。均为 DeepSeek-V4-Flash W4A8、FFN TP1 + EP4，关闭前缀缓存。每个 F 服务
 各有本地 DP2。仅 DSpark 场景启用投机解码。实验不作为正式支持声明或 CI 门禁。
 
 ## 构建和安装
@@ -19,7 +19,6 @@ export MODEL=/home/cyz/DeepSeek-V4-Flash-w4a8-mtp
 export DSPARK_MODEL=/new_data/weight/DeepSeek-V4-Flash-DSpark-w4a8
 export TP1_DIES=8,9,10,11,12,13
 export TP2_DIES=8,9,10,11,12,13,14,15
-export SP_DIES=4,5,6,7,8,9,10,11,12,13,14,15
 npu-smi info
 bash "$A3/run.sh" list
 bash "$A3/run.sh" build
@@ -39,8 +38,8 @@ bash "$A3/run.sh" build
 ## 默认七项与单项复测
 
 `preview` 需要宿主机 Python 3.11–3.13 和 httpx，仅打印计划，不使用设备或 Docker。
-`all` 按下表顺序每项一个新容器，失败即停。共 7 次冷启动、10 轮正向变更，其中 6 轮
-在线替换 A1。每项都可独立重跑，也可传多个不同的单项名。
+`all` 按下表顺序每项一个新容器，失败即停。共 7 次冷启动、10 轮正向变更，
+包括 5 轮在线替换 A1、1 轮 SP 在线换组和 4 轮先暂停再替换。每项都可独立重跑，也可传多个不同的单项名。
 
 ```bash
 bash "$A3/run.sh" preview all
@@ -54,7 +53,7 @@ bash "$A3/run.sh" run mp-push-sp
 | 单项 | DIE | 执行与注入 |
 | --- | ---: | --- |
 | `mp-dbo-async` | 8 | Push，A TP2 Eager、DBO + 异步调度，F FULL；在线替换 A1 |
-| `mp-push-sp` | 12 | Push，两个 A 各本地 DP2 × TP2 FlashComm1，双端图；在线替换 A1 |
+| `mp-push-sp` | 8 | Push，A0 本地 DP2 × TP2 FlashComm1，双端图；带载在线换组，不终止或替换实例 |
 | `mp-dspark-tp2` | 8 | Push，A TP2、DSpark，双端图；在线替换 A1 |
 | `mp-pull-tp2` | 8 | MegaPull，A TP2，同步 Eager；在线替换 A1 |
 | `promotion` | 6 | Push，TP1 Eager；先验证在线请求 409、原 UUID 查询 404，再依次替换 F0、A1、F1 |
@@ -66,17 +65,22 @@ FFN MP，F1 始终 UniProc。后三项关闭开关：`promotion` 冷启 F0 为 M
 无候选阶段，换为 UniProc 后在线替换 A1，最后默认暂停带载替换 F1；另两项的 F 均用
 UniProc。所有 A 的 TP2 配置均使用 MP，TP1 使用 UniProc。
 
-双端图指 A 为 `FULL_DECODE_ONLY`、F 为 `FULL`。SP 使用独立的 `SP_DIES`：
-前 8 个 DIE 由 A0、A1 各占 4 个，DP 偏移 0、2，后 4 个由 F0、F1 平分。
-拆成两套 DP1 不会激活 SP。DBO 使用 4 条 A0 并发流，A 端将 `--max-num-seqs`
+双端图指 A 为 `FULL_DECODE_ONLY`、F 为 `FULL`。SP 共用 `TP2_DIES`：
+前 4 个 DIE 给 A0，后 4 个由 F0、F1 平分。A0 保留本地 DP2，拆成两套 DP1 不会激活 SP。
+以新 UUID 和 Store 地址、原成员和 `pause=false` 先通知 A0 和 MP F0；
+确认 A0 在 `pending` 期间完成新请求且旧流仍有进展后，再通知 F1 完成换组。
+三端进程身份必须不变，8 个 rank 均须退役旧组并通过新组 probe。结果在
+`check/tp2/1-rotate/`，整轮耗时包含续服检查，不计为实例故障恢复。
+
+DBO 使用 4 条 A0 并发流，A 端将 `--max-num-seqs`
 调为 8，为并行短请求留出容量。
 
 ## 验收口径与保留复测
 
 复用[正式恢复驱动](../../e2e/recovery/recovery.py) 的进程管理、故障注入、HTTP 控制及输出校验。
-在线轮均要求 A0 在注入前收到首个 token，通知后新发请求与冷启动输出一致、变更仍为
+在线轮均要求 A0 在变更前收到首个 token，通知后新发请求与冷启动输出一致、变更仍为
 `pending`、旧流仍活跃。图或 DBO 只在 A0 核对准备期的 1、2、4 三批请求，
-冷启和恢复后核对两个 A。TP2 在线项的上下文上限为 32768，其余为 4096。
+冷启和变更后核对全部在役 A。TP2 在线项的上下文上限为 32768，其余为 4096。
 长流预留 128 个位置，忽略 EOS。每条流始终使用同一 completion ID，恰好一个
 `abort`，其后只有 `[DONE]` 和正常 HTTP EOF。提前自然结束、重复终态、
 后续 token 或连接截断均失败。
@@ -123,8 +127,8 @@ Attention、FFN MP、Eager 和其他强杀不在该例外内。
 - `commit.txt`、`selection.txt`、`inputs.txt`、`native.sha256`、`weights.json`、
   `plan.json` 和 `console.log` 记录环境与计划。
 - `check/<tp1 或 tp2>/` 下查看 `control.jsonl`、启动命令、服务日志、进程身份、原始 HTTP/SSE、
-  `pending/`、`status.json` 与 `order.json`。正向每轮要求四端就绪、存活进程身份不变、
-  被替换进程换代、两个 A 的 token ID、文本和结束原因与各自冷启动一致。逐 rank 核对
+  `pending/`、`status.json` 与 `order.json`。正向每轮要求全员就绪、存活进程身份不变、
+  被替换进程换代、各 A 的 token ID、文本和结束原因与各自冷启动一致。逐 rank 核对
   CAM 启动 PID、probe 和旧 epoch 释放，替代端不应释放旧 epoch。
 - `elapsed.json` 是正向整轮时长，不是准入暂停时长。超时项检查可观察的旧组退役日志，
   不能证明设备完全排空、实际 DBO 重叠、各图桶 replay 或长期无泄漏。MegaPull 不向被杀的

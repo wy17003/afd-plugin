@@ -21,7 +21,7 @@ from tests.npu.recovery_a3.special import (
     MP_OPT_IN,
     A3Profile,
     A3Services,
-    isolate,
+    change_without_replacement,
 )
 from tests.npu.recovery_a3.verify import main as audit
 
@@ -53,7 +53,7 @@ CASES = (
                 attention_graph=DECODE,
                 ffn_graph=True,
             ),
-            (("A1",),),
+            ((),),  # One in-place change; no process is a fault victim.
         ),
     ),
     (
@@ -163,22 +163,26 @@ async def drive(services: A3Services, record: dict) -> None:
             require(reply, 409, "online preparation unavailable")
             require(query, 404, "Unknown AFD change")
         for index, victims in enumerate(record["replacements"], 1):
-            path = services.path / f"{index}-{'-'.join(victims)}"
+            path = services.path / f"{index}-{'-'.join(victims) or 'rotate'}"
             if not record["replace"]:
-                await isolate(client, services, before, baseline, path)
-                record["isolated"] = sorted(services.processes)
-                return
-            online = victims == record["online_replacement"]
-            before = await services.replace(
-                client,
-                before,
-                victims,
-                path,
-                env.afd_port + index,
-                streaming=record["stream_last"]
-                and index == len(record["replacements"]),
-                online_baseline={"A0": baseline["A0"]} if online else None,
-            )
+                before = await change_without_replacement(
+                    client, services, before, baseline, path, victims
+                )
+                if victims:
+                    record["isolated"] = sorted(services.processes)
+                    return
+            else:
+                online = victims == record["online_replacement"]
+                before = await services.replace(
+                    client,
+                    before,
+                    victims,
+                    path,
+                    env.afd_port + index,
+                    streaming=record["stream_last"]
+                    and index == len(record["replacements"]),
+                    online_baseline={"A0": baseline["A0"]} if online else None,
+                )
             if (
                 await services.answers(client, path) != baseline
                 or services.identities() != before
@@ -198,11 +202,10 @@ def main() -> None:
     ):
         raise ValueError(f"Expected {required} distinct ascending DIEs")
     record = config[0]
-    # The formal Stage can only mark the first fault online; here it is
-    # always a single A1 fault, including after an executor change.
+    # Match by victims, including the empty set for the SP rotation.
     del record["online_first"]
     record.update(
-        replace=name != "online-timeout",
+        replace=name not in ("online-timeout", "mp-push-sp"),
         online_replacement=("A1",) if ("A1",) in stage.replacements else (),
         environment={MP_OPT_IN: "1" if record["profile"]["mp_trial"] else "0"},
     )

@@ -85,8 +85,6 @@ for name in "${selected[@]}"; do
     case "$name" in
         promotion|mp-survivor|uni-to-mp|online-timeout)
             dies=${TP1_DIES:-8,9,10,11,12,13}; count=6 ;;
-        mp-push-sp)
-            dies=${SP_DIES:-4,5,6,7,8,9,10,11,12,13,14,15}; count=12 ;;
         *) dies=${TP2_DIES:-8,9,10,11,12,13,14,15}; count=8 ;;
     esac
     IFS=, read -ra ids <<< "$dies"

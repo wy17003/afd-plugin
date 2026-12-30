@@ -9,7 +9,7 @@ from pathlib import Path
 
 from tests.e2e.recovery.config import ATTENTION_REPLICAS, FFN_RANKS
 from tests.e2e.recovery.recovery import save
-from tests.npu.recovery_a3.special import MP_OPT_IN, PROCESS, SP_LOCAL_DP, STARTUP
+from tests.npu.recovery_a3.special import MP_OPT_IN, PROCESS, STARTUP
 
 ROOT = Path("/results/check")
 # Pinned vLLM's process managers, kill_process_tree and MP executor. A
@@ -112,7 +112,9 @@ def check_plan(case: str, record: dict) -> None:
     }:
         raise AssertionError(f"Stage failed or outer cleanup forced: {record}")
     timeout = case == "online-timeout"
+    rotate = case == "mp-push-sp"
     expected = {
+        "mp-push-sp": [[]],
         "uni-to-mp": [["F0"], ["A1"]],
         "promotion": [["F0"], ["A1"], ["F1"]],
         "pull-tp2": [["A1"], ["F1"]],
@@ -126,8 +128,9 @@ def check_plan(case: str, record: dict) -> None:
     decode = case in {"mp-push-sp", "mp-dspark-tp2"}
     if (
         record["replacements"] != expected
-        or record["replace"] == timeout
-        or record["online_replacement"] != ([] if case == "push-multi" else ["A1"])
+        or record["replace"] == (timeout or rotate)
+        or record["online_replacement"]
+        != ([] if rotate or case == "push-multi" else ["A1"])
         or record.get("stream_last", False)
         != (case in {"promotion", "pull-tp2", "push-multi"})
         or profile["mp_at"] != mp_at
@@ -160,10 +163,11 @@ def check_stage(case: str, record: dict, output_path: Path) -> list[str]:
             raise AssertionError("Expected cold MP rejection without a recorded change")
     slots = {slot["name"]: slot for slot in record["slots"]}
     attention_ranks = ATTENTION_REPLICAS * profile["tp"]
-    if profile["sp"]:
-        attention_ranks *= SP_LOCAL_DP
     identities = json.loads((cold / "processes.json").read_bytes())
-    logs = {name: cold / f"{name}.log" for name in ("A0", "A1", "F0", "F1")}
+    names = ("A0", "F0", "F1") if profile["sp"] else ("A0", "A1", "F0", "F1")
+    if slots.keys() != set(names) or identities.keys() != slots.keys():
+        raise AssertionError("Unexpected cold service layout")
+    logs = {name: cold / f"{name}.log" for name in names}
     owners = {
         n: startup(cold, slots[n], identities[n], profile, attention_ranks)
         for n in logs
@@ -177,7 +181,7 @@ def check_stage(case: str, record: dict, output_path: Path) -> list[str]:
     changes: set[str] = set()
     stores: set[tuple[str, int]] = set()
     for index, victims in enumerate(record["replacements"], 1):
-        path = root / f"{index}-{'-'.join(victims)}"
+        path = root / f"{index}-{'-'.join(victims) or 'rotate'}"
         targets = json.loads((path / "targets.json").read_bytes())
         (change,) = {item["change_id"] for item in targets.values()}
         (store,) = {

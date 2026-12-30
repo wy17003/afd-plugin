@@ -9,7 +9,7 @@ import json
 import re
 import socket
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
@@ -35,7 +35,6 @@ OBSERVATION_GRACE = 30
 DEFAULT_CONTEXT = 4096
 LONG_CONTEXT = 32768
 PROMPT_AND_DRAFT_RESERVE = 128
-SP_LOCAL_DP = 2
 DBO_MAX_SEQS = 8  # Four live SSE requests plus the largest pending batch.
 MP_OPT_IN = "AFD_EXPERIMENTAL_FFN_MP_ONLINE"
 PROCESS = r"\((?:Worker|EngineCore)\S* pid=(\d+)\) [^\n]*?"
@@ -50,30 +49,6 @@ class A3Profile(Profile):
     mp_at: Literal["cold", "replacement"] | None = None
     mp_trial: bool = False
     abort_on_shutdown: bool = False
-
-    @property
-    def attention_ranks(self) -> int:
-        return super().attention_ranks * (SP_LOCAL_DP if self.sp else 1)
-
-    def layout(self, env: CaseEnvironment) -> tuple[Slot, ...]:
-        slots = super().layout(env)
-        if not self.sp:
-            return slots
-        # The formal SP layout has only one A. Give each independent service
-        # a complete DP2 x TP2 group; separate DP1 services disable model SP.
-        attention, *ffn = slots
-        width = SP_LOCAL_DP * self.tp
-        return (
-            replace(attention, devices=attention.devices[:width]),
-            Slot(
-                "A1",
-                env.api_port_base + 2,
-                attention.devices[width:],
-                SP_LOCAL_DP,
-                self.tp,
-            ),
-            *ffn,
-        )
 
     @property
     def context_length(self) -> int:
@@ -243,13 +218,15 @@ class A3Services(Services):
         )
 
 
-async def isolate(
+async def change_without_replacement(
     client: httpx.AsyncClient,
     services: A3Services,
     before: dict,
     baseline: dict,
     path: Path,
-) -> None:
+    victims: tuple[str, ...],
+) -> dict:
+    """Rotate all SP members in place, or time out with A1 missing."""
     env = services.env
     change = str(uuid4())
     port = env.afd_port + 1
@@ -257,7 +234,7 @@ async def isolate(
         check.bind((env.afd_host, port))
     path.mkdir()
     save(path / "before.json", before)
-    survivors = {n: identity for n, identity in before.items() if n != "A1"}
+    survivors = {n: identity for n, identity in before.items() if n not in victims}
     targets = {
         n: dict(
             change_id=change,
@@ -274,27 +251,33 @@ async def isolate(
         stream = group.create_task(services.stream(client, "A0", first, path, 0))
         await asyncio.wait_for(first.wait(), STREAM_TIMEOUT)
         if stream.done():
-            raise AssertionError("A0 stream ended before fault injection")
-        deadline = time.monotonic() + services.profile.timeout
-        await services.inject(("A1",), before, deadline)
-        # Let A0 own the earliest deadline. A real completion, not a delay,
-        # separates its submission from the two FFN submissions.
+            raise AssertionError("A0 stream ended before topology change")
+        started = time.monotonic()
+        deadline = started + services.profile.timeout
+        if victims:
+            await services.inject(victims, before, deadline)
         await services.notify(client, "A0", targets["A0"], deadline)
-        # No replacement is launched. A fresh completion cannot be buffered
-        # data from the stream started before injection.
-        async with asyncio.timeout(services.profile.timeout + OBSERVATION_GRACE):
+        if not victims:
+            # Let the MP FFN join preparation. Hold back F1 until a fresh
+            # request proves progress; no replacement startup delays cutover.
+            await services.notify(client, "F0", targets["F0"], deadline)
+        # Only the expected failure needs observation time beyond expiry.
+        grace = OBSERVATION_GRACE if victims else 0
+        async with asyncio.timeout(deadline - time.monotonic() + grace):
             if await services.answers(client, pending, only="A0") != {
                 "A0": baseline["A0"]
             }:
                 raise AssertionError("A0 changed output during preparation")
-            await asyncio.gather(
-                *(
-                    services.notify(client, n, targets[n], deadline)
-                    for n in ("F0", "F1")
+            if victims:
+                # Missing A1 keeps the timeout round pending even with both FFNs.
+                await asyncio.gather(
+                    *(
+                        services.notify(client, n, targets[n], deadline)
+                        for n in ("F0", "F1")
+                    )
                 )
-            )
             if stream.done():
-                raise AssertionError("Stream ended before all survivors were notified")
+                raise AssertionError("Stream ended during online preparation")
             first.clear()
             await first.wait()
             status = await client.get(services.url("A0", f"/afd/changes/{change}"))
@@ -304,13 +287,27 @@ async def isolate(
                 raise AssertionError(
                     "Lost active stream or survivor during preparation"
                 )
-            await asyncio.wait({stream}, timeout=services.profile.timeout)
-            await check_failed(client, services, targets, path)
-            await stream
+            if victims:
+                await asyncio.wait({stream}, timeout=services.profile.timeout)
+                await check_failed(client, services, targets, path)
+                await stream
+            else:
+                await services.notify(client, "F1", targets["F1"], deadline)
+                await stream
+                after = await services.ready(client, path, deadline, change)
+                save(path / "elapsed.json", {"seconds": time.monotonic() - started})
+                for name, target in targets.items():
+                    reply = await client.post(
+                        services.url(name, "/afd/topology"), json=target
+                    )
+                    require(reply, 200, {"change_id": change, "status": "ready"})
+                if after != survivors:
+                    raise AssertionError("A service restarted during SP cutover")
     after = services.identities()
     save(path / "processes.json", after)
     if after != survivors:
         raise AssertionError("Survivor restarted during terminal replay")
+    return after
 
 
 async def check_failed(
