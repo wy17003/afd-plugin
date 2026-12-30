@@ -404,6 +404,7 @@ class RecoveryTestWorld:
         role = "attention" if attention else "ffn"
         config.model_config.enforce_eager = self.graph_role not in (role, "both")
         config.kv_transfer_config = None
+        config.cache_config = SimpleNamespace(enable_prefix_caching=False)
         config.model_config.hf_text_config = SimpleNamespace(
             model_type="deepseek_v4", num_hidden_layers=4
         )
@@ -415,7 +416,6 @@ class RecoveryTestWorld:
                 ),
             )
             config.lora_config = None
-            config.cache_config = SimpleNamespace(enable_prefix_caching=False)
             config.parallel_config.__dict__.update(
                 nnodes_within_dp=1,
                 pipeline_parallel_size=1,

@@ -143,6 +143,9 @@ def validate_recovery_runtime(
             "AFD recovery requires DeepSeek-V4 without serial microbatching "
             "or KV transfer"
         )
+    # Aborting an unfinished prefill does not invalidate cached block hashes.
+    if attention and config.cache_config.enable_prefix_caching:
+        raise ValueError("AFD recovery requires disabling prefix caching on Attention")
     spec = config.speculative_config
     if (
         parallel._api_process_count != 1
@@ -204,7 +207,6 @@ def validate_recovery_runtime(
                 )
             )
             or parallel.enable_eplb
-            or (attention and config.cache_config.enable_prefix_caching)
             or coerce_extra_positive_int(
                 extra.get("dynamicQuant", 0), field_name="dynamicQuant"
             )
@@ -214,7 +216,7 @@ def validate_recovery_runtime(
                 "advanced, graph or multi-TP recovery requires DeepSeek-V4 "
                 "TP1/TP2 or plain TP4, dynamicQuant=1, mode 0 FULL "
                 "(A also FULL_DECODE_ONLY), "
-                "no prefix caching, LoRA, non-DSpark speculation, or EPLB"
+                "no LoRA, non-DSpark speculation, or EPLB"
             )
     if attention and (
         (width > 1 and parallel.distributed_executor_backend != "mp")

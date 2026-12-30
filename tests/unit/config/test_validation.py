@@ -1079,6 +1079,32 @@ def test_cam_receive_capacity_validates_native_float32_envelope(
 
 
 @pytest.mark.parametrize(
+    ("role", "tp"), [("attention", 1), ("attention", 2), ("ffn", 1)]
+)
+def test_eager_prefix_caching_only_blocks_attention_recovery(role, tp):
+    config = npu_async_cam_target_graph_config(
+        role=role,
+        tensor_parallel_size=tp,
+        _api_process_count=1,
+        nnodes_within_dp=1,
+        distributed_executor_backend="mp" if tp > 1 else "uni",
+    )
+    config.model_config.enforce_eager = True
+    fields = config.additional_config["afd"]
+    fields["dp_rank_offset" if role == "attention" else "ep_rank_offset"] = 0
+    afd = afd_config_from_mapping(fields)
+    validate_recovery_runtime(config, afd)
+
+    config.cache_config.enable_prefix_caching = True
+    validate_npu_model_runner_v2_config(config, expected_role=role, device_type="npu")
+    if role == "attention":
+        with pytest.raises(ValueError, match="prefix caching"):
+            validate_recovery_runtime(config, afd)
+    else:
+        validate_recovery_runtime(config, afd)
+
+
+@pytest.mark.parametrize(
     ("width", "mode", "pull", "allowed"),
     [
         (1, "FULL", False, True),
