@@ -50,8 +50,10 @@ class AFDTopologyManager:
         config: AFDConfig,
         client: AsyncMPClient,
         clock: Callable[[], float],
+        isolate_requests: Callable[[], None] | None,
     ) -> None:
         self._client = client
+        self._isolate_requests = isolate_requests
         self._generation = 0
         self._local_ranks = list(client.engine_ranks_managed)
         self._config = config
@@ -74,10 +76,11 @@ class AFDTopologyManager:
         client: AsyncMPClient,
         *,
         clock: Callable[[], float] = time.monotonic,
+        isolate_requests: Callable[[], None] | None = None,
     ) -> AFDTopologyManager:
         """Probe all local ranks before exposing the manager to HTTP requests."""
         validate_recovery_config(config)
-        manager = cls(config, client, clock)
+        manager = cls(config, client, clock, isolate_requests)
         if not manager._local_ranks or manager._local_ranks != list(range(local_size)):
             raise ValueError(
                 "AFD recovery requires all local EngineCore ranks in order"
@@ -195,12 +198,22 @@ class AFDTopologyManager:
             return
         # Publish failure *before* cancelling the task. An engine RPC
         # may be unable to return, or deliver stale success after cancellation.
+        try:
+            self._fail(change, "deadline")
+        finally:
+            if self._task is not None:
+                self._task.cancel()
+
+    def _fail(self, change: Change, reason: str) -> None:
+        """Fail closed even when candidate preparation never reached RECOVER."""
         self._accepting = False
-        self._changes[change_id] = replace(
-            change, status="failed", error="recovery deadline expired"
-        )
-        if self._task is not None:
-            self._task.cancel()
+        error = "recovery deadline expired" if reason == "deadline" else reason
+        self._changes[change.change_id] = replace(change, status="failed", error=error)
+        logger.error("AFD change=%s stage=failed reason=%s", change.change_id, reason)
+        # The event loop cannot wait for a remote abort here. This local fence
+        # neither proves device quiescence nor authorizes CAM retirement.
+        if self._isolate_requests is not None:
+            self._isolate_requests()
 
     def _check_ranks(self, method: str, ranks: list[int]) -> None:
         # call_utility_all_async returns results in managed engine order.
@@ -258,6 +271,7 @@ class AFDTopologyManager:
     async def _run(self, change: Change) -> None:
         change_id = change.change_id
         args = (str(change_id), self._generation, self._deadline)
+        failure: str | None = None
         try:
             if self._clock() >= self._deadline:
                 raise TimeoutError
@@ -311,14 +325,15 @@ class AFDTopologyManager:
                 await self._call_all("afd_resume", *args)
                 self._online = online is True
                 self._generation += 1
-        except TimeoutError:
-            change = replace(change, status="failed", error="recovery deadline expired")
         except (asyncio.CancelledError, Exception) as exc:
             # Engine exceptions can contain model inputs or credentials.
-            change = replace(change, status="failed", error=type(exc).__name__)
-        else:
-            change = replace(change, status="ready")
-        if self._changes[change_id].status == "pending":
-            self._accepting = change.status == "ready"
-            self._changes[change_id] = change
-            logger.info("AFD change=%s stage=%s", change_id, change.status)
+            expired = isinstance(exc, TimeoutError) or self._clock() >= self._deadline
+            failure = "deadline" if expired else type(exc).__name__
+        if self._changes[change_id].status != "pending":
+            return
+        if failure is not None:
+            self._fail(change, failure)
+            return
+        self._accepting = True
+        self._changes[change_id] = replace(change, status="ready")
+        logger.info("AFD change=%s stage=ready", change_id)

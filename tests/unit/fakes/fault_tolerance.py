@@ -118,6 +118,34 @@ class UtilityClient:
         return [0, 1]
 
 
+class FrontendOutputs:
+    """Model the pinned OutputProcessor's local delivery and abort contract."""
+
+    def __init__(self):
+        self.request_states = {}
+        self.parent_requests = {}
+
+    def register(self, request_id):
+        stream: list[str] = []
+        self.request_states[request_id] = stream
+        return stream
+
+    def publish(self, request_id, token):
+        if request_id in self.request_states:
+            self.request_states[request_id].append(token)
+
+    def abort_requests(self, request_ids, internal):
+        aborted = []
+        for request_id in request_ids:
+            if request_id in self.parent_requests:
+                children = self.parent_requests.pop(request_id)
+                aborted.extend(self.abort_requests(children, internal))
+            elif internal and request_id in self.request_states:
+                self.request_states.pop(request_id).append("abort")
+                aborted.append(request_id)
+        return aborted
+
+
 class PausedClient(UtilityClient):
     """Hold a local engine reply until the frontend test releases it."""
 

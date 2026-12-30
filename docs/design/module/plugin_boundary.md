@@ -110,7 +110,12 @@ old service open until candidate consensus. Only unanimous pre-group plan
 rejection preserves the prior admission state and permits a fresh attempt.
 An already fenced retry reuses the completed fence without advancing the
 generation. Ambiguous failures and expiry close admission, even if a pending
-RPC cannot be cancelled.
+RPC cannot be cancelled. During online preparation the EngineCore may never
+receive RECOVER. On terminal failure the Attention frontend therefore fences
+late registrations and uses its local OutputProcessor to abort outstanding
+requests, including parallel samples. This runs on the API event loop without
+waiting for another RPC. Late engine outputs find no live collector. This
+does not prove device drain or permit old CAM resources to be released.
 
 All phases share one monotonic deadline.
 Each replacement Worker writes an exclusive [local record](../../../afd_plugin/v1/fault_tolerance/replacement.py)

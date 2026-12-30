@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 import asyncio
+import sys
 from argparse import Namespace
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -11,8 +13,10 @@ from fastapi.responses import JSONResponse
 from httpx import ASGITransport, AsyncClient
 
 from afd_plugin.entrypoints.serve.fault_tolerance.api_router import AFDTopologyEndpoints
+from afd_plugin.v1.fault_tolerance.manager import AFDTopologyManager
 from tests.unit.fakes.fault_tolerance import (
     CHANGE,
+    FrontendOutputs,
     PausedClient,
     UtilityClient,
     ft_wire,  # noqa: F401
@@ -63,7 +67,7 @@ async def test_tp_rejects_uncoordinated_execution(tp_service, key, value):
         await client_for(tp_service)
 
 
-async def client_for(config, *, core=None):
+async def client_for(config, *, core=None, frontend=None):
     app = FastAPI()
 
     # Model only vLLM's HTTP mapping. FastAPI still validates the actual AFD
@@ -78,12 +82,11 @@ async def client_for(config, *, core=None):
 
     endpoints = AFDTopologyEndpoints()
     endpoints.attach_router(app)
-    engine = (
-        SimpleNamespace(vllm_config=config, engine_core=core or UtilityClient())
-        if config
-        else None
-    )
-    await endpoints.init_state(engine, app.state, Namespace())
+    if frontend is None and config:
+        frontend = SimpleNamespace(
+            vllm_config=config, engine_core=core or UtilityClient()
+        )
+    await endpoints.init_state(frontend, app.state, Namespace())
     return AsyncClient(transport=ASGITransport(app=app), base_url="http://a0")
 
 
@@ -170,6 +173,91 @@ async def test_pending_online_round_accepts_inference_until_candidate():
         core.release.set()
         await core.finished.wait()
         assert (await client.get(f"/afd/changes/{CHANGE}")).json()["status"] == "ready"
+
+
+@pytest.fixture
+def online_frontend(monkeypatch):
+    monkeypatch.setitem(
+        sys.modules, "vllm.exceptions", SimpleNamespace(EngineFaultedError=RuntimeError)
+    )
+    core = PausedClient(
+        pause_at="afd_prepare_candidate",
+        fail_at="afd_prepare_candidate",
+        failure=[(0, 123), (1, 123)],
+    )
+    core.online = True
+    outputs = FrontendOutputs()
+    config = service_config()
+    config.additional_config["afd"]["control_timeout_s"] = 60
+    return SimpleNamespace(
+        vllm_config=config,
+        engine_core=core,
+        output_processor=outputs,
+        check_admission=lambda **kwargs: None,
+    )
+
+
+@pytest.mark.parametrize("expire_first", [True, False], ids=["expiry", "late-rpc"])
+async def test_online_timeout_finishes_live_outputs_before_a_late_reply(
+    monkeypatch, online_frontend, expire_first
+):
+    now = 10.0
+    monkeypatch.setattr(
+        AFDTopologyManager,
+        "connect",
+        partial(AFDTopologyManager.connect, clock=lambda: now),
+    )
+    frontend = online_frontend
+    core = frontend.engine_core
+    outputs = frontend.output_processor
+    stream = outputs.register("live")
+    child = outputs.register("sample")
+    outputs.parent_requests["parent"] = ["sample"]
+    body = target().model_dump(mode="json") | {"pause": False}
+    path = f"/afd/changes/{CHANGE}"
+    async with await client_for(frontend.vllm_config, frontend=frontend) as client:
+        assert (await client.post("/afd/topology", json=body)).status_code == 202
+        await asyncio.wait_for(core.started.wait(), 5)
+        outputs.publish("live", "token")
+        assert stream == ["token"]
+        now += frontend.vllm_config.additional_config["afd"]["control_timeout_s"]
+        try:
+            if expire_first:
+                assert (await client.get(path)).json()["status"] == "failed"
+                await asyncio.wait_for(core.cancelled.wait(), 5)
+                assert stream == ["token", "abort"]
+        finally:
+            core.release.set()
+        await asyncio.wait_for(core.finished.wait(), 5)
+        outputs.publish("live", "late")
+        assert stream == ["token", "abort"]
+        assert child == ["abort"] and not outputs.parent_requests
+        with pytest.raises(RuntimeError):
+            frontend.check_admission(request_id="still-tokenizing")
+        failed = {"change_id": str(CHANGE), "status": "failed"}
+        assert (await client.get(path)).json() == failed
+        assert (await client.post("/afd/topology", json=body)).json() == failed
+        assert (await client.post("/v1/completions")).status_code == 503
+
+
+async def test_online_plan_rejection_keeps_registered_streams_open(online_frontend):
+    core = online_frontend.engine_core
+    core.failure = [(0, 0), (1, 0)]
+    outputs = online_frontend.output_processor
+    stream = outputs.register("live")
+    body = target().model_dump(mode="json") | {"pause": False}
+    async with await client_for(
+        online_frontend.vllm_config, frontend=online_frontend
+    ) as client:
+        assert (await client.post("/afd/topology", json=body)).status_code == 202
+        core.release.set()
+        await asyncio.wait_for(core.finished.wait(), 5)
+        result = await client.get(f"/afd/changes/{CHANGE}")
+        assert result.json()["status"] == "failed"
+        outputs.publish("live", "token")
+        assert stream == ["token"]
+        online_frontend.check_admission(request_id="next")
+        assert (await client.post("/v1/completions")).status_code == 200
 
 
 @pytest.mark.parametrize(

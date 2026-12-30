@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from argparse import Namespace
+from functools import partial
 from typing import TYPE_CHECKING, Literal, cast
 from uuid import UUID
 
@@ -15,6 +16,8 @@ from starlette.datastructures import State
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from afd_plugin.compat.patches.async_llm import isolate_attention
+from afd_plugin.compat.vllm import is_target_vllm_compatible
 from afd_plugin.config import parse_optional_afd_config
 from afd_plugin.v1.fault_tolerance.manager import (
     AFDTopologyManager,
@@ -136,8 +139,16 @@ class AFDTopologyEndpoints:
             return
         validate_recovery_runtime(config, afd)
         # vLLM serve supplies AsyncLLM. Reuse its managed engine sockets.
+        frontend = cast("AsyncLLM", engine_client)
+        if not is_target_vllm_compatible():
+            raise RuntimeError("AFD recovery requires the pinned vLLM frontend")
         state.afd_topology_manager = await AFDTopologyManager.connect(
             afd,
             config.parallel_config.data_parallel_size,
-            cast("AsyncLLM", engine_client).engine_core,
+            frontend.engine_core,
+            isolate_requests=(
+                partial(isolate_attention, frontend)
+                if afd.is_attention_server
+                else None
+            ),
         )
