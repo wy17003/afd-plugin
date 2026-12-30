@@ -132,6 +132,7 @@ class MegaFFNServiceBinding:
 
 
 AFD_ASYNC_CAM_GROUP_NAME = "afd_async_cam"
+_FFN_MP_ONLINE_ENV = "AFD_EXPERIMENTAL_FFN_MP_ONLINE"
 HCCL_DEFAULT_BUFFER_MIB = 408
 HCCL_MAX_BUFFER_MIB = 32768
 MIB = 1024 * 1024
@@ -780,6 +781,24 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             and self.vllm_config.parallel_config.distributed_executor_backend == backend
         )
 
+    def _supports_ffn_mp_trial(self) -> bool:
+        """Vote separately so an MP FFN cannot inherit an advanced A profile."""
+        parallel = self.vllm_config.parallel_config
+        backend = parallel.distributed_executor_backend
+        return (
+            os.environ.get(_FFN_MP_ONLINE_ENV) == "1"
+            and isinstance(self._session, PushCAMSession)
+            and self.dynamic_quant == 1
+            and self.tp_size == 1
+            and parallel.tensor_parallel_size == 1
+            and not self.graph_startup.graph_recovery
+            and not recovery_attention_features(self.vllm_config)
+            and self.vllm_config.lora_config is None
+            and (
+                backend == "uni" or (self.afd_config.is_ffn_server and backend == "mp")
+            )
+        )
+
     def _initialize_graph_startup(
         self,
         store: Store,
@@ -815,6 +834,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         signature = self._session.signature_prefix + repr(geometry)
         if startup.recovery:
             startup.online_capable = self._supports_online()
+            startup.ffn_mp_trial = self._supports_ffn_mp_trial()
             if not self.extra_info.ffn_mega_moe:
                 signature += ":push_roles_v2"
             startup.attention_tp = self.tp_size
@@ -1121,7 +1141,11 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         """
         change_id = str(UUID(change_id))
         recovery = self._recovery
-        if recovery is None or not self._supports_online():
+        if (
+            recovery is None
+            or not self.graph_startup.online_capable
+            or not (self._supports_online() or self._supports_ffn_mp_trial())
+        ):
             raise ValueError("Online preparation requires eligible CAM recovery")
         remaining_seconds(deadline)
         with torch.npu.stream(torch.npu.Stream(device=f"npu:{self.local_rank}")):

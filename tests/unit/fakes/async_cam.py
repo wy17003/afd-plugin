@@ -327,8 +327,10 @@ class RecoveryTestWorld:
         features=(),
         precision="W4A8",
         max_tokens=16,
+        mp_ranks=(),
     ):
         self.tp = tp
+        self.mp_ranks = mp_ranks
         self.features = features
         self.precision = precision
         self.max_tokens = max_tokens
@@ -387,7 +389,9 @@ class RecoveryTestWorld:
         )
         config.parallel_config.__dict__.update(
             _api_process_count=1,
-            distributed_executor_backend="mp" if local_tp > 1 else "uni",
+            distributed_executor_backend=(
+                "mp" if local_tp > 1 or rank in self.mp_ranks else "uni"
+            ),
             data_parallel_size=dp_size,
             data_parallel_size_local=dp_size,
             data_parallel_rank=rank // local_tp if dp_size > 1 else 0,
@@ -404,6 +408,7 @@ class RecoveryTestWorld:
         role = "attention" if attention else "ffn"
         config.model_config.enforce_eager = self.graph_role not in (role, "both")
         config.kv_transfer_config = None
+        config.lora_config = None
         config.cache_config = SimpleNamespace(enable_prefix_caching=False)
         config.model_config.hf_text_config = SimpleNamespace(
             model_type="deepseek_v4", num_hidden_layers=4
@@ -415,7 +420,6 @@ class RecoveryTestWorld:
                     name="FULL_DECODE_ONLY" if attention else "FULL"
                 ),
             )
-            config.lora_config = None
             config.parallel_config.__dict__.update(
                 nnodes_within_dp=1,
                 pipeline_parallel_size=1,
@@ -482,6 +486,30 @@ class RecoveryTestWorld:
         with ThreadPoolExecutor(max_workers=len(self.members)) as pool:
             futures = [pool.submit(operation, member) for member in self.members]
             return [future.result(timeout=5) for future in futures]
+
+    def replace_eager(self, change_id, rank, *, pause):
+        """Replace one slot while all survivors use candidate preparation."""
+        deadline = monotonic() + 5
+        self.members[rank] = self.connector(rank, change_id)
+
+        def switch(member):
+            if member.world_rank == rank:
+                self.start(member)
+            else:
+                old = member.ffn_session()
+                if pause:
+                    old.stop_submitting()
+                    old.issue_cancel_copy()
+                member.prepare_online_session(
+                    change_id, "fresh", 1234, deadline, pause=pause
+                )
+                if not pause:
+                    old.stop_submitting()
+                    old.issue_cancel_copy()
+                member.activate_online_session(change_id)
+            return member.verify_session(change_id, deadline)
+
+        return self.run(switch)
 
     def rebuild(self, change_id, *replacements):
         deadline = monotonic() + 5

@@ -594,6 +594,66 @@ def test_online_profile_agreement_across_local_tp_and_ffn_workers(
             member.commit_graph_startup()
 
 
+@pytest.mark.parametrize("cold_mp", [False, True])
+def test_ffn_mp_trial_preserves_online_cutover_after_replacement(
+    monkeypatch, cam, cold_mp
+):
+    monkeypatch.setenv("AFD_EXPERIMENTAL_FFN_MP_ONLINE", "1")
+    world = RecoveryTestWorld(
+        monkeypatch, cam.connector_module, mp_ranks=(2,) if cold_mp else ()
+    )
+    assert all(m.graph_startup.online_capable for m in world.members)
+    if not cold_mp:
+        world.mp_ranks = (2,)
+        assert all(world.replace_eager(str(uuid4()), 2, pause=True))
+        assert all(m.graph_startup.online_capable for m in world.members)
+
+    ffn = world.members[2]
+    old = ffn.ffn_session()
+    assert all(world.replace_eager(str(uuid4()), 1, pause=False))
+    assert ffn.ffn_session() is not old and old.comm_args is None
+    assert len({m.graph_startup.session_epoch for m in world.members}) == 1
+    assert all(m.graph_startup.online_capable for m in world.members)
+
+
+@pytest.mark.parametrize(
+    "opt_in,mp_ranks,options",
+    [
+        (False, (2,), {}),
+        (True, (0, 2), {}),
+        (True, (2,), {"mega": True}),
+        (True, (2,), {"tp": 2}),
+        (True, (2,), {"precision": "W8A8"}),
+        (True, (2,), {"graph_role": "attention"}),
+        (True, (2,), {"graph_role": "ffn"}),
+        (True, (2,), {"features": ("async",)}),
+        (True, (2,), {"features": ("dbo",)}),
+        (True, (2,), {"features": ("draft",)}),
+    ],
+)
+def test_ffn_mp_does_not_grant_online_capability_outside_trial(
+    monkeypatch, cam, opt_in, mp_ranks, options
+):
+    if opt_in:
+        monkeypatch.setenv("AFD_EXPERIMENTAL_FFN_MP_ONLINE", "1")
+    else:
+        monkeypatch.delenv("AFD_EXPERIMENTAL_FFN_MP_ONLINE", raising=False)
+    world = RecoveryTestWorld(
+        monkeypatch, cam.connector_module, mp_ranks=mp_ranks, **options
+    )
+    assert not any(m.graph_startup.online_capable for m in world.members)
+
+
+def test_ffn_mp_replacement_cannot_bypass_attention_profile(monkeypatch, cam):
+    monkeypatch.setenv("AFD_EXPERIMENTAL_FFN_MP_ONLINE", "1")
+    world = RecoveryTestWorld(monkeypatch, cam.connector_module, features=("async",))
+    assert all(m.graph_startup.online_capable for m in world.members)
+    world.mp_ranks = (2,)
+    with pytest.raises((ValueError, RuntimeError), match="Inconsistent online CAM"):
+        world.replace_eager(str(uuid4()), 2, pause=True)
+    assert not world.torch.destroyed
+
+
 @pytest.mark.parametrize("mega", [False, True])
 def test_dspark_candidate_rejects_mismatched_aux_layers_before_group(
     monkeypatch, cam, mega

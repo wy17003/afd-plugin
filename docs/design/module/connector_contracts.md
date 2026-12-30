@@ -481,6 +481,14 @@ and requires survivors to agree on pause policy and previous epoch. Only
 a deterministic FFN plan rejection before group creation allows a fresh
 attempt. The Store owner waits for all ranks to acknowledge that rejection.
 
+The A3 FFN MP experiment is off by default. It uses a separate opt-in
+vote in the same plan, never a mixture of normal and experimental votes.
+With `AFD_EXPERIMENTAL_FFN_MP_ONLINE=1` on every participant, including
+replacements, only synchronous eager TP1 compact Push with UniProc Attention
+and W4A8 FFNs can try the MP path. The workers still use the negotiated
+order, window checks and generation fences. This is not a general fallback
+for an online-capable group losing that capability.
+
 The connector requires both of these confirmations before destroying a group:
 
 - `candidate`: every rank has initialized its new session. Each survivor

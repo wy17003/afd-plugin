@@ -109,7 +109,12 @@ rebuild both kernels and the binding. Each FFN window needs one
 [slot per Attention rank](design/npu/async_ffn_runtime.md#opt-in-pull-execution-session).
 Insufficient capacity limits TP1 to immediate recovery and prevents TP2
 recovery under either policy. See [peer loss limitations](support.md).
-Use the default pause for other accepted groups.
+Use the default pause for groups that only support immediate rebuild.
+Before submitting a change, the launcher must check the replacement's
+executor and profile. An online-capable group prepares a candidate even
+with `pause=true`, after closing admission. Replacing a member with one
+that cannot join that protocol fails the round; it does not downgrade to
+immediate rebuild. The POST does not carry the replacement's executor.
 
 - For Attention DBO use `--enable-dbo` with eager execution, two native
   microbatches and no speculative decoding. FFN may still use FULL.

@@ -90,6 +90,7 @@ class AsyncCAMGraphStartup:
         self.graph_recovery = graph_recovery
         self.uses_graph = graph_recovery
         self.online_capable = False
+        self.ffn_mp_trial = False
         self.pause: bool | None = None
         self.previous_epoch: int | None = None
         self.attention_tp = 1
@@ -316,6 +317,8 @@ class AsyncCAMGraphStartup:
                 )
                 if self.attention_features:
                     payload["attention_features"] = self.attention_features
+                if self.ffn_mp_trial:
+                    payload["ffn_mp_trial"] = True
             self._publish("plan", json.dumps(payload))
             keys = self._keys("plan", range(self.world_size))
             self._wait(keys, self.deadline)
@@ -332,6 +335,17 @@ class AsyncCAMGraphStartup:
             self.online_capable = all(
                 entry.get("online_capable", False) for entry in entries
             )
+            # Never mix ordinary and experimental votes. Each peer must opt in
+            # to the same plain TP1 Push profile. A failed FFN has no loaded
+            # precision and goes through the pre-group rejection handshake below.
+            if self.recovery and not self.online_capable:
+                self.online_capable = all(
+                    entry.get("ffn_mp_trial", False) for entry in entries
+                ) and all(
+                    plan.quantization == "W4A8"
+                    for plan in plans
+                    if not plan.executor_error
+                )
             if self.recovery and self.deadline is not None:
                 self._resolve_order(entries)
             if self.pause is not None and any(plan.executor_error for plan in plans):

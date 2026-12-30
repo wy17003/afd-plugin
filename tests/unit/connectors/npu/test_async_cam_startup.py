@@ -299,6 +299,25 @@ def test_eager_recovery_negotiates_attention_features_with_loaded_ffn(
         assert not any(failures)
 
 
+@pytest.mark.parametrize(
+    ("opt_out_rank", "peer_quantization"),
+    [(0, "W4A8"), (3, "W4A8"), (None, "W8A8"), (None, None)],
+)
+def test_ffn_mp_trial_requires_every_vote_and_loaded_precision(
+    opt_out_rank, peer_quantization
+):
+    owners = startup_world()
+    for rank, owner in enumerate(owners):
+        owner.recovery = True
+        owner.online_capable = rank != 2  # F0 runs under MP.
+        owner.ffn_mp_trial = rank != opt_out_rank
+    plan = full_plan(requested="eager")
+    peer = replace(plan, quantization=peer_quantization)
+    errors = negotiate(owners, [None, None, plan, peer], ["push"] * 4)
+    assert not any(errors)
+    assert not any(owner.online_capable for owner in owners)
+
+
 def test_recovery_rejects_missing_draft_layers_before_cam_traffic():
     owners = startup_world(1, 1)
     for owner in owners:
