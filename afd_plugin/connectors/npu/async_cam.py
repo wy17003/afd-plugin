@@ -936,6 +936,9 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 if startup is self.graph_startup
                 else self.graph_startup.session_epoch
             )
+            if previous is not None and isinstance(self._session, PullCAMSession):
+                # Immediate rebuild votes here, before the new group exists.
+                self._session.validate_retirement()
             startup.confirm_retirement(previous, startup.deadline)
         if startup.uses_graph and not startup.graph_recovery:
             # The eager peer still emits or receives cancellable Push traffic.

@@ -154,8 +154,13 @@ local generation and original deadline. On Attention, `AFDAttentionInputQueue`
 tracks new requests and client cancellations in `AFDAttentionOutputQueue`.
 The input thread closes the output queue to new inference results under
 the same lock that orders inference batches. It appends native ABORT outputs
-for unfinished requests after any queued results. Control messages continue
-to flow. The FFN daemon retains its ordinary queues.
+for unfinished requests after any queued results. The same socket thread can
+reject an ADD during preprocessing, before it reaches the input queue. Its
+request-scoped ERROR is the only terminal for that request and still passes
+through with the original error details. Until resume, the queue remembers
+which IDs already received a terminal and drops late engine-loop results,
+including errors. Control messages continue to flow. The FFN daemon retains
+its ordinary queues.
 
 Each `EngineCoreProc` stores its `AFDEngineCoreSentinel` in `ft_sentinel`.
 The sentinel owns one duplex pipe per local Worker. One setup RPC transfers

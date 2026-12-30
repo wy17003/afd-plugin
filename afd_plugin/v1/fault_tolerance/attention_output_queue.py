@@ -7,7 +7,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Iterable
 from queue import Queue
-from threading import Lock
+from threading import Lock, Thread, current_thread
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -26,14 +26,17 @@ class AFDAttentionOutputQueue(Queue["tuple[int, EngineCoreOutputs] | bytes"]):
     def __init__(self) -> None:
         super().__init__()
         self._lock = Lock()
-        self._closed = False
+        self._closed_by: Thread | None = None
+        # Live ADDs while open; IDs already given a terminal while fenced.
         self._clients: dict[str, int] = {}
 
     def track(self, request_id: str, client_idx: int) -> bool:
         """Reject an ADD racing with the frontend's admission stop."""
         with self._lock:
-            if self._closed:
-                self._abort(client_idx, [request_id])
+            if self._closed_by is not None:
+                if request_id not in self._clients:
+                    self._abort(client_idx, [request_id])
+                    self._clients[request_id] = client_idx
                 return False
             self._clients[request_id] = client_idx
             return True
@@ -41,8 +44,28 @@ class AFDAttentionOutputQueue(Queue["tuple[int, EngineCoreOutputs] | bytes"]):
     def discard(self, request_ids: Iterable[str]) -> None:
         """Forget client aborts, which may produce no scheduler output."""
         with self._lock:
+            if self._closed_by is not None:
+                return
             for request_id in request_ids:
                 self._clients.pop(request_id, None)
+
+    def _is_preprocessing_error(self, batch: EngineCoreOutputs) -> bool:
+        # vLLM 0.34's single input socket thread handles RECOVER and rejects
+        # invalid requests before ADD is enqueued. The engine loop can emit
+        # an identical ERROR for old work, so the wire shape alone is not enough.
+        if current_thread() is not self._closed_by or len(batch.outputs) != 1:
+            return False
+        from vllm.v1.engine import FinishReason
+
+        output = batch.outputs[0]
+        return (
+            output.finish_reason == FinishReason.ERROR
+            and not output.new_token_ids
+            and batch.finished_requests is not None
+            and len(batch.finished_requests) == 1
+            and output.request_id in batch.finished_requests
+            and output.request_id not in self._clients
+        )
 
     def put(
         self,
@@ -57,9 +80,12 @@ class AFDAttentionOutputQueue(Queue["tuple[int, EngineCoreOutputs] | bytes"]):
         ):
             super().put(item, block, timeout)
             return
-        _, batch = item
+        client_idx, batch = item
         with self._lock:
-            if self._closed:
+            if self._closed_by is not None:
+                if self._is_preprocessing_error(batch):
+                    self._clients[batch.outputs[0].request_id] = client_idx
+                    super().put(item, block, timeout)
                 return
             for request_id in batch.finished_requests or ():
                 self._clients.pop(request_id, None)
@@ -86,15 +112,18 @@ class AFDAttentionOutputQueue(Queue["tuple[int, EngineCoreOutputs] | bytes"]):
     def close(self) -> None:
         """Publish one abort per unfinished request before device cancellation."""
         with self._lock:
-            self._closed = True
+            if self._closed_by is not None:
+                return
+            self._closed_by = current_thread()
             by_client: dict[int, list[str]] = defaultdict(list)
             for request_id, client_idx in self._clients.items():
                 by_client[client_idx].append(request_id)
             for client_idx, request_ids in by_client.items():
                 self._abort(client_idx, request_ids)
-            self._clients.clear()
 
     def resume(self) -> None:
         """Reopen only after the main loop has drained all old work."""
         with self._lock:
-            self._closed = False
+            if self._closed_by is not None:
+                self._clients.clear()
+                self._closed_by = None

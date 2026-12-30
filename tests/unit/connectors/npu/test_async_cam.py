@@ -828,30 +828,47 @@ def test_replacements_rebind_pull_windows_and_probe_all_ranks(
     }
 
 
-@pytest.mark.parametrize("word,value", [(32, 0), (24, -7), (24, -10)])
+@pytest.mark.parametrize("buffer_mib,online", [("256", True), ("1", False)])
+@pytest.mark.parametrize(
+    "rank,word,value,error",
+    [
+        (2, 32, 0, "source still active"),
+        (2, 24, -7, "status -7"),
+        (2, 24, -10, "cancelled"),
+        (0, 24, -7, "status -7"),
+    ],
+)
 def test_unresolved_pull_receiver_blocks_retirement_on_all_ranks(
-    monkeypatch, cam, word, value
+    monkeypatch, cam, buffer_mib, online, rank, word, value, error
 ):
-    world = RecoveryTestWorld(monkeypatch, cam.connector_module, mega=True)
+    monkeypatch.setenv("HCCL_BUFFSIZE", buffer_mib)
+    world = RecoveryTestWorld(
+        monkeypatch, cam.connector_module, mega=True, max_tokens=512
+    )
+    assert all(m.graph_startup.online_capable is online for m in world.members)
     change = str(uuid4())
     deadline = monotonic() + 5
-    world.run(lambda m: m.prepare_online_session(change, "fresh", 1234, deadline))
-    world.members[2].comm_args.words[word] = value
+    if online:
+        world.run(lambda m: m.prepare_online_session(change, "fresh", 1234, deadline))
+    world.members[rank].comm_args.words[word] = value
 
     def switch(member):
         session = member.ffn_session()
         session.stop_submitting()
         session.issue_cancel_copy()
-        with pytest.raises(
-            RuntimeError, match="source still active|status -7|cancelled"
-        ):
-            member.activate_online_session(change)
+        with pytest.raises(RuntimeError, match=error):
+            if online:
+                member.activate_online_session(change)
+            else:
+                member.rebuild_session(change, "fresh", 1234, deadline)
+        assert member.ffn_session() is session and session.comm_args is not None
 
     world.run(switch)
     assert not world.torch.destroyed
     store = world.stores[f"afd_async_cam_{change}"]
     prefix = "ffn_graph/" + store.get("ffn_graph/nonce").decode()
-    assert not store.check([f"{prefix}/quiescent/2"])
+    assert not store.check([f"{prefix}/quiescent/{rank}"])
+    assert error in store.get(f"{prefix}/error").decode()
 
 
 @pytest.mark.parametrize("precision,online", [("W4A8", True), ("W8A8", False)])
@@ -910,8 +927,13 @@ def test_pull_immediate_recovery_when_only_one_source_fits(monkeypatch, cam):
         monkeypatch, cam.connector_module, mega=True, max_tokens=512
     )
     assert not any(m.graph_startup.online_capable for m in world.members)
-    assert all(world.rebuild(str(uuid4()), 1))
+    # A fenced Attention Combine may report cancellation in the old window.
+    world.members[0].comm_args.words[24] = -10
+    change = str(uuid4())
+    assert all(world.rebuild(change, 1))
     assert all(m.comm_args.words == {32: -1} for m in world.members)
+    deadline = monotonic() + 5
+    assert all(world.run(lambda member: member.verify_session(change, deadline)))
 
 
 @pytest.mark.parametrize("tp", [1, 2])
