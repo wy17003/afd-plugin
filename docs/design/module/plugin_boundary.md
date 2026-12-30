@@ -117,6 +117,13 @@ requests, including parallel samples. This runs on the API event loop without
 waiting for another RPC. Late engine outputs find no live collector. This
 does not prove device drain or permit old CAM resources to be released.
 
+Once an online candidate reaches the EngineCore, the original deadline also
+limits old execution. If RECOVER never arrives, the next Attention step
+boundary rejects new requests and aborts outstanding scheduler work. Native
+steps still consume finished IDs and queued outputs so shutdown can reach
+idle. A successful local candidate is not group consensus; only a clean
+plan rejection leaves the old scheduler open past that deadline.
+
 All phases share one monotonic deadline.
 Each replacement Worker writes an exclusive [local record](../../../afd_plugin/v1/fault_tolerance/replacement.py)
 before CAM rendezvous, keyed by change UUID, role, slot and rank. The existing
@@ -152,7 +159,10 @@ immediately resumes listening for cancellation. Only its terminal result
 crosses the pipe. A single reader matches replies by type, command and PID;
 all local workers have to agree on one epoch (zero for pre-group rejection).
 The engine returns its local Future through native deferred utility handling.
-Candidate commands do not consume the cancellation generation.
+Candidate commands do not consume the cancellation generation. While awaiting
+RECOVER for an online candidate, the existing Worker control thread waits on
+the same pipe with the remaining budget. It can interrupt old CAM waits on
+expiry even if candidate rendezvous and the model step are both blocked.
 When cancellation is due, the frontend broadcasts a
 `recover_afd` instruction with the change ID,
 local generation and original deadline. On Attention, `AFDAttentionInputQueue`

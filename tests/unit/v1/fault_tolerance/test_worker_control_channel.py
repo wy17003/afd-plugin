@@ -168,6 +168,33 @@ def test_pending_candidate_does_not_block_cancel_or_consume_its_ack(blocked_exec
     assert cancellation.result(WAIT) == 1
 
 
+def test_pending_online_candidate_expires_without_a_recover_rpc(monkeypatch):
+    expired: Future[RecoverCommand] = Future()
+    command = RecoverCommand(str(CHANGE), 0, 1, 10.0)
+    clock = SimpleNamespace(monotonic=lambda: 0.0)
+    monkeypatch.setattr(
+        "afd_plugin.v1.fault_tolerance.worker_control_channel.time", clock
+    )
+
+    class StalledWorker(Worker):
+        def prepare_afd_candidate(self, command, host, port, pause):
+            clock.monotonic = lambda: command.deadline
+            return Future()
+
+        def expire_afd_candidate(self, command):
+            expired.set_result(command)
+
+    worker = StalledWorker(Event(), Event())
+    control = AFDWorkerControlChannel.bind(
+        Executor(worker, None), 1, (os.getpid(),), ordered_finish=False
+    )
+    try:
+        control.prepare_candidate(command, "store", 12502, False)
+        assert expired.result(WAIT) == command
+    finally:
+        control.close()
+
+
 def test_fenced_generation_accepts_fresh_candidate_after_rejection(blocked_executor):
     control, _, release = blocked_executor
     command = RecoverCommand(str(CHANGE), 0, 1, time.monotonic() + WAIT)

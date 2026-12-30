@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from contextlib import AbstractContextManager, contextmanager
@@ -142,6 +143,15 @@ class AFDRecoveryState:
         with self.condition:
             if self.stopped:
                 raise StepCancelledError
+
+    def begin_cancellation(self, command: RecoverCommand) -> None:
+        """Claim the session under the condition, preserving broadcast TP work."""
+        self.command = command
+        self.stopped = not self.ordered_finish
+        self.prepared = False
+        self.discarded_outputs = []
+        self.cancel_done.clear()
+        self.aborted.clear()
 
     def _cancelled(self, exc: Exception, stream: torch.npu.Stream) -> bool:
         with self.condition:
@@ -335,12 +345,66 @@ def prepare_afd_candidate(
     return future
 
 
+def _cancel_cam(
+    worker: NPUWorker,
+    state: AFDRecoveryState,
+    command: RecoverCommand,
+    accepted: Callable[[], None] | None,
+) -> torch.npu.Stream:
+    import torch
+
+    state.stage = "stop submissions"
+    torch.npu.set_device(worker.device)
+    session = state.session
+    if state.connector.ffn_session() is not session:
+        raise RuntimeError("AFD session changed before cancellation")
+    session.stop_submitting()
+    try:
+        if accepted is not None:
+            command.remaining()
+            accepted()
+    finally:
+        # Once fenced, even expiry or a broken ACK pipe must not strand a
+        # running receive. Only the local STOP is unconditional, never drain.
+        state.stage = "issue cancel copy"
+        cancel_stream = session.issue_cancel_copy()
+    return cancel_stream
+
+
+def expire_afd_candidate(worker: NPUWorker, command: RecoverCommand) -> None:
+    """Wake old CAM waits on local expiry, never acknowledge or retire them."""
+    state = state_for(worker)
+    with state.condition:
+        # A clean rejection clears candidate. Normal RECOVER takes ownership
+        # of cancellation, and a later round must never lose its live session.
+        if (
+            not command.expired()
+            or state.candidate is None
+            or state.candidate[0] != command
+            or state.generation != command.generation
+            or state.command is not None
+            or state.stopped
+        ):
+            return
+        state.begin_cancellation(command)
+    try:
+        _cancel_cam(worker, state, command, None)
+        state.stage = "expired online candidate"
+        logging.getLogger(__name__).warning(
+            "AFD online expiry change=%s rank=%d stage=cancel_issued",
+            command.change_id,
+            state.rank,
+        )
+    finally:
+        # There is no remaining drain budget. Keep all references and never
+        # abort native streams or turn the copy into a PREPARED reply.
+        state.cancel_done.set()
+
+
 def prepare_afd_recovery(
     worker: NPUWorker, command: RecoverCommand, accepted: Callable[[], None]
 ) -> None:
     """Cancel CAM independently. TP execution drains on the ordered RPC queue."""
-    import torch
-
     state = state_for(worker)
     with state.condition:
         command.remaining()
@@ -352,32 +416,16 @@ def prepare_afd_recovery(
             or state.replacement is not None
         ):
             raise RuntimeError("stale or overlapping AFD recovery")
-        state.command = command
-        # MP may have broadcast an execute/sample pair that this rank has not
-        # consumed yet. Preserve its native collective sequence until finish.
-        state.stopped = not state.ordered_finish
-        state.prepared = False
-        state.discarded_outputs = []
-        state.cancel_done.clear()
-        state.aborted.clear()
+        state.begin_cancellation(command)
     try:
-        state.stage = "stop submissions"
-        torch.npu.set_device(worker.device)
-        session = state.session
-        if state.connector.ffn_session() is not session:
-            raise RuntimeError("AFD session changed before cancellation")
-        session.stop_submitting()
-        command.remaining()
-        accepted()
-        state.stage = "issue cancel copy"
-        command.remaining()
-        cancel_stream = session.issue_cancel_copy()
+        cancel_stream = _cancel_cam(worker, state, command, accepted)
         command.remaining()
         if state.ordered_finish:
             state.stage = "draining model steps"
             return
         # A TP2 Pull receiver finishes any selected source locally. STOP
         # releases selection without waiting for a missing sibling's commit.
+        session = state.session
         if not state.graph and not (
             isinstance(session, PullCAMSession) and session.tp_size > 1
         ):

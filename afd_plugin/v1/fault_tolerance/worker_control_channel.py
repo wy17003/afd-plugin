@@ -37,6 +37,9 @@ class RecoverCommand:
     rank: int
     deadline: float
 
+    def expired(self) -> bool:
+        return time.monotonic() >= self.deadline
+
     def remaining(self) -> float:
         timeout = self.deadline - time.monotonic()
         if not math.isfinite(timeout) or timeout <= 0:
@@ -78,6 +81,8 @@ class RecoveryWorker(Protocol):
         self, command: RecoverCommand, host: str, port: int, pause: bool
     ) -> Future[tuple[int, int]]: ...
 
+    def expire_afd_candidate(self, command: RecoverCommand) -> None: ...
+
     def prepare_afd_recovery(
         self, command: RecoverCommand, accepted: Callable[[], None]
     ) -> None:
@@ -92,6 +97,7 @@ def _run_worker_control(
     # Only RECOVER consumes a generation. Candidate preparation can precede
     # or follow it, including a fresh UUID after a unanimous plan rejection.
     last_generation = -1
+    online: RecoverCommand | None = None
     send_lock = Lock()
 
     def send(reply: WorkerReply | CandidateReply) -> None:
@@ -124,6 +130,25 @@ def _run_worker_control(
     with channel:
         try:
             while True:
+                # The frontend may expire without ever sending RECOVER. Even a
+                # successful local candidate can still be waiting on another
+                # engine. Keep the existing listener interruptible until then.
+                if online is not None:
+                    remaining = online.deadline - time.monotonic()
+                    if remaining <= 0:
+                        try:
+                            worker.expire_afd_candidate(online)
+                        except Exception:
+                            logging.getLogger(__name__).exception(
+                                "AFD expiry failed change_id=%s rank=%d pid=%d",
+                                online.change_id,
+                                rank,
+                                pid,
+                            )
+                        online = None
+                        continue
+                    if not channel.poll(remaining):
+                        continue
                 request: RecoverCommand | CandidateCommand = channel.recv()
                 if isinstance(request, CandidateCommand):
                     command = request.command
@@ -142,6 +167,8 @@ def _run_worker_control(
                         future = worker.prepare_afd_candidate(
                             command, request.host, request.port, request.pause
                         )
+                        if not request.pause:
+                            online = command
                         future.add_done_callback(partial(candidate_done, command))
                         continue
                     last_generation = command.generation
@@ -149,6 +176,7 @@ def _run_worker_control(
                         command,
                         partial(send, WorkerReply(command, pid, "ACCEPTED")),
                     )
+                    online = None
                     command.remaining()
                 except Exception:
                     logging.getLogger(__name__).exception(

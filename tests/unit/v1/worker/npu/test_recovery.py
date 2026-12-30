@@ -290,8 +290,51 @@ def test_candidate_build_keeps_old_model_runnable(workers, command):
     assert worker.afd_generation == 1
 
 
+@pytest.mark.parametrize("tp_rank", [None, 1])
+def test_online_expiry_stops_old_cam_without_authorizing_rebuild(
+    workers, command, monkeypatch, tp_rank
+):
+    worker = workers.make(tp_rank=tp_rank)
+    runner = worker.model_runner
+    session = runner.connector.session
+    workers.acl.stream_abort = lambda _: pytest.fail("no stream abort on expiry")
+    clock = SimpleNamespace(monotonic=lambda: command.deadline - 1)
+    monkeypatch.setattr(worker_control_channel, "time", clock)
+    # Even a locally complete candidate can time out waiting for other engines.
+    assert worker.prepare_afd_candidate(command, "store", 13501, False).result(
+        WAIT
+    ) == (RANK, 42)
+
+    def forward(_):
+        session.entered.set()
+        assert session.cancelled.wait(WAIT)
+        return SimpleNamespace(kv_connector_output=None, sampled_token_ids=[[7]])
+
+    runner.execute_model = forward
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        step = SimpleNamespace(num_scheduled_tokens={"old": 1})
+        result = pool.submit(worker.execute_model, step)
+        try:
+            assert session.entered.wait(WAIT)
+            clock.monotonic = lambda: command.deadline
+            worker.expire_afd_candidate(replace(command, change_id=str(NEXT)))
+            assert not session.cancelled.is_set()
+            worker.expire_afd_candidate(command)
+            worker.expire_afd_candidate(command)
+            output = result.result(WAIT)
+        finally:
+            session.cancelled.set()
+    assert output.req_ids == ["old"] and not getattr(output, "sampled_token_ids", None)
+    assert runner.connector.events == ["fence", "copy"]
+    assert worker.afd_generation == 0
+    with pytest.raises(RuntimeError, match="PREPARED"):
+        rebuild(worker, replace(command, deadline=command.deadline + 1))
+
+
 @pytest.mark.parametrize("pause", [False, True])
-def test_worker_can_replace_rejected_candidate_under_new_id(workers, command, pause):
+def test_worker_can_replace_rejected_candidate_under_new_id(
+    workers, command, pause, monkeypatch
+):
     worker = workers.make()
     connector = worker.model_runner.connector
 
@@ -303,6 +346,14 @@ def test_worker_can_replace_rejected_candidate_under_new_id(workers, command, pa
         prepare(worker, command)
     first = worker.prepare_afd_candidate(command, "store", 13500, pause)
     assert first.result(WAIT) == (RANK, 0)
+    if not pause:
+        monkeypatch.setattr(
+            worker_control_channel,
+            "time",
+            SimpleNamespace(monotonic=lambda: command.deadline),
+        )
+        worker.expire_afd_candidate(command)
+        assert not connector.session.cancelled.is_set()
     retry = replace(command, change_id=str(NEXT), deadline=command.deadline + 1)
     connector.prepare_online_session = lambda *args, **kwargs: 43
     assert worker.prepare_afd_candidate(retry, "store", 13501, pause).result(WAIT) == (
@@ -852,6 +903,25 @@ def test_expiry_after_device_sync_prevents_rebuild(monkeypatch, workers, command
         worker.rebuild_afd_group(
             command.change_id, 0, "store", 13501, command.deadline + 1
         )
+
+
+def test_expiry_at_acceptance_still_wakes_cam_without_preparing(
+    monkeypatch, workers, command
+):
+    clock = SimpleNamespace(monotonic=lambda: command.deadline - 1)
+    monkeypatch.setattr(worker_control_channel, "time", clock)
+    worker = workers.make()
+    worker.prepare_afd_candidate(command, "store", 13501, False).result(WAIT)
+
+    def accepted():
+        clock.monotonic = lambda: command.deadline
+
+    with pytest.raises(TimeoutError):
+        worker.prepare_afd_recovery(command, accepted)
+    worker.expire_afd_candidate(command)
+    assert worker.model_runner.connector.events[:2] == ["fence", "copy"]
+    with pytest.raises(RuntimeError, match="PREPARED"):
+        rebuild(worker, replace(command, deadline=command.deadline + 1))
 
 
 def test_worker_rejects_expired_replacement_even_with_a_fresh_rpc_budget(

@@ -23,7 +23,7 @@ from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 from vllm.v1.serial_utils import UtilityResult
 
-from afd_plugin.v1.fault_tolerance import RECOVER
+from afd_plugin.v1.fault_tolerance import RECOVER, REJECTED_EPOCH
 from afd_plugin.v1.fault_tolerance.attention_output_queue import AFDAttentionOutputQueue
 from afd_plugin.v1.fault_tolerance.worker_control_channel import (
     AFDWorkerControlChannel,
@@ -79,11 +79,12 @@ class AFDEngineCoreSentinel:
         self._replacement_id = replacement_id
         self._generation = 0
         self._current: RecoverCommand | None = None
+        self._online: tuple[RecoverCommand, Future[tuple[int, int]]] | None = None
         self._prepare_reply: Future[int] | None = None
         self._paused = False
         self._rebuilt = False
         self._finished = False
-        if self._ordered_finish:
+        if attention_output_queue is not None:
             # Linearize admission at entry to the complete native step, never
             # between execute_model and sample_tokens. Do not refill a drained
             # async queue with cleanup-only work before the ordered fence.
@@ -91,10 +92,33 @@ class AFDEngineCoreSentinel:
 
             def gated_step() -> tuple[dict[int, EngineCoreOutputs], bool]:
                 if self._current is not None:
-                    return {}, False
+                    if self._ordered_finish:
+                        return {}, False
+                elif self._online is not None and self._online[0].expired():
+                    self._expire_online(self._online[1])
                 return step()
 
             engine.step_fn = gated_step
+
+    def _expire_online(self, candidate: Future[tuple[int, int]]) -> None:
+        """Stop scheduling at the next step boundary, even without RECOVER."""
+        self._online = None
+        if (
+            candidate.done()
+            and not candidate.cancelled()
+            and candidate.exception() is None
+            and candidate.result()[1] == REJECTED_EPOCH
+        ):
+            return
+        # The frontend already owns terminal isolation. Use native aborts for
+        # the scheduler's requests, not the input thread's RECOVER fence.
+        # Keep stepping: finished IDs and queued batches still count as work
+        # during vLLM shutdown, even with no schedulable tokens.
+        self.engine.reject_new_requests = True
+        scheduler = self.engine.scheduler
+        scheduler.set_pause_state(PauseState.PAUSED_ALL)
+        aborted = scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+        self.engine._send_abort_outputs(aborted)
 
     def shutdown(self) -> None:
         """Release the worker control channel before executor teardown."""
@@ -136,7 +160,10 @@ class AFDEngineCoreSentinel:
             self._current = command
         elif self._current is not None:
             raise RuntimeError("Old execution already fenced")
-        return self.control.prepare_candidate(command, host, port, pause)
+        candidate = self.control.prepare_candidate(command, host, port, pause)
+        if not pause and self.attention_output_queue is not None:
+            self._online = command, candidate
+        return candidate
 
     def _enqueue(self, client_idx: int, output: UtilityOutput) -> None:
         batch = EngineCoreOutputs(
@@ -225,6 +252,8 @@ class AFDEngineCoreSentinel:
         command = self._current
         if command is None or self._paused:
             raise RuntimeError("no AFD recovery to pause")
+        # Only the main loop mutates the online guard, never the input thread.
+        self._online = None
         if self.attention_output_queue is not None:
             scheduler = self.engine.scheduler
             scheduler.set_pause_state(PauseState.PAUSED_ALL)

@@ -16,11 +16,16 @@ from tests.unit.fakes.fault_tolerance import CHANGE, service_config
 
 core = pytest.importorskip("vllm.v1.engine.core")
 from vllm import envs  # noqa: E402
-from vllm.v1.engine import FT_STATUS_CALL_ID, EngineCoreRequestType  # noqa: E402
+from vllm.v1.engine import (  # noqa: E402
+    FT_STATUS_CALL_ID,
+    EngineCoreRequestType,
+    FinishReason,
+)
 from vllm.v1.executor.uniproc_executor import UniProcExecutor  # noqa: E402
 from vllm.v1.outputs import KVConnectorOutput  # noqa: E402
 
 from afd_plugin.compat.patches.engine_core import _with_ffn_engine_init  # noqa: E402
+from afd_plugin.v1.fault_tolerance import worker_control_channel  # noqa: E402
 from afd_plugin.v1.fault_tolerance.engine_core_sentinel import (  # noqa: E402
     AFDEngineCoreSentinel,
 )
@@ -48,6 +53,9 @@ class Worker:
     def prepare_afd_candidate(self, command, host, port, pause):
         return self.candidate
 
+    def expire_afd_candidate(self, command):
+        pass
+
     def prepare_afd_recovery(self, command, accepted):
         assert command.rank == self.rank
         accepted()
@@ -72,7 +80,18 @@ def _init_without_model(engine, config, executor_class, *_args):
     engine.vllm_config = config
     engine.model_executor = executor_class(config)
     engine.batch_queue = []
+    engine.engines_running = False
+
+    def step():
+        # vLLM still has work until it consumes the pending output queue.
+        if engine.batch_queue:
+            engine.batch_queue.pop()
+            return {}, False
+        return {}, engine.scheduler.has_requests()
+
+    engine.step_fn = step
     engine.scheduler = SimpleNamespace(
+        has_requests=lambda: False,
         set_pause_state=lambda state: None,
         finish_requests=lambda *args: [],
         update_from_output=lambda _, output: engine.kv_replies.append(
@@ -129,18 +148,48 @@ def _reply(engine):
     return engine.output_queue.get(timeout=WAIT)[1].utility_output
 
 
-def test_candidate_utility_delivers_a_deferred_result_without_fencing_adds(engine):
+@pytest.mark.parametrize("epoch", [0, 17])
+def test_online_candidate_allows_live_steps_and_only_rejection_survives_expiry(
+    engine, monkeypatch, epoch
+):
+    clock = SimpleNamespace(monotonic=lambda: 0.0)
+    monkeypatch.setattr(worker_control_channel, "time", clock)
     assert engine.afd_recovery_rank() == (1, True)
-    args = (str(CHANGE), 0, time.monotonic() + WAIT, "store", 12502, False)
+    args = (str(CHANGE), 0, WAIT, "store", 12502, False)
     engine._handle_client_request(
         EngineCoreRequestType.UTILITY, (0, 234, "afd_prepare_candidate", args)
     )
     with pytest.raises(Empty):
         engine.output_queue.get_nowait()
     assert engine.output_queue.track("live", 0)
-    engine.model_executor.driver_worker.candidate.set_result((1, 17))
+    engine.model_executor.driver_worker.candidate.set_result((1, epoch))
     reply = _reply(engine)
-    assert (reply.call_id, reply.result.result) == (234, (1, 17))
+    assert (reply.call_id, reply.result.result) == (234, (1, epoch))
+    live = [SimpleNamespace(request_id="live", client_index=0)]
+    engine.scheduler.has_requests = lambda: bool(live or engine.batch_queue)
+
+    def abort(*_):
+        engine.batch_queue.append(live.pop())
+        return list(engine.batch_queue)
+
+    engine.scheduler.finish_requests = abort
+    assert engine.step_fn() == ({}, True)
+    with pytest.raises(Empty):
+        engine.output_queue.get_nowait()
+
+    clock.monotonic = lambda: WAIT
+    assert engine.step_fn() == ({}, not epoch)
+    if epoch:
+        assert not engine.has_work()
+        client, batch = engine.output_queue.get_nowait()
+        assert client == 0
+        assert [(o.request_id, o.finish_reason) for o in batch.outputs] == [
+            ("live", FinishReason.ABORT)
+        ]
+    else:
+        assert engine.has_work()
+    with pytest.raises(Empty):
+        engine.output_queue.get_nowait()
 
 
 def test_progress_is_independent_and_rebuild_waits_for_the_main_loop(engine):

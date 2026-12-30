@@ -98,8 +98,16 @@ this setting unchanged.
 
 A candidate Future is separate from the execution fence. Before cancellation,
 DBO hooks, SP shards and queued async outputs use the active session.
-The Worker stops submissions before acknowledging acceptance and checks
-the deadline before issuing the cancel copy on its dedicated stream.
+On RECOVER the Worker stops submissions before acknowledging acceptance.
+Once fenced, it issues the cancel copy on its dedicated stream even if the
+acknowledgement fails or expires. Only an unexpired command can then drain.
+
+If an online candidate expires first, the Worker fences only the matching
+old session and issues its cancel copy once. This local wakeup preserves
+already broadcast TP work and holds outstanding output references. It does
+not abort streams, start another drain budget, acknowledge preparation or
+authorize retirement. A rejected plan clears the candidate; normal recovery
+and later generations cannot be cancelled by the expired attempt.
 
 - Plain synchronous eager TP1 fences model execution and aborts distinct
   busy or unconfirmed execution streams, never the cancellation stream.
