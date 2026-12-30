@@ -103,8 +103,20 @@ mode) and `FULL` on FFN. These are configuration limits, not hardware results.
 | AsyncPush W4A8 or W8A8 | Attention TP1/TP2/TP4; each role independently eager or graph | DBO, SP, async scheduling or DSpark as described below |
 | MegaPull W4A8 or W8A8 | Synchronous eager TP1 (optional DSpark) or plain Attention TP2; no DBO, SP or async scheduling | Per-channel weights and sufficient FFN inbox capacity |
 
-Online preparation requires `uni` for FFN and TP1 Attention. For MegaPull,
-rebuild both kernels and the binding. Each FFN window needs one
+Online preparation uses `uni` for TP1 Attention, local `mp` for multi-TP
+Attention and, by default, `uni` for FFN. To **experiment** with local
+`mp` on a TP1 FFN, set `AFD_EXPERIMENTAL_FFN_MP_ONLINE=1` on every service
+including replacements. The flag changes only the FFN executor vote; each
+FFN EngineCore still owns one Worker. A mixed `uni`/`mp` FFN deployment
+requires the same unanimous opt-in. This is not a production support claim.
+
+On A3, the FFN MP trial has exercised synchronous eager TP1 W4A8 AsyncPush:
+an MP survivor and a UniProc-to-MP replacement followed by online Attention
+replacement. Earlier UniProc FFN runs exercised TP4 W4A8 and TP2 W8A8
+AsyncPush graphs separately. Those results do not validate the other MP
+combinations or the combination of TP4 and W8A8.
+
+For MegaPull, rebuild both kernels and the binding. Each FFN window needs one
 [slot per Attention rank](design/npu/async_ffn_runtime.md#opt-in-pull-execution-session).
 Insufficient capacity limits TP1 to immediate recovery and prevents TP2
 recovery under either policy. The native inbox layout accepts only TP1/TP2;

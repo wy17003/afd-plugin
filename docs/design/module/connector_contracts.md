@@ -485,13 +485,13 @@ and requires survivors to agree on pause policy and previous epoch. Only
 a deterministic FFN plan rejection before group creation allows a fresh
 attempt. The Store owner waits for all ranks to acknowledge that rejection.
 
-The A3 FFN MP experiment is off by default. It uses a separate opt-in
-vote in the same plan, never a mixture of normal and experimental votes.
-With `AFD_EXPERIMENTAL_FFN_MP_ONLINE=1` on every participant, including
-replacements, only synchronous eager TP1 compact Push with UniProc Attention
-and W4A8 FFNs can try the MP path. The workers still use the negotiated
-order, window checks and generation fences. This is not a general fallback
-for an online-capable group losing that capability.
+The [A3 FFN MP experiment](../../configuration.md#fixed-slot-recovery) is
+off by default. Every rank votes for the ordinary and opt-in executor
+policies in the same plan. One policy must pass unanimously, including
+on replacements. Both use the same Attention profile, loaded FFN plan,
+graph, capacity and retirement checks. Only a local TP1 FFN can change
+its executor vote from UniProc to MP. A capability loss still fails an
+in-progress candidate round, even when the launcher paused first.
 
 The connector requires both of these confirmations before destroying a group:
 

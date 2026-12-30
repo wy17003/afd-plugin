@@ -1141,6 +1141,40 @@ def test_fixed_slot_graph_recovery_admission(width, mode, pull, allowed, eager_p
 
 
 @pytest.mark.parametrize(
+    "width,executor,opt_in,allowed",
+    [
+        (2, "uni", False, True),
+        (2, "mp", False, False),
+        (2, "mp", True, True),
+        (2, "ray", True, False),
+        (4, "mp", True, False),
+    ],
+)
+def test_pull_recovery_checks_local_ffn_executor_and_attention_width(
+    monkeypatch, width, executor, opt_in, allowed
+):
+    monkeypatch.setenv("AFD_EXPERIMENTAL_FFN_MP_ONLINE", "1" if opt_in else "0")
+    config = npu_async_cam_target_graph_config(
+        role="ffn",
+        tensor_parallel_size=1,
+        num_attention_ranks=width,
+        _api_process_count=1,
+        distributed_executor_backend=executor,
+    )
+    config.lora_config = None
+    config.model_config.enforce_eager = True
+    fields = config.additional_config["afd"]
+    fields["ep_rank_offset"] = 0
+    fields["connector_extra_config"].update(attn_ranks_per_dp=width, ffn_mega_moe=True)
+    afd = afd_config_from_mapping(fields)
+    if allowed:
+        validate_recovery_runtime(config, afd)
+    else:
+        with pytest.raises(ValueError, match="MegaPull recovery"):
+            validate_recovery_runtime(config, afd)
+
+
+@pytest.mark.parametrize(
     ("feature", "width", "graph", "allowed"),
     [
         ("dbo", 1, False, True),

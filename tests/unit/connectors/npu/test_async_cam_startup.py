@@ -301,21 +301,32 @@ def test_eager_recovery_negotiates_attention_features_with_loaded_ffn(
 
 
 @pytest.mark.parametrize(
-    ("opt_out_rank", "peer_quantization"),
-    [(0, "W4A8"), (3, "W4A8"), (None, "W8A8"), (None, None)],
+    ("opt_out_rank", "peer_quantization", "pull"),
+    [
+        (0, "W4A8", False),
+        (3, "W4A8", False),
+        (1, "W4A8", True),
+        (None, "W8A8", False),
+        (None, None, False),
+    ],
 )
 def test_ffn_mp_trial_requires_every_vote_and_loaded_precision(
-    opt_out_rank, peer_quantization
+    opt_out_rank, peer_quantization, pull
 ):
     owners = startup_world()
     for rank, owner in enumerate(owners):
         owner.recovery = True
+        owner.attention_tp = 2
         owner.online_capable = rank != 2  # F0 runs under MP.
         owner.ffn_mp_trial = rank != opt_out_rank
     plan = full_plan(requested="eager")
     peer = replace(plan, quantization=peer_quantization)
-    errors = negotiate(owners, [None, None, plan, peer], ["push"] * 4)
-    if peer_quantization != plan.quantization:
+    wire = "pull_v1:inbox" if pull else "push"
+    errors = negotiate(owners, [None, None, plan, peer], [wire] * 4)
+    if pull:
+        # Unlike Push, a partial opt-in cannot fall back to immediate TP2 Pull.
+        assert all("common online executor" in str(exc) for exc in errors)
+    elif peer_quantization != plan.quantization:
         assert all("homogeneous" in str(exc) for exc in errors)
     else:
         assert not any(errors)

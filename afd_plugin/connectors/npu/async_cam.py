@@ -100,6 +100,7 @@ from afd_plugin.validation import (
     CAM_MAX_SOURCE_ROWS,
     cam_receive_capacity,
     recovery_attention_features,
+    recovery_executor_votes,
     validate_recovery_runtime,
 )
 
@@ -132,7 +133,6 @@ class MegaFFNServiceBinding:
 
 
 AFD_ASYNC_CAM_GROUP_NAME = "afd_async_cam"
-_FFN_MP_ONLINE_ENV = "AFD_EXPERIMENTAL_FFN_MP_ONLINE"
 HCCL_DEFAULT_BUFFER_MIB = 408
 HCCL_MAX_BUFFER_MIB = 32768
 MIB = 1024 * 1024
@@ -732,11 +732,16 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         backend = group._get_backend(torch.device("npu"))
         return str(backend.get_hccl_comm_name(self.world_rank))
 
-    def _supports_online(self) -> bool:
-        # tp_size describes the Attention domain on both roles. Each FFN
-        # engine still owns one local worker, including for TP2/TP4 Attention.
-        attention = self.afd_config.is_attention_server
-        backend = "mp" if attention and self.tp_size > 1 else "uni"
+    def _online_votes(self) -> tuple[bool, bool]:
+        if not self._supports_online_profile():
+            return False, False
+        return recovery_executor_votes(self.vllm_config, self.afd_config)
+
+    def _supports_online_profile(self) -> bool:
+        # tp_size describes the Attention domain on both roles. Changing the
+        # FFN executor must not bypass capacity, graph or feature constraints.
+        if self.dynamic_quant != 1:
+            return False
         graph = self.graph_startup.graph_recovery
         if isinstance(self._session, PullCAMSession):
             features = recovery_attention_features(self.vllm_config)
@@ -752,10 +757,8 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 and self.attn_size * self._session.inbox_stride <= limit * MIB
                 and not graph
                 and (not features or (self.tp_size == 1 and features == ("draft",)))
-                and self.vllm_config.parallel_config.distributed_executor_backend
-                == backend
             )
-        if attention:
+        if self.afd_config.is_attention_server:
             features = recovery_attention_features(self.vllm_config)
             if features not in (
                 (),
@@ -772,28 +775,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 != "FULL_DECODE_ONLY"
             ):
                 return False
-        return (
-            self.tp_size in (1, 2, 4)
-            and self.vllm_config.parallel_config.distributed_executor_backend == backend
-        )
-
-    def _supports_ffn_mp_trial(self) -> bool:
-        """Vote separately so an MP FFN cannot inherit an advanced A profile."""
-        parallel = self.vllm_config.parallel_config
-        backend = parallel.distributed_executor_backend
-        return (
-            os.environ.get(_FFN_MP_ONLINE_ENV) == "1"
-            and isinstance(self._session, PushCAMSession)
-            and self.dynamic_quant == 1
-            and self.tp_size == 1
-            and parallel.tensor_parallel_size == 1
-            and not self.graph_startup.graph_recovery
-            and not recovery_attention_features(self.vllm_config)
-            and self.vllm_config.lora_config is None
-            and (
-                backend == "uni" or (self.afd_config.is_ffn_server and backend == "mp")
-            )
-        )
+        return isinstance(self._session, PushCAMSession) and self.tp_size in (1, 2, 4)
 
     def _initialize_graph_startup(
         self,
@@ -829,8 +811,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         geometry += self._session.allocation_signature(str(hccl_mib))
         signature = self._session.signature_prefix + repr(geometry)
         if startup.recovery:
-            startup.online_capable = self._supports_online()
-            startup.ffn_mp_trial = self._supports_ffn_mp_trial()
+            startup.online_capable, startup.ffn_mp_trial = self._online_votes()
             if not self.extra_info.ffn_mega_moe:
                 signature += ":push_roles_v2"
             startup.attention_tp = self.tp_size
@@ -1140,7 +1121,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         if (
             recovery is None
             or not self.graph_startup.online_capable
-            or not (self._supports_online() or self._supports_ffn_mp_trial())
+            or not any(self._online_votes())
         ):
             raise ValueError("Online preparation requires eligible CAM recovery")
         remaining_seconds(deadline)

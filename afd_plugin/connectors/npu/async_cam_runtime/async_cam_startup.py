@@ -335,16 +335,11 @@ class AsyncCAMGraphStartup:
             self.online_capable = all(
                 entry.get("online_capable", False) for entry in entries
             )
-            # Never mix ordinary and experimental votes. Each peer must opt in
-            # to the same plain TP1 Push profile. A failed FFN has no loaded
-            # precision and goes through the pre-group rejection handshake below.
+            # Never mix ordinary and experimental votes. Both use the same
+            # transport, execution and loaded-weight checks below.
             if self.recovery and not self.online_capable:
                 self.online_capable = all(
                     entry.get("ffn_mp_trial", False) for entry in entries
-                ) and all(
-                    plan.quantization == "W4A8"
-                    for plan in plans
-                    if not plan.executor_error
                 )
             if self.recovery and self.deadline is not None:
                 self._resolve_order(entries)
@@ -383,8 +378,8 @@ class AsyncCAMGraphStartup:
                         raise ValueError("Async CAM graph recovery requires AsyncPush")
                     if self.attention_tp > 1 and not self.online_capable:
                         raise ValueError(
-                            "MegaPull TP2 recovery requires FFN inbox capacity "
-                            "for every Attention rank"
+                            "MegaPull TP2 recovery requires a common online executor "
+                            "policy and FFN inbox capacity for every Attention rank"
                         )
                 features = [
                     entry.get("attention_features", [])

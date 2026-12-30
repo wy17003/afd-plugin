@@ -120,6 +120,20 @@ def ordered_attention_finish(config: VllmConfig) -> bool:
     )
 
 
+def recovery_executor_votes(config: VllmConfig, afd: AFDConfig) -> tuple[bool, bool]:
+    """Return ordinary and opt-in executor votes for the same CAM profile."""
+    parallel = config.parallel_config
+    backend = parallel.distributed_executor_backend
+    # FFN owns a single local worker per EngineCore even for multi-TP Attention.
+    ordinary = backend == ("mp" if parallel.tensor_parallel_size > 1 else "uni")
+    trial = (
+        os.environ.get("AFD_EXPERIMENTAL_FFN_MP_ONLINE") == "1"
+        and config.lora_config is None
+        and (ordinary or (afd.is_ffn_server and backend == "mp"))
+    )
+    return ordinary, trial
+
+
 def validate_recovery_runtime(
     config: VllmConfig, afd: AFDConfig, *, graph_peer: bool = False
 ) -> None:
@@ -172,19 +186,19 @@ def validate_recovery_runtime(
     )
     if afd.num_attention_ranks % width:
         raise ValueError("AFD recovery requires complete Attention TP domains")
-    if pull:
-        backend = "mp" if attention and width > 1 else "uni"
-        if (
-            graph_world
-            or parallel.distributed_executor_backend != backend
-            or not (
-                (width == 1 and features == ("draft",)) or (width == 2 and not features)
-            )
-        ):
-            raise ValueError(
-                "MegaPull recovery requires synchronous eager execution: "
-                "Attention TP1 uni or plain TP2 mp, FFN TP1 uni"
-            )
+    # Multi-rank Pull cannot fall back to Attention-owned publication
+    # slots. The Store still has to confirm eligibility on every rank.
+    if pull and (
+        graph_world
+        or not any(recovery_executor_votes(config, afd))
+        or not (
+            (width == 1 and features == ("draft",)) or (width == 2 and not features)
+        )
+    ):
+        raise ValueError(
+            "MegaPull recovery requires synchronous eager execution: "
+            "Attention TP1 uni or plain TP2 mp, FFN TP1 uni or opted-in mp"
+        )
     restricted = graph_world or advanced or pull
     if restricted:
         modes = {"FULL", "FULL_DECODE_ONLY"} if attention else {"FULL"}

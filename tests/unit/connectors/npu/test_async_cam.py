@@ -482,21 +482,24 @@ def test_online_candidate_waits_for_old_writers_before_activation(push_world):
 
 
 @pytest.mark.parametrize(
-    ("tp", "victim", "pause", "graph_role", "released", "mega", "dspark"),
+    ("tp", "victim", "pause", "graph_role", "released", "mega", "dspark", "mp_ranks"),
     [
-        (1, 1, False, None, [], False, False),
-        (1, 3, True, None, [], False, True),
-        (2, 3, True, None, [], False, False),
-        (1, 1, False, "attention", [0], False, True),
-        (1, 1, False, "ffn", [2, 3], False, False),
-        (2, 3, True, "both", [0, 1, 2], False, True),
-        (1, 1, False, None, [], True, True),
-        (1, 3, True, None, [], True, False),
+        (1, 1, False, None, [], False, False, ()),
+        (1, 3, True, None, [], False, True, ()),
+        (2, 3, True, None, [], False, False, ()),
+        (1, 1, False, "attention", [0], False, True, ()),
+        (1, 1, False, "ffn", [2, 3], False, False, ()),
+        (2, 3, True, "both", [0, 1, 2], False, True, ()),
+        (2, 3, True, "both", [0, 1, 2], False, True, (2,)),
+        (1, 1, False, "both", [0, 2, 3], False, True, (2,)),
+        (1, 1, False, None, [], True, True, ()),
+        (1, 3, True, None, [], True, False, ()),
     ],
 )
 def test_replacement_joins_via_startup(  # long-test: concurrent cutover handshake
-    monkeypatch, cam, tp, victim, pause, graph_role, released, mega, dspark
+    monkeypatch, cam, tp, victim, pause, graph_role, released, mega, dspark, mp_ranks
 ):
+    monkeypatch.setenv("AFD_EXPERIMENTAL_FFN_MP_ONLINE", "1" if mp_ranks else "0")
     draft = "draft_graph" if graph_role in ("attention", "both") else "draft"
     world = RecoveryTestWorld(
         monkeypatch,
@@ -505,6 +508,7 @@ def test_replacement_joins_via_startup(  # long-test: concurrent cutover handsha
         graph_role=graph_role,
         mega=mega,
         features=(draft,) if dspark else (),
+        mp_ranks=mp_ranks,
     )
     assert all(member.graph_startup.online_capable for member in world.members)
     change = str(uuid4())
@@ -599,12 +603,15 @@ def test_online_profile_agreement_across_local_tp_and_ffn_workers(
 
 
 @pytest.mark.parametrize("cold_mp", [False, True])
+@pytest.mark.parametrize(
+    "options", [{}, {"features": ("async",)}, {"mega": True, "features": ("draft",)}]
+)
 def test_ffn_mp_trial_preserves_online_cutover_after_replacement(
-    monkeypatch, cam, cold_mp
+    monkeypatch, cam, cold_mp, options
 ):
     monkeypatch.setenv("AFD_EXPERIMENTAL_FFN_MP_ONLINE", "1")
     world = RecoveryTestWorld(
-        monkeypatch, cam.connector_module, mp_ranks=(2,) if cold_mp else ()
+        monkeypatch, cam.connector_module, mp_ranks=(2,) if cold_mp else (), **options
     )
     assert all(m.graph_startup.online_capable for m in world.members)
     if not cold_mp:
@@ -621,22 +628,37 @@ def test_ffn_mp_trial_preserves_online_cutover_after_replacement(
 
 
 @pytest.mark.parametrize(
-    "opt_in,mp_ranks,options",
+    "opt_in,mp_ranks,options,online",
     [
-        (False, (2,), {}),
-        (True, (0, 2), {}),
-        (True, (2,), {"mega": True}),
-        (True, (2,), {"tp": 2}),
-        (True, (2,), {"precision": "W8A8"}),
-        (True, (2,), {"graph_role": "attention"}),
-        (True, (2,), {"graph_role": "ffn"}),
-        (True, (2,), {"features": ("async",)}),
-        (True, (2,), {"features": ("dbo",)}),
-        (True, (2,), {"features": ("draft",)}),
+        (False, (2,), {}, False),
+        (False, (2,), {"tp": 2, "graph_role": "both"}, False),
+        (True, (0, 2), {}, False),  # TP1 Attention must still use UniProc.
+        (True, (2,), {"mega": True}, True),
+        (True, (2,), {"tp": 2}, True),
+        (True, (2,), {"precision": "W8A8"}, True),
+        (True, (2,), {"graph_role": "attention"}, True),
+        (True, (2,), {"graph_role": "ffn"}, True),
+        (True, (2,), {"features": ("dbo",)}, True),
+        (True, (2,), {"features": ("draft",)}, True),
+        (
+            True,
+            (2,),
+            {"tp": 2, "features": ("dbo", "async"), "graph_role": "ffn"},
+            True,
+        ),
+        (True, (4,), {"tp": 2, "features": ("sp",), "graph_role": "both"}, True),
+        (True, (4,), {"tp": 2, "features": ("sp", "async")}, False),
+        (True, (4,), {"tp": 4, "precision": "W8A8", "features": ("async",)}, True),
+        (
+            True,
+            (2,),
+            {"tp": 2, "features": ("async", "draft_graph"), "graph_role": "both"},
+            False,
+        ),
     ],
 )
-def test_ffn_mp_does_not_grant_online_capability_outside_trial(
-    monkeypatch, cam, opt_in, mp_ranks, options
+def test_ffn_mp_online_vote_requires_opt_in_and_a_compatible_attention_profile(
+    monkeypatch, cam, opt_in, mp_ranks, options, online
 ):
     if opt_in:
         monkeypatch.setenv("AFD_EXPERIMENTAL_FFN_MP_ONLINE", "1")
@@ -645,11 +667,11 @@ def test_ffn_mp_does_not_grant_online_capability_outside_trial(
     world = RecoveryTestWorld(
         monkeypatch, cam.connector_module, mp_ranks=mp_ranks, **options
     )
-    assert not any(m.graph_startup.online_capable for m in world.members)
+    assert all(m.graph_startup.online_capable is online for m in world.members)
 
 
-def test_ffn_mp_replacement_cannot_bypass_attention_profile(monkeypatch, cam):
-    monkeypatch.setenv("AFD_EXPERIMENTAL_FFN_MP_ONLINE", "1")
+def test_ffn_mp_replacement_cannot_downgrade_without_opt_in(monkeypatch, cam):
+    monkeypatch.delenv("AFD_EXPERIMENTAL_FFN_MP_ONLINE", raising=False)
     world = RecoveryTestWorld(monkeypatch, cam.connector_module, features=("async",))
     assert all(m.graph_startup.online_capable for m in world.members)
     world.mp_ranks = (2,)
@@ -906,8 +928,9 @@ def test_unresolved_pull_receiver_blocks_retirement_on_all_ranks(
     monkeypatch, cam, buffer_mib, online, rank, word, value, error
 ):
     monkeypatch.setenv("HCCL_BUFFSIZE", buffer_mib)
+    monkeypatch.setenv("AFD_EXPERIMENTAL_FFN_MP_ONLINE", "1")
     world = RecoveryTestWorld(
-        monkeypatch, cam.connector_module, mega=True, max_tokens=512
+        monkeypatch, cam.connector_module, mega=True, max_tokens=512, mp_ranks=(2,)
     )
     assert all(m.graph_startup.online_capable is online for m in world.members)
     change = str(uuid4())
@@ -1046,10 +1069,11 @@ def test_pull_tp2_cancellation_preserves_paired_shards_for_gather(
     )
 
 
-@pytest.mark.parametrize("precision", ["W4A8", "W8A8"])
+@pytest.mark.parametrize("precision,mp_ranks", [("W4A8", ()), ("W8A8", (2,))])
 def test_pull_tp2_never_falls_back_to_attention_owned_inputs(
-    monkeypatch, cam, precision
+    monkeypatch, cam, precision, mp_ranks
 ):
+    monkeypatch.setenv("AFD_EXPERIMENTAL_FFN_MP_ONLINE", "1")
     monkeypatch.setenv("HCCL_BUFFSIZE", "1")
     with pytest.raises((ValueError, RuntimeError), match="inbox capacity"):
         RecoveryTestWorld(
@@ -1058,16 +1082,31 @@ def test_pull_tp2_never_falls_back_to_attention_owned_inputs(
             tp=2,
             mega=True,
             precision=precision,
+            mp_ranks=mp_ranks,
             max_tokens=1024,
         )
 
 
-@pytest.mark.parametrize("pause,precision", [(False, "W4A8"), (True, "W8A8")])
+@pytest.mark.parametrize(
+    "pause,precision,mp_ranks",
+    [
+        (False, "W4A8", ()),
+        (True, "W4A8", ()),
+        (False, "W4A8", (2,)),
+        (True, "W8A8", (2,)),
+    ],
+)
 def test_pull_tp2_rebinds_each_physical_slot_after_ordered_drain(
-    monkeypatch, cam, pause, precision
+    monkeypatch, cam, pause, precision, mp_ranks
 ):
+    monkeypatch.setenv("AFD_EXPERIMENTAL_FFN_MP_ONLINE", "1")
     world = RecoveryTestWorld(
-        monkeypatch, cam.connector_module, tp=2, mega=True, precision=precision
+        monkeypatch,
+        cam.connector_module,
+        tp=2,
+        mega=True,
+        precision=precision,
+        mp_ranks=mp_ranks,
     )
     change = str(uuid4())
     deadline = monotonic() + 5
